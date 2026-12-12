@@ -14,7 +14,7 @@
 - GDAL VSI プラグイン（`bindings/gdal/`）: 段階 1〜3 完了。CI は Linux（GDAL 3.4 / 3.13）・macOS（arm64 / x86_64）・Windows で成功。
 - 言語ラッパー（順位 6）: C ABI（`bindings/c/`、手書きのヘッダー `corfs.h`）、C++17 のヘッダーのみのラッパー（`bindings/cpp/`）、
   .NET（`bindings/dotnet/`、`netstandard2.0` + `net8.0`）を実装済み。読み出しの同期 API のみ。
-  確認したのは開発機（macOS arm64）だけ。Linux・Windows（MSVC）・.NET Framework（`net48`）・.NET 8 ランタイムは CI（`ci.yml`、`dotnet.yml`）で未確認。
+  CI（`ci.yml`、`dotnet.yml`）は Linux x86_64（GCC）・macOS arm64（Apple clang）・Windows x86_64（MSVC）と、.NET 8 / 10 ランタイム・.NET Framework（`net48`）で成功。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
   CI は無い（ローカルでのテストと実アプリの自己診断のみ）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
@@ -115,8 +115,10 @@
     ゼロコピー参照を `ReadOnlySpan<byte>` で返さないのは、`Dispose` 後に読まれると解放済みのメモリになるため。
   - テスト用のアーカイブはリポジトリに置かず、テストの中で実際のライター（Rust のテストは `pack_dir`、.NET は `corfs pack`）で作る（フォーマットが凍結前のため）。
   - C / C++ のテストは `cargo test -p corfs-c` からシステムのコンパイラーで実際にコンパイル・リンク・実行する（ヘッダーと実装の食い違いを捕らえる）。
-- 確認状況: 開発機（macOS arm64、Apple clang と Homebrew GCC 15、.NET SDK 10）のみ。Linux・Windows（MSVC）・.NET Framework（`net48`）・
-  .NET 8 ランタイムは CI のジョブがあるが未確認。.NET Framework の `packages.config` 形式からのネイティブライブラリの解決、実際の HTTPS は未検証。
+- 確認状況: CI で Linux x86_64（Ubuntu、GCC）・macOS arm64（Apple clang）・Windows x86_64（MSVC）の C99 / C++17 / C++20 のコンパイルと実行、
+  .NET は 3 OS で `net8.0`（.NET 8 ランタイム）・`net10.0`・`netstandard2.0` ビルド、Windows で `net48`（.NET Framework、x64 プロセス）、`dotnet pack`。
+  開発機（macOS arm64）では加えて Homebrew GCC 15。未検証: 32 bit・arm64 の Linux / Windows、.NET Framework の `packages.config` 形式や
+  NuGet パッケージ経由でのネイティブライブラリの解決、実際の HTTPS（リモートはテスト内の HTTP サーバーのみ）。
 - 残り: 複数 OS のネイティブライブラリを集めた NuGet パッケージ（いまの `dotnet pack` はその機械のライブラリ 1 つだけを入れる）と、その公開。
   非同期 API（必要性が具体的に確認できた言語から追加する）。他の言語（Python は順位 8、WASM は順位 7 で別に扱う）。
 
@@ -165,7 +167,7 @@
   (c) 実データでの計測でインデックスがページキャッシュから溢れ、検索がディスク読み出しに支配されることが確認された。
   いずれかに当てはまった場合は、実データのサイズ分布と重複排除率で PoC を行ってから決める。
 - インデックスブロックの既定サイズ（現在 64 KiB）。順位 1・2 の実装後に、リクエスト数と転送量の実測で再確認する。
-- Linux / Windows での実行検証（現状 macOS のみ）。
+- Linux / Windows の実データ・実環境での実行検証（合成データのテストは CI の Linux x86_64・Windows x86_64 で通過）。
 
 ## Linux の検証環境が用意できたら測ること
 

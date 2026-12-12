@@ -8,8 +8,8 @@ C ABI（[`../c/include/corfs.h`](../c/include/corfs.h)、ライブラリ `libcor
 
 - 範囲は C ABI と同じ（読み出しだけ）: ローカル（mmap）と URL（HTTP Range）のアーカイブを開く、情報、`stat`、ファイル（位置指定読み出し、
   全体の読み出し、ローカルのゼロコピー参照、`std::istream`）、ディレクトリ一覧。
-- 確認したのは開発機（macOS arm64、Apple clang と Homebrew GCC 15、C++17 / C++20）だけ。Linux（g++）と Windows（MSVC、`/std:c++17`・`/std:c++20`）は
-  CI の `cargo test --workspace` で同じテストが走るが、まだ通過を確認していない。
+- C++17 / C++20 の両方を、CI（`cargo test --workspace`）で Linux x86_64（g++）・macOS arm64（Apple clang）・Windows x86_64（MSVC、`/std:c++17`・`/std:c++20`）、
+  開発機（macOS arm64）で Homebrew GCC 15 でも確認。
 
 ## 使い方
 

@@ -5,7 +5,7 @@
 
 > Don't make the algorithm more complicated. Make the data easier to access.
 
-> 状態: 開発初期。フォーマット (version 1) はドラフトで、互換性保証はまだ無い。検証済み環境は macOS aarch64 のみ。
+> 状態: 開発初期。フォーマット (version 1) はドラフトで、互換性保証はまだ無い。CI で Linux x86_64・macOS arm64・Windows x86_64（MSVC）のテストが通過（ライブラリ・CLI、C / C++ / .NET のラッパー。データはすべて合成）。Rust 1.85 でビルドできることも CI で確認。
 
 - フォーマット仕様: [`spec/format.md`](spec/format.md)
 - 設計と決定の理由・未着手の項目: [`docs/design.md`](docs/design.md)

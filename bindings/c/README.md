@@ -7,8 +7,8 @@ CORFS アーカイブを C（および C ABI を呼べる言語）から読む�
 ## 状態
 
 - 読み出しだけ: ローカル（mmap）と URL（HTTP Range）のアーカイブを開く、`stat`、ディレクトリ一覧、ファイルの位置指定読み出し、ローカルのゼロコピー参照。
-- 確認したのは開発機（macOS arm64、Apple clang と Homebrew GCC 15）だけ。Linux と Windows（MSVC）は CI の `cargo test --workspace` で
-  同じテスト（C / C++ プログラムのコンパイルと実行を含む）が走るが、まだ通過を確認していない。
+- CI（`cargo test --workspace`、C / C++ プログラムのコンパイルと実行を含む）で Linux x86_64（GCC）・macOS arm64（Apple clang）・
+  Windows x86_64（MSVC）を確認。開発機（macOS arm64）では Homebrew GCC 15 でも確認。リモートはテスト内の HTTP サーバーでのみ確認（実際の HTTPS は未確認）。
 
 ## ビルドと成果物
 

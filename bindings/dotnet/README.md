@@ -141,9 +141,10 @@ dotnet pack src/Corfs/Corfs.csproj -o out    # target/debug のライブラリ�
 
 ## 確認状況
 
-- 確認済み: macOS arm64（.NET SDK 10.0.300、ランタイム 10.0）で、ビルド（警告 0）、`Corfs.Tests` の `net8.0`（10.0 ランタイムで実行）と `net10.0`、
-  `Corfs.Tests.NetStandard`、`dotnet pack`。
-- 未確認: Windows、.NET Framework（`net48` での実行）、Linux、.NET 8 ランタイムでの実行、CI のワークフロー（`.github/workflows/dotnet.yml`）。
+- 確認済み（CI の `.github/workflows/dotnet.yml`）: Linux x86_64・macOS arm64・Windows x86_64 で、ビルド（警告 0）、`Corfs.Tests` の `net8.0`（.NET 8 ランタイム）と
+  `net10.0`、`Corfs.Tests.NetStandard`、`dotnet pack`。Windows では `net48`（.NET Framework の x64 プロセスで `netstandard2.0` ビルド）も。
+- 未確認: NuGet パッケージ経由でのネイティブライブラリの解決（SDK 形式・`packages.config` 形式の .NET Framework プロジェクトを含む。テストは出力ディレクトリへ
+  直接コピーしている）、32 bit プロセス、arm64 の Linux / Windows、実際の HTTPS（リモートはテスト内の HTTP サーバーのみ）。
 
 ## 入れていないもの
 
