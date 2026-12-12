@@ -2,8 +2,9 @@
 
 状態: **段階 1〜3 実装済み**（ローカルのアーカイブと、`/vsicurl/`・`/vsis3/` など別の GDAL 仮想ファイルシステム上のアーカイブ、
 Linux / macOS / Windows 向けの配布物と CI。`bindings/gdal/`。使い方・実測・制約・対応表は `bindings/gdal/README.md`）。
-実行して確かめたのは macOS aarch64 + GDAL 3.12.3 のみ（リモートはローカルの HTTP テストサーバー、`/vsimem/`、S3 モック）。
-Linux・Windows・macOS x86_64 は CI（`.github/workflows/gdal-plugin.yml`）に書いたが **未実行**。
+開発機の macOS aarch64 + GDAL 3.12.3 に加え、CI（`.github/workflows/gdal-plugin.yml`）で Linux x86_64（GDAL 3.4.1・3.13.3）、
+macOS arm64・x86_64（3.13.3）、Windows x86_64（conda-forge 3.13.3）の全テストが通った（run 48960632823。リモートはローカルの HTTP テストサーバー、
+`/vsimem/`、S3 モック（Linux のみ））。
 
 ## 1. 目的
 
@@ -81,7 +82,7 @@ unlink / mkdir / rename / write などは登録しない。
 - 複数スレッドから同じアーカイブの別ファイルを同時に開いて読む。
 - 壊れたアーカイブ・存在しないパスで、GDAL がクラッシュせずエラーを返すこと。Rust の panic が FFI 境界を越えないこと（全コールバックで捕捉）。
 - 対応する GDAL の最低バージョンは、実装時にコールバック構造体の履歴を調べて決める。
-- **未検証になる見込み**: 実際の S3 / Azure、QGIS からの利用、Windows / Linux でのビルドと読み込み（段階 3 で CI に書いたが未実行）。
+- **未検証になる見込み**: 実際の S3 / Azure、QGIS からの利用。Windows / Linux でのビルドと読み込みは段階 3 の CI で確認した（8 節）。
 
 ## 8. 段階
 
@@ -148,12 +149,26 @@ unlink / mkdir / rename / write などは登録しない。
   `MACOSX_DEPLOYMENT_TARGET=11.0`。Linux は Ubuntu 22.04 でビルドし glibc 2.35 以上。
 - CI（`.github/workflows/gdal-plugin.yml`）: Linux（apt の GDAL 3.4 と conda-forge の最新）、macOS（arm64 + Homebrew、Intel + conda-forge）、
   Windows（conda-forge。QGIS の OSGeo4W との違いは DLL 名だけで、上の方式はそれに依存しない）。テストが GDAL を見つけられないとき
-  `CORFS_GDAL_REQUIRE=1` で失敗させる。公開の手順は入れていない。**一度も実行していない。**
+  `CORFS_GDAL_REQUIRE=1` で失敗させる。公開の手順は入れていない。
 - テストの追加: コールバック構造体のフィールドと版の対応（3.0〜3.12 のヘッダー履歴との照合）、`RTLD_LOCAL` の libgdal、HTTP basic 認証とリダイレクト、
   S3 モック（moto）上の `/vsis3/`（HTTP と自己署名 HTTPS）。テストの OS 依存（`dlopen`・`struct stat`・`canonicalize` の `\\?\`・`gdal` コマンドの有無・
-  GDAL の版によるメッセージの違い）を吸収した。Windows での実行は推測のまま（README の対応表）。
+  GDAL の版によるメッセージの違い）を吸収した。
 
-**残り**: CI の初回実行と、そこで出る修正（特に GDAL 3.4 と Windows）。実際の S3 / Azure / GCS（認証・プロキシ）での確認。QGIS・Python からの利用の確認
+**CI の初回実行で分かったこと**（全ジョブ通過は run 48960632823）:
+
+- **プラグインの不具合（GDAL 3.0〜3.8）**: アーカイブの stat を `VSI_STAT_SIZE_FLAG` 付きで 1 回だけ呼んでいた。GDAL 3.9 未満の `/vsicurl/`
+  （とその上のクラウドのファイルシステム）は、サイズをエラー設定なしで先に取得し、失敗を理由なしでキャッシュするので、500・403・接続拒否が
+  `No such file or directory` として利用者に見えていた（3.4.1 で発覚）。存在と理由をサイズ無しで先に問い、サイズはその後に GDAL のキャッシュから得るよう直した。
+  同じプロセスでの 2 回目以降の参照は、GDAL 側のキャッシュのため 3.9 未満では依然「存在しない」扱いになる。
+- テストの不備: `gdalinfo --build` の `CURL_ENABLED` は GDAL 3.7 から（3.4 では `/vsicurl/` のテストが「curl 無し」で全部失敗）、
+  libcurl の版で接続失敗の文言が 3 通り、GDAL 3.4 の `ogrinfo` は存在しないパスの理由を表示しない、`tests/api.rs` で 1 テストが
+  アーカイブの開いた回数を数える他のテストと並行して開いていた（Linux で時々失敗）。いずれも確かめる内容を保ったまま直した。
+- **Windows**: 読み込み済みモジュールから GDAL を探す方式が初めて動いた。conda-forge の GDAL 3.13.3 で単体テスト・`tests/api.rs`（libgdal を
+  テストが `LoadLibraryW`）・`tests/cli.rs`（`GDAL_DRIVER_PATH` から各コマンドが読む）・`tests/remote.rs`、配布物の `.zip` からの登録が通った。
+  未確認: `tests/local_load.rs`（Unix のみ）、S3 モック（moto 無し）、OSGeo4W / QGIS の `gdal<版>.dll`、Python の wheel の `gdal-<ハッシュ>.dll`。
+- macOS x86_64 と Windows には moto を入れていないので、S3 モックのテストは Linux の 2 ジョブだけで動く。
+
+**残り**: OSGeo4W / QGIS・Python の wheel の GDAL との組み合わせ。実際の S3 / Azure / GCS（認証・プロキシ）での確認。QGIS・Python からの利用の確認
 （利用者が macOS の QGIS で試す予定）。公開前に、リポジトリにライセンス文を置き配布物に含めること。公開（GitHub Releases）は利用者の指示で行う。
 
 GDAL 本体への取り込み（upstream）は、フォーマットの互換性保証を開始した後の話であり、ここでは扱わない。

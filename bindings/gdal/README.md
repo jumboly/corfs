@@ -16,8 +16,9 @@ gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/tile_001.tif
 ## 状態
 
 - 段階 1（ローカルのアーカイブ）、段階 2（別の GDAL 仮想ファイルシステムの上にあるアーカイブ）、段階 3（Linux / macOS / Windows 向けのビルドと配布物）。読み取り専用。
-- **実際に動かしたのは macOS aarch64 + GDAL 3.12.3（Homebrew）だけ**。Linux・Windows・macOS x86_64 と、GDAL 3.12 以外は
-  CI（`.github/workflows/gdal-plugin.yml`）に書いたが **まだ一度も実行していない**（下の対応表）。
+- 開発機では macOS aarch64 + GDAL 3.12.3（Homebrew）。CI（`.github/workflows/gdal-plugin.yml`）で Linux x86_64（GDAL 3.4.1 と 3.13.3）、
+  macOS arm64 / x86_64（3.13.3）、Windows x86_64（3.13.3）の `cargo test` 全件と配布物の読み込みが通った
+  （[run 48960632823](https://github.com/jumboly/corfs/actions/runs/48960632823)。下の対応表）。
 - リモートは、ローカルの HTTP テストサーバー（Range・basic 認証・リダイレクト）、`/vsimem/`、S3 の **モック**（moto。HTTP と自己署名の HTTPS）で確かめた。
   実際の AWS S3 / Azure / GCS、プロキシは未検証。
 - 対応する GDAL は 3.0 以上（使う C API とコールバック構造体の各フィールドが揃う版。コールバック構造体の履歴から決め、その表を単体テストにした）。
@@ -28,15 +29,25 @@ gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/tile_001.tif
 | OS / 配布物 | GDAL | 状態 |
 |---|---|---|
 | macOS arm64（`gdal_corfs.dylib`、arm64 のみの配布物） | Homebrew 3.12.3 | **この開発機でテスト済み**（`cargo test` 全件、配布物を展開して `ogrinfo`） |
-| macOS universal（arm64 + x86_64）の配布物 | Homebrew（CI 時点の版） | CI のみ・未実行（ここでは x86_64 の target が無く作っていない） |
-| macOS x86_64（universal の x86_64 側） | conda-forge（`macos-15-intel`） | CI のみ・未実行 |
-| Linux x86_64（`gdal_corfs.so`、glibc 2.35 以上） | Ubuntu 22.04 の apt（3.4） | CI のみ・未実行 |
-| Linux x86_64 | conda-forge（最新） | CI のみ・未実行 |
+| macOS arm64 | Homebrew 3.13.3（`macos-15`） | **CI で通過**（`cargo test` 全件。S3 モックのテストは moto が無く SKIPPED） |
+| macOS universal（arm64 + x86_64）の配布物 | Homebrew 3.13.3 | **CI で作成**（`lipo` で 2 アーキテクチャ、`minos 11.0`、展開したものを `GDAL_DRIVER_PATH` から `gdalinfo` が登録） |
+| macOS x86_64 | conda-forge 3.13.3（`macos-15-intel`） | **CI で通過**（`cargo test` 全件。S3 モックは SKIPPED）。テストしたのは x86_64 のビルドで、universal の x86_64 側そのものではない |
+| Linux x86_64（`gdal_corfs.so`、glibc 2.35 以上） | Ubuntu 22.04 の apt 3.4.1 | **CI で通過**（`cargo test` 全件、S3 モック込み。`gdal` コマンドが無いので `gdal vsi …` の確認は省略）。配布物を作成（必要な glibc は 2.34 まで） |
+| Linux x86_64 | conda-forge 3.13.3 | **CI で通過**（`cargo test` 全件、S3 モック込み） |
 | Linux aarch64 | — | 配布物なし（`cargo check` が通ることだけ確認） |
-| Windows x86_64（`gdal_corfs.dll`） | conda-forge（最新） | CI のみ・未実行（ここでは `cargo check` / `clippy` まで） |
+| Windows x86_64（`gdal_corfs.dll`） | conda-forge 3.13.3（`windows-2022`） | **CI で通過**（下記） |
 | Windows x86_64 | OSGeo4W / QGIS の GDAL | 未検証（CI でも試していない） |
 | QGIS（各 OS） | 同梱の GDAL | 未検証 |
 | Python osgeo / rasterio / fiona / pyogrio | 各自の GDAL | 未検証（libgdal を `RTLD_LOCAL` で読んだ状態はテスト済み: `tests/local_load.rs`） |
+
+**Windows で確かめたこと**（同じ run。読み込み済みモジュールから GDAL を探す方式が実際に動いた最初の回）: conda-forge の GDAL 3.13.3 で、
+単体テスト 20 件、`tests/api.rs` 8 件（テストが `gdalinfo.exe` の隣の DLL を `LoadLibraryW` し、プラグインはその中から GDAL を見つける。
+`/vsimem/` と `/vsicurl/` 上のアーカイブ、複数スレッド、途中で切れる転送）、`tests/cli.rs` 7 件（`gdalinfo` / `ogrinfo` / `gdal_translate` /
+`gdal vsi` が `GDAL_DRIVER_PATH` からプラグインを読む。Shapefile・ラスター・壊れた入力・書き込みの拒否・大きなディレクトリ・大文字小文字）、
+`tests/remote.rs` 6 件（ローカルの HTTP サーバー越し。リクエスト数、パスの形、basic 認証とリダイレクト、サーバーの異常）。
+加えて `package.sh` の `.zip` を展開し、そのディレクトリを `GDAL_DRIVER_PATH` にした `gdalinfo` が `GDALRegister_corfs` で登録した。
+**Windows で未確認**: `tests/local_load.rs`（Unix のみ）、S3 モック（moto を入れていない）、OSGeo4W / QGIS の GDAL（DLL 名が `gdal313.dll` のように版付き）、
+Python の wheel の GDAL（`gdal-<ハッシュ>.dll`）、QGIS からの利用。プラグインは DLL 名に依存しないが、その組み合わせは動かしていない。
 
 ## GDAL の見つけ方
 
@@ -248,7 +259,7 @@ AWS_REGION=ap-northeast-1 gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/til
 
 | 状況 | 結果（GDAL のエラーメッセージ） |
 |---|---|
-| アーカイブが 404 / 接続拒否 | `No such file or directory` / `cannot stat archive …: CURL error: … Couldn't connect to server` |
+| アーカイブが 404 / 接続拒否 | `No such file or directory` / `cannot stat archive …: CURL error: Failed to connect to …`（続きは libcurl の版で違う） |
 | 500 | `cannot stat archive …: HTTP response code: 500` |
 | Range を無視して 200 で全体を返すサーバー | GDAL の `/vsicurl/` が `Range downloading not supported by this server!` で拒否 |
 | 応答が途中で切れる（開くとき / 読み出し中） | `cannot read archive …: read 57344 of 65536 bytes …` / 読み出しが短く終わり `VSIFErrorL` が真、`remote read failed: …` |
@@ -256,6 +267,9 @@ AWS_REGION=ap-northeast-1 gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/til
 | 使用中に別のアーカイブに置き換わる | `index block …: CRC-32C mismatch`（上記） |
 
 どれもクラッシュ・ハングせず、コマンドは非 0 で終わる。GDAL の再試行（`GDAL_HTTP_MAX_RETRY`、`GDAL_HTTP_RETRY_DELAY`）はそのまま効く。
+GDAL 3.9 未満では、失敗した stat の結果を GDAL が理由なしでキャッシュするため、500 などの理由が出るのは同じプロセスでそのアーカイブを最初に参照したときだけで、
+2 回目以降は「存在しない」扱いになる（GDAL 3.4.1 の CI で、`ogrinfo` の 2 回目の参照に理由が出ないことを確認。3.13 では毎回出る）。GDAL 3.4 の `ogrinfo` は、存在しないパスに対して理由を表示せず
+`Unable to open datasource … with the following drivers.` だけを出す（通常のファイルでも同じ）。
 
 ### 関係する GDAL の設定
 
@@ -267,7 +281,8 @@ AWS_REGION=ap-northeast-1 gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/til
 ## 未実装
 
 - 実際の S3 / Azure / GCS、プロキシ経由での確認。
-- Linux・Windows・macOS x86_64 での実行（CI に書いたが未実行。上の対応表）。OSGeo4W の GDAL との組み合わせ。
+- OSGeo4W / QGIS の GDAL、Python の wheel の GDAL との組み合わせ（Linux・Windows・macOS x86_64 は CI で実行済み。上の対応表）。
+  GDAL 3.0〜3.3 と 3.5〜3.12 のうち 3.12.3 以外は動かしていない（CI は 3.4.1 と 3.13.3）。
 - QGIS、Python（osgeo / rasterio / fiona / pyogrio）からの利用。
 - 配布物の公開（GitHub Releases。利用者の指示で行う）。その前に、リポジトリにライセンス文（`LICENSE-*`）を置き、配布物に含める必要がある
   （組み込まれる crate はすべて Apache-2.0 を選べるので、Apache-2.0 の全文で足りる見込み）。macOS の署名・公証は保留（隔離属性を外す手順で回避）。
@@ -284,18 +299,22 @@ cargo test
 GDAL が必要で、`gdalinfo` が見つからなければ `SKIPPED …` と表示して何もしない。**`CORFS_GDAL_REQUIRE=1` なら飛ばさずに失敗する**（CI で設定）。
 libgdal の場所は `CORFS_GDAL_LIB` で指定できる（無ければ `gdal-config --prefix` の `lib/`、それも無ければ動的ローダーの探索。Windows は `gdalinfo.exe` の隣の `gdal*.dll`）。
 `tests/remote.rs` と `tests/api.rs` の HTTP を使うテストは、`tests/common/http.rs` のテスト用 HTTP サーバー（127.0.0.1 のみ。外部ネットワークは使わない）を立てる。
-GDAL が curl 無しでビルドされていれば（`gdalinfo --build` に `CURL_ENABLED=YES` が無ければ）`SKIPPED …` と表示して飛ばす。
+GDAL が curl 無しでビルドされていれば `SKIPPED …` と表示して飛ばす（`gdalinfo --build` の `CURL_ENABLED` で判断。これを出さない GDAL 3.7 未満では、
+`/vsicurl/` がテスト用サーバーにリクエストを送るかを試す）。GDAL 3.4 の `ogrinfo` のように存在しないパスの理由を表示しないツールでは、
+「存在しない」ことの確認を、存在しない通常のファイルに対する同じツールの出力との一致で行い、`NOTE …` と表示する。
 `tests/s3.rs` は `moto_server`（`pip install "moto[server]"`）を `CORFS_MOTO_SERVER` か PATH から探し、無ければ `SKIPPED …`（`CORFS_GDAL_REQUIRE` に関係なく。
 `CORFS_MOTO_SERVER` を指定したときは必須）。アップロードに `curl` コマンドを使う。
 GDAL 3.11 より前（`gdal` コマンドが無い）では、`gdal vsi list` / `gdal vsi copy` を使う確認だけを `NOTE …` と表示して省く。
 `cargo test --test remote -- --nocapture` で上のリクエスト数の表を表示し、`CORFS_TEST_LOG=1` を付けると各リクエストも表示する（`tests/s3.rs` も同じ）。
 このクレートはルートの workspace に含めていない（GDAL の無い環境の `cargo test --workspace` を壊さないため）。
 
-### CI（`.github/workflows/gdal-plugin.yml`、未実行）
+### CI（`.github/workflows/gdal-plugin.yml`）
 
 `bindings/gdal/**`・`crates/**`・ワークフロー自身の変更と手動実行で動く。lint（fmt・clippy。GDAL 不要）、Linux（Ubuntu 22.04 の apt の GDAL 3.4 と、
 conda-forge の最新。前者で配布物を作り、moto を入れて S3 のテストも必須にする）、macOS（arm64 + Homebrew で universal の配布物、Intel + conda-forge）、
-Windows（conda-forge）。各ジョブで `cargo test` と `package.sh` を実行し、配布物をワークフローの成果物として上げる。公開の手順は書いていない（コメントの下書きのみ）。
+Windows（conda-forge）。各ジョブで `cargo test --no-fail-fast` を、apt の Linux・Homebrew の macOS・Windows で `package.sh` を実行し、
+配布物をワークフローの成果物として上げる。公開の手順は書いていない（コメントの下書きのみ）。全ジョブが通った最初の実行は
+[run 48960632823](https://github.com/jumboly/corfs/actions/runs/48960632823)。
 
 ここでは Windows 向けに `CARGO_FEATURE_PURE=1 cargo clippy --target x86_64-pc-windows-msvc --all-targets` まで通している
 （`CARGO_FEATURE_PURE=1` は blake3 のアセンブリ（`ml64.exe` が要る）を避けるための、確認専用の回避策。CI の Windows では不要）。
