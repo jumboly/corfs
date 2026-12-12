@@ -3,6 +3,8 @@
 大量の不変な小ファイル群を 1 つのアーカイブにまとめ、ローカル (mmap) でもクラウド (HTTP Range Request) でも
 通常のファイルシステムに近い形で読むためのフォーマットとライブラリ。中身は永続化された読み取り専用の `Map<Path, Bytes>` である。
 
+> Don't make the algorithm more complicated. Make the data easier to access.
+
 > 状態: 開発初期。フォーマット (version 1) はドラフトで、互換性保証はまだ無い。検証済み環境は macOS aarch64 のみ。
 
 - フォーマット仕様: [`spec/format.md`](spec/format.md)

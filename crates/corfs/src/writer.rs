@@ -649,6 +649,10 @@ const EST_ROOT_ENTRY_BYTES: u64 = 34;
 /// Covers a one-block root (34 bytes + its first key) with keys up to ~220 bytes, so
 /// small archives get a front root too, while costing a tiny archive only this much.
 const MIN_ROOT_RESERVE: u64 = 256;
+/// A remote reader opens with one request for the first 64 KiB. A root that does not
+/// fit there costs a second request wherever it is, so reserving more would only
+/// leave unused zeros (megabytes at 100M files, and unbounded for tiny block sizes).
+const MAX_ROOT_RESERVE: u64 = (64 << 10) - HEADER_LEN as u64;
 
 /// Bytes to reserve for the root of an archive with `entries` index entries.
 ///
@@ -656,8 +660,8 @@ const MIN_ROOT_RESERVE: u64 = 256;
 /// block), and blocks ≈ entries × bytes per entry / `block_size` (never more blocks than
 /// entries: a block holds at least one). The per-entry and per-block sizes depend on
 /// path lengths, which are unknown here, so the estimate is doubled; a root that still
-/// does not fit merely goes at the end. At scale this reserves about
-/// 2 × 34 / 65,536 ≈ 0.1% of the index size (64 KiB blocks).
+/// does not fit merely goes at the end. The result is capped at what a one-request
+/// open can use, so an archive never carries more than 64 KiB of reservation.
 fn root_reserve(entries: u64, block_size: usize) -> u64 {
     // No entries: the root is 8 bytes right after the header anyway.
     if entries == 0 {
@@ -671,7 +675,8 @@ fn root_reserve(entries: u64, block_size: usize) -> u64 {
     let root = blocks
         .saturating_mul(EST_ROOT_ENTRY_BYTES)
         .saturating_add(8);
-    root.saturating_mul(2).max(MIN_ROOT_RESERVE)
+    root.saturating_mul(2)
+        .clamp(MIN_ROOT_RESERVE, MAX_ROOT_RESERVE)
 }
 
 fn walk(w: &mut ArchiveWriter, dir: &Path, prefix: &mut String) -> Result<()> {
@@ -814,13 +819,12 @@ mod tests {
         assert_eq!(root_reserve(1_000, k), MIN_ROOT_RESERVE);
         // 443 blocks: 2 × (8 + 443 × 34).
         assert_eq!(root_reserve(1_000_000, k), 30_140);
-        // 44,251 blocks (43,677 measured); about twice the measured 1.44 MB root.
-        assert_eq!(root_reserve(100_000_000, k), 3_009_084);
+        // Beyond what a one-request open can use, the reservation stops growing.
+        assert_eq!(root_reserve(100_000_000, k), MAX_ROOT_RESERVE);
+        assert_eq!(root_reserve(u64::MAX, 1), MAX_ROOT_RESERVE);
         // One entry per block at most, and no overflow.
-        assert_eq!(root_reserve(1_000, 1), 2 * (8 + 1_000 * 34));
-        assert_eq!(root_reserve(1_000, 0), 2 * (8 + 1_000 * 34));
-        assert_eq!(root_reserve(u64::MAX, 1), u64::MAX);
-        assert!(root_reserve(u64::MAX, k) > 0);
+        assert_eq!(root_reserve(100, 1), 2 * (8 + 100 * 34));
+        assert_eq!(root_reserve(100, 0), 2 * (8 + 100 * 34));
     }
 
     #[test]
