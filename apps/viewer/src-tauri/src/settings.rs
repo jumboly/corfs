@@ -46,7 +46,8 @@ impl Default for Layout {
     }
 }
 
-/// Where the user was, to reopen at the next launch.
+/// Where the user was, to reopen at the next launch. `path` may be a URL, but never
+/// one with a query string (dropped by `sanitize`: see `remote::has_query`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
@@ -96,6 +97,13 @@ impl Settings {
         fix(&mut self.layout.tree_width, d.tree_width);
         fix(&mut self.layout.preview_height, d.preview_height);
         fix(&mut self.layout.details_width, d.details_width);
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| crate::remote::is_url(&s.path) && crate::remote::has_query(&s.path))
+        {
+            self.session = None;
+        }
     }
 }
 
@@ -162,6 +170,25 @@ mod tests {
         };
         save(&cfg, &s2).unwrap();
         assert_eq!(load(&cfg), s2);
+    }
+
+    #[test]
+    fn a_url_with_a_query_is_never_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings {
+            session: Some(Session {
+                path: "https://h/a.corfs".into(),
+                ..session()
+            }),
+            ..Settings::default()
+        };
+        save(dir.path(), &s).unwrap();
+        assert_eq!(load(dir.path()), s, "a plain URL is kept");
+        s.session.as_mut().unwrap().path = "https://h/a.corfs?X-Amz-Signature=secret".into();
+        save(dir.path(), &s).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(!raw.contains("secret"), "{raw}");
+        assert_eq!(load(dir.path()).session, None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! CORFS viewer, stages 1, 2a (browsing) and 2b (pack / verify / extract and search as
-//! background tasks). The logic lives in plain modules that are tested without a window;
+//! CORFS viewer, stages 1, 2a (browsing), 2b (pack / verify / extract and search as
+//! background tasks) and 3a (archives opened by URL). The logic lives in plain modules that are tested without a window;
 //! this file and `commands` are the thin Tauri glue.
 
 mod commands;
@@ -12,12 +12,15 @@ mod natural;
 mod picks;
 mod preview;
 mod protocol;
+mod rangeserver;
 mod recent;
 mod registry;
+mod remote;
 mod search;
 mod selftest;
 mod settings;
 mod sorted;
+mod source;
 mod tasks;
 #[cfg(test)]
 mod testutil;
@@ -93,6 +96,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::open_archive,
+            commands::open_url,
+            commands::remote_stats,
             commands::pick_archive,
             commands::close_archive,
             commands::check_archive,

@@ -20,6 +20,10 @@
 //! - The path must pass spec §6.1 validation before any lookup; an unknown archive id,
 //!   a missing file or a directory is 404.
 //! - Bodies are copies (the response type owns its bytes), so their size is capped.
+//!
+//! A remote archive (stage 3a) is served the same way, from the Rust side: only the
+//! requested range is fetched from the server (one request), never the whole file
+//! first. The WebView never talks to the network itself.
 
 use crate::error::ErrorKind;
 use crate::listing::check_path;
@@ -204,12 +208,15 @@ fn respond(reg: &Registry, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         }
         Err(_) => return plain(StatusCode::NOT_FOUND, "no such archive"),
     };
-    let data = match opened.archive.get(&path) {
+    let data = match opened.archive.open(&path) {
         Ok(Some(d)) => d,
         Ok(None) => return plain(StatusCode::NOT_FOUND, "no such file"),
-        Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "corrupt archive"),
+        Err(e) if e.kind == ErrorKind::Corrupt => {
+            return plain(StatusCode::INTERNAL_SERVER_ERROR, "corrupt archive");
+        }
+        Err(_) => return plain(StatusCode::BAD_GATEWAY, "read failed"),
     };
-    let len = data.len() as u64;
+    let len = data.len();
     let range = req
         .headers()
         .get(header::RANGE)
@@ -233,13 +240,14 @@ fn respond(reg: &Registry, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         None => (StatusCode::OK, 0, len.saturating_sub(1)),
     };
     let body_len = if len == 0 { 0 } else { end - start + 1 };
-    // In range: `start < len`, `end < len`, and both fit in usize because `data` does.
     let body = if head || body_len == 0 {
         Vec::new()
     } else {
-        data.get(start as usize..=end as usize)
-            .unwrap_or_default()
-            .to_vec()
+        match data.read(start, body_len) {
+            Ok(b) if b.len() as u64 == body_len => b,
+            Ok(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "short read"),
+            Err(_) => return plain(StatusCode::BAD_GATEWAY, "read failed"),
+        }
     };
     let mut r = Response::new(body);
     *r.status_mut() = status;

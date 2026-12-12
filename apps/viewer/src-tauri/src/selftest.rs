@@ -16,6 +16,12 @@
 //! source, search for a known name, cancel a deliberately slowed verify part way, and
 //! check that a forged dialog token is refused.
 //!
+//! Stage 3a adds the archive on the command line again, by URL, from a local HTTP
+//! server (`rangeserver`, 127.0.0.1 only, started here): it opens as a remote archive,
+//! lists, serves a range through the `corfs:` scheme (fetched from the server by the
+//! Rust side), counts requests, refuses verify and search, refuses a non-HTTP URL, and
+//! a URL with a query string does not enter the recent list.
+//!
 //! Kept apart from the app: without the variable nothing here runs, and the report
 //! command refuses to do anything. Settings and the recent list go to a throwaway
 //! directory ([`config_dir`]), so a self-test never touches the user's own.
@@ -63,6 +69,9 @@ struct Expect {
     /// The generated tree the tools work on (inside the throwaway config directory).
     work: std::path::PathBuf,
     tree_files: u64,
+    /// The archive's URL on the local server (stage 3a), and the server.
+    url: String,
+    server: Option<crate::rangeserver::Server>,
 }
 
 /// Files of the tree the self-test packs: (path, contents). Many small files so that a
@@ -165,7 +174,8 @@ pub fn start<R: Runtime>(webview: &Webview<R>, archive: Option<&str>) {
 fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
     let shared = app.state::<Shared>();
     let (id, _) = shared.registry.open(std::path::Path::new(path), None)?;
-    let archive = shared.registry.get(id)?.archive.clone();
+    let opened = shared.registry.get(id)?;
+    let archive = opened.archive.local()?.clone();
     let mut entries = archive.entries();
     let (mut file, mut image, mut sjis) = (None, None, None);
     while let Some(e) = entries.next()? {
@@ -190,7 +200,8 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
         }
     }
     // What the root looks like in the UI's order (the first page is enough).
-    let root = crate::listing::list_dir(&archive, "", None, crate::listing::MAX_LIMIT, false)?;
+    let root =
+        crate::listing::list_dir(&opened.archive, "", None, crate::listing::MAX_LIMIT, false)?;
     let kinds: String = root
         .entries
         .iter()
@@ -213,10 +224,12 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
         len,
         has_image: image.is_some(),
         kinds,
-        name,
+        name: name.clone(),
         has_sjis: sjis.is_some(),
         work: Default::default(),
         tree_files: 0,
+        url: String::new(),
+        server: None,
     });
     // The tree for the tools, in the throwaway directory (removed by `cleanup`).
     let work = config_dir()
@@ -228,9 +241,14 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
         std::fs::create_dir_all(p.parent().unwrap_or(&work))?;
         std::fs::write(p, data)?;
     }
+    // The same archive by URL. The server's threads outlive this value.
+    let server = crate::rangeserver::Server::try_start(std::path::PathBuf::from(path))?;
+    let url = server.url(&name);
     if let Some(x) = EXPECT.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
         x.work = work.clone();
         x.tree_files = files.len() as u64;
+        x.url = url.clone();
+        x.server = Some(server);
     }
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     Ok(format!(
@@ -335,6 +353,35 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
     const ce = await end(slow);
     out.slow = ce.end.outcome + ':' + ce.progress.files;
     await T.invoke('close_archive', {{ id: made.id }});
+    // ---- Stage 3a: the archive by URL. ----
+    const remoteUrl = {url};
+    const kindOf = async (f) => {{ try {{ await f(); return 'accepted'; }} catch (e) {{ return e.kind; }} }};
+    out.ftp = await kindOf(() => T.invoke('open_url', {{ url: 'ftp://127.0.0.1/a.corfs' }}));
+    const rem = await T.invoke('open_url', {{ url: remoteUrl + '#fragment' }});
+    out.remote = rem.info.remote;
+    out.remotePath = rem.info.path;
+    const rp = await T.invoke('list_dir', {{ id: rem.id, dir: '', after: null, limit: 1000, dirsOnly: false }});
+    out.remoteKinds = rp.entries.map(e => e.kind[0]).join('');
+    const rr = await fetch(T.convertFileSrc(rem.id + '/' + {file}, 'corfs'), {{ headers: {{ Range: 'bytes=0-15' }} }});
+    out.remoteStatus = rr.status;
+    out.remoteHead = Array.from(new Uint8Array(await rr.arrayBuffer()), b => b.toString(16).padStart(2, '0')).join('');
+    if (img) out.remoteImg = await new Promise(res => {{
+      const i = new Image();
+      i.onload = () => res(i.naturalWidth + 'x' + i.naturalHeight);
+      i.onerror = () => res('error');
+      i.src = T.convertFileSrc(rem.id + '/' + img, 'corfs');
+    }});
+    const st = await T.invoke('remote_stats', {{ id: rem.id }});
+    out.remoteRequests = st.requests;
+    out.remoteBytes = st.bytes;
+    out.remoteVerify = await kindOf(() => T.invoke('start_verify', {{ id: rem.id }}));
+    out.remoteSearch = await kindOf(() => T.invoke('start_search', {{ id: rem.id, scope: '', pattern: 'x' }}));
+    const signed = await T.invoke('open_url', {{ url: remoteUrl + '?X-Amz-Signature=secret' }});
+    const recent = await T.invoke('recent_list');
+    out.recentUrl = recent.some(r => r.path === remoteUrl);
+    out.recentQuery = recent.some(r => r.path.includes('?'));
+    await T.invoke('close_archive', {{ id: signed.id }});
+    await T.invoke('close_archive', {{ id: rem.id }});
   }} catch (e) {{ out.error = String(e && e.message || e); }}
   await T.invoke('self_test_report', {{ report: JSON.stringify(out) }});
 }})();"#,
@@ -342,6 +389,7 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
         image = image.as_deref().map_or("null".into(), q),
         sjis = sjis.as_deref().map_or("null".into(), q),
         work = q(&work.display().to_string()),
+        url = q(&url),
     ))
 }
 
@@ -432,6 +480,53 @@ pub fn self_test_report(app: AppHandle, report: String) -> AppResult<()> {
                     .is_some_and(|n| n > 0 && n < x.tree_files)
             }),
         ),
+        ("non-HTTP URL refused", r["ftp"] == "invalid_url"),
+        ("opened by URL as remote", r["remote"] == true),
+        (
+            "URL kept without its fragment",
+            r["remotePath"] == x.url.as_str(),
+        ),
+        (
+            "remote listing matches",
+            r["remoteKinds"]
+                .as_str()
+                .is_some_and(|k| x.kinds.starts_with(k) && !k.is_empty()),
+        ),
+        (
+            "remote range through the scheme is 206",
+            r["remoteStatus"] == 206,
+        ),
+        ("remote bytes match", r["remoteHead"] == x.head.as_str()),
+        (
+            "remote image decoded",
+            !x.has_image || r["remoteImg"].as_str().is_some_and(|s| s != "error"),
+        ),
+        (
+            "remote requests counted",
+            r["remoteRequests"].as_u64().is_some_and(|n| n >= 2)
+                && r["remoteBytes"].as_u64().is_some_and(|n| n > 0),
+        ),
+        (
+            "the server saw every counted request",
+            x.server.as_ref().is_some_and(|s| {
+                r["remoteRequests"]
+                    .as_u64()
+                    .is_some_and(|n| n <= s.requests())
+            }),
+        ),
+        (
+            "verify refused for remote",
+            r["remoteVerify"] == "not_for_remote",
+        ),
+        (
+            "search refused for remote",
+            r["remoteSearch"] == "not_for_remote",
+        ),
+        ("URL in the recent list", r["recentUrl"] == true),
+        (
+            "no URL with a query in the recent list",
+            r["recentQuery"] == false,
+        ),
         ("no script error", r["error"].is_null()),
     ];
     let mut ok = true;
@@ -479,7 +574,7 @@ pub async fn self_test_slow_verify(
     id: crate::registry::ArchiveId,
 ) -> AppResult<crate::tasks::TaskId> {
     only_in_self_test()?;
-    let a = shared.registry.get(id)?.archive.clone();
+    let a = shared.registry.get(id)?.archive.local()?.clone();
     shared.tasks.start(
         crate::tasks::TaskKind::Verify,
         Some(id),

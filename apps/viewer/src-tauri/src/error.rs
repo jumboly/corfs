@@ -22,6 +22,24 @@ pub enum ErrorKind {
     Busy,
     /// The destination already exists; nothing is overwritten.
     Exists,
+    /// Not an `http://` / `https://` URL the viewer can open (`remote::normalize`).
+    InvalidUrl,
+    /// The operation reads the whole archive, which a remote archive cannot offer
+    /// (verify, extract, search).
+    NotForRemote,
+    // A remote request failed (`remote::classify`). An archive replaced on the server
+    // is `Changed`.
+    /// 404 / 410.
+    HttpNotFound,
+    /// 401 / 403: the viewer sends no credentials.
+    HttpDenied,
+    /// The server answered a Range request with the whole object.
+    HttpNoRange,
+    HttpTimeout,
+    /// No connection: unknown host, refused, unreachable.
+    HttpUnreachable,
+    /// Any other HTTP failure (5xx after retries, a malformed response).
+    Http,
     Io,
     /// A bug (e.g. a caught panic). Reported instead of taking the app down.
     Internal,
@@ -57,7 +75,8 @@ impl From<corfs::Error> for AppError {
         // I/O failure, instead of breaking the app.
         #[allow(unreachable_patterns)]
         let kind = match &e {
-            corfs::Error::Io(_) | corfs::Error::Remote(_) => ErrorKind::Io,
+            corfs::Error::Remote(m) => crate::remote::classify(m),
+            corfs::Error::Io(_) => ErrorKind::Io,
             corfs::Error::Format(F::InvalidPath(_)) | corfs::Error::InvalidInput(_) => {
                 ErrorKind::InvalidPath
             }
@@ -107,8 +126,10 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::InvalidPath);
         let e: AppError = corfs::Error::InvalidInput("bad".into()).into();
         assert_eq!(e.kind, ErrorKind::InvalidPath);
-        let e: AppError = corfs::Error::Remote("503".into()).into();
-        assert_eq!(e.kind, ErrorKind::Io);
+        let e: AppError = corfs::Error::Remote("bytes 0-9: HTTP 503".into()).into();
+        assert_eq!(e.kind, ErrorKind::Http);
+        let e: AppError = corfs::Error::Remote("bytes 0-9: HTTP 404".into()).into();
+        assert_eq!(e.kind, ErrorKind::HttpNotFound);
         let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
         let e: AppError = corfs::Error::Io(io).into();
         assert_eq!(e.kind, ErrorKind::Io);

@@ -2,7 +2,8 @@
 //!
 //! Every command is `async` so it runs off the main thread (a dialog waits for the
 //! user, a save copies a whole file), and every body runs inside `guard`, so a panic
-//! becomes an error the UI shows instead of a dead app.
+//! becomes an error the UI shows instead of a dead app. Commands that read an archive
+//! run on the blocking pool ([`blocking`]): a remote read waits on the network.
 
 use crate::Shared;
 use crate::error::{AppError, AppResult, ErrorKind, guard};
@@ -13,6 +14,7 @@ use crate::picks::{Picked, Role};
 use crate::preview::{self, Preview, TextEncoding};
 use crate::recent::{self, Recent};
 use crate::registry::{ArchiveId, ArchiveInfo};
+use crate::remote::{self, StatsView};
 use crate::settings::{self, Settings};
 use crate::sorted::{self, Sort, SortedPage};
 use crate::tasks::{Sink, TaskId, TaskKind};
@@ -39,30 +41,69 @@ fn config_dir(app: &AppHandle) -> AppResult<PathBuf> {
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
 }
 
-fn open(
-    app: &AppHandle,
-    shared: &Shared,
-    path: &Path,
-    expect: Option<&str>,
-) -> AppResult<OpenedArchive> {
-    let (id, info) = shared.registry.open(path, expect)?;
-    // The list is a convenience: failing to update it must not fail the open.
+/// Runs `f` on the async runtime's blocking pool. Async commands otherwise run on the
+/// runtime's few worker threads (not the UI thread), and a remote read can wait there
+/// for up to the HTTP timeouts; enough of those at once would stall every other
+/// command, local ones included.
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&AppHandle, &Shared) -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let shared = app.state::<Shared>();
+        guard(|| f(&app, &shared))
+    })
+    .await
+    .unwrap_or_else(|e| Err(AppError::new(ErrorKind::Internal, e.to_string())))
+}
+
+fn remember(app: &AppHandle, info: ArchiveInfo, id: ArchiveId) -> OpenedArchive {
+    // The list is a convenience: failing to update it must not fail the open. (It
+    // keeps no URL with a query string; see `recent::add`.)
     if let Ok(dir) = config_dir(app) {
         let _ = recent::add(&dir, &info.path);
     }
-    Ok(OpenedArchive { id, info })
+    OpenedArchive { id, info }
 }
 
-/// Opens `path`; with `expect` (the fingerprint saved by an earlier run) a file that is
-/// no longer the same fails with `Changed` instead (restoring the last session).
+/// Opens `path`, a file path or (from the recent list or the last session) a URL; with
+/// `expect` (the fingerprint saved by an earlier run) an archive that is no longer the
+/// same fails with `Changed` instead (restoring the last session).
 #[tauri::command]
 pub async fn open_archive(
     app: AppHandle,
-    shared: State<'_, Shared>,
     path: String,
     expect: Option<String>,
 ) -> AppResult<OpenedArchive> {
-    guard(|| open(&app, &shared, Path::new(&path), expect.as_deref()))
+    blocking(app, move |app, shared| {
+        let (id, info) = if remote::is_url(&path) {
+            shared.registry.open_url(&path, expect.as_deref())?
+        } else {
+            shared.registry.open(Path::new(&path), expect.as_deref())?
+        };
+        Ok(remember(app, info, id))
+    })
+    .await
+}
+
+/// Opens the archive at `url` (typed by the user): anything that is not an `http://` or
+/// `https://` URL fails with `InvalidUrl`, even if it would name a local file.
+#[tauri::command]
+pub async fn open_url(app: AppHandle, url: String) -> AppResult<OpenedArchive> {
+    blocking(app, move |app, shared| {
+        let (id, info) = shared.registry.open_url(&url, None)?;
+        Ok(remember(app, info, id))
+    })
+    .await
+}
+
+/// Requests and bytes of a remote archive so far; `None` for a local one.
+#[tauri::command]
+pub async fn remote_stats(
+    shared: State<'_, Shared>,
+    id: ArchiveId,
+) -> AppResult<Option<StatsView>> {
+    guard(|| Ok(shared.registry.get(id)?.stats()))
 }
 
 /// Native open dialog, then open. `None` when the user cancels.
@@ -83,7 +124,8 @@ pub async fn pick_archive(
         let p = p
             .into_path()
             .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
-        open(&app, &shared, &p, None).map(Some)
+        let (id, info) = shared.registry.open(&p, None)?;
+        Ok(Some(remember(&app, info, id)))
     })
 }
 
@@ -111,34 +153,36 @@ pub async fn check_archive(shared: State<'_, Shared>, id: ArchiveId) -> AppResul
 /// A page in key order, folders first (any directory size).
 #[tauri::command]
 pub async fn list_dir(
-    shared: State<'_, Shared>,
+    app: AppHandle,
     id: ArchiveId,
     dir: String,
     after: Option<Cursor>,
     limit: usize,
     dirs_only: bool,
 ) -> AppResult<Page> {
-    guard(|| {
+    blocking(app, move |_, shared| {
         let o = shared.registry.get(id)?;
         listing::list_dir(&o.archive, &dir, after.as_ref(), limit, dirs_only)
     })
+    .await
 }
 
 /// A page of the sorted listing, or `None` when the directory has more than
 /// `sorted::SORT_LIMIT` entries (the UI falls back to `list_dir`).
 #[tauri::command]
 pub async fn list_sorted(
-    shared: State<'_, Shared>,
+    app: AppHandle,
     id: ArchiveId,
     dir: String,
     sort: Sort,
     offset: usize,
     limit: usize,
 ) -> AppResult<Option<SortedPage>> {
-    guard(|| {
+    blocking(app, move |_, shared| {
         let o = shared.registry.get(id)?;
         sorted::page(&o.snapshots, &o.archive, &dir, sort, offset, limit)
     })
+    .await
 }
 
 /// Where an entry is in the list. For a sorted directory its index; for one in key
@@ -154,7 +198,7 @@ pub struct Located {
 /// `sort` is the order of a sorted directory, `None` for key order.
 #[tauri::command]
 pub async fn locate(
-    shared: State<'_, Shared>,
+    app: AppHandle,
     id: ArchiveId,
     dir: String,
     sort: Option<Sort>,
@@ -162,7 +206,7 @@ pub async fn locate(
     exact: bool,
     limit: usize,
 ) -> AppResult<Option<Located>> {
-    guard(|| {
+    blocking(app, move |_, shared| {
         let o = shared.registry.get(id)?;
         let a = &o.archive;
         if let Some(sort) = sort {
@@ -188,6 +232,7 @@ pub async fn locate(
         })
         .transpose()
     })
+    .await
 }
 
 #[derive(Serialize)]
@@ -205,17 +250,24 @@ pub struct FileInfo {
 }
 
 #[tauri::command]
-pub async fn stat(shared: State<'_, Shared>, id: ArchiveId, path: String) -> AppResult<FileInfo> {
-    guard(|| {
+pub async fn stat(app: AppHandle, id: ArchiveId, path: String) -> AppResult<FileInfo> {
+    blocking(app, move |_, shared| {
         let o = shared.registry.get(id)?;
         let s = listing::stat(&o.archive, &path)?;
         let (preview, encoding) = match s.kind {
             Kind::Dir => (None, None),
             Kind::File => {
-                // A slice of the mapping: nothing is copied.
-                let data = o.archive.get(&s.path)?.unwrap_or_default();
-                let head = &data[..data.len().min(preview::TEXT_PREVIEW_BYTES)];
-                let (p, e) = preview::classify(&s.path, head);
+                // Only the head, and only when the type depends on it: remotely that is
+                // one request of at most 64 KiB, or none.
+                let head = if preview::needs_head(&s.path) {
+                    match o.archive.open(&s.path)? {
+                        Some(b) => b.read(0, preview::TEXT_PREVIEW_BYTES as u64)?,
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let (p, e) = preview::classify(&s.path, &head);
                 (Some(p), e)
             }
         };
@@ -229,27 +281,35 @@ pub async fn stat(shared: State<'_, Shared>, id: ArchiveId, path: String) -> App
             encoding,
         })
     })
+    .await
 }
 
-/// Native save dialog for file `path`, then a streamed copy. The destination never
-/// comes from the WebView, so the UI cannot write anywhere the user did not choose.
-/// Returns the destination, or `None` when the user cancels.
+/// Bytes per read while saving: one request each for a remote archive, so large enough
+/// that a big file is not thousands of requests, small enough to hold in memory.
+const SAVE_CHUNK: u64 = 8 << 20;
+
+/// Native save dialog for file `path`, then a copy in chunks, checked against the
+/// file's CRC-32C (a remote file arrives in ranges, which the library cannot check).
+/// The destination never comes from the WebView, so the UI cannot write anywhere the
+/// user did not choose. Returns the destination, or `None` when the user cancels.
 #[tauri::command]
 pub async fn save_file(
     app: AppHandle,
     window: WebviewWindow,
-    shared: State<'_, Shared>,
     id: ArchiveId,
     path: String,
 ) -> AppResult<Option<String>> {
-    guard(|| {
+    blocking(app, move |app, shared| {
         let o = shared.registry.get(id)?;
-        listing::check_path(&path)?;
-        let mut src = o
+        let s = listing::stat(&o.archive, &path)?;
+        let (Kind::File, Some(crc)) = (s.kind, s.crc32c) else {
+            return Err(AppError::new(ErrorKind::NotAFile, path));
+        };
+        let src = o
             .archive
-            .open_file(&path)?
+            .open(&s.path)?
             .ok_or_else(|| AppError::new(ErrorKind::NotFound, path.clone()))?;
-        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        let name = s.path.rsplit('/').next().unwrap_or(&s.path).to_owned();
         // The dialog asks before replacing an existing file.
         let picked = app
             .dialog()
@@ -261,20 +321,38 @@ pub async fn save_file(
         let dest = dest
             .into_path()
             .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
-        let copied = std::fs::File::create(&dest).and_then(|mut out| {
-            std::io::copy(&mut src, &mut out)?;
-            out.sync_all()
-        });
-        if let Err(e) = copied {
-            // Do not leave a truncated copy that looks like the file.
+        if let Err(e) = copy_checked(&src, crc, &dest) {
+            // Do not leave a truncated or damaged copy that looks like the file.
             let _ = std::fs::remove_file(&dest);
             return Err(AppError::new(
-                ErrorKind::Io,
-                format!("{}: {e}", dest.display()),
+                e.kind,
+                format!("{}: {}", dest.display(), e.message),
             ));
         }
         Ok(Some(dest.display().to_string()))
     })
+    .await
+}
+
+fn copy_checked(src: &crate::source::Body<'_>, crc: u32, dest: &Path) -> AppResult<()> {
+    use std::io::Write;
+    let mut out = std::fs::File::create(dest)?;
+    let mut got = 0u32;
+    let mut at = 0u64;
+    while at < src.len() {
+        let chunk = src.read(at, SAVE_CHUNK)?;
+        if chunk.is_empty() {
+            return Err(AppError::new(ErrorKind::Io, "the file ended early"));
+        }
+        got = corfs_core::crc32c_append(got, &chunk);
+        out.write_all(&chunk)?;
+        at += chunk.len() as u64;
+    }
+    if got != crc {
+        return Err(AppError::new(ErrorKind::Corrupt, "checksum mismatch"));
+    }
+    out.sync_all()?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -408,7 +486,7 @@ pub async fn start_verify(
     id: ArchiveId,
 ) -> AppResult<TaskId> {
     guard(|| {
-        let a = shared.registry.get(id)?.archive.clone();
+        let a = shared.registry.get(id)?.archive.local()?.clone();
         shared
             .tasks
             .start(TaskKind::Verify, Some(id), sink(&app), jobs::verify(a))
@@ -428,6 +506,7 @@ pub async fn start_extract(
 ) -> AppResult<TaskId> {
     guard(|| {
         let o = shared.registry.get(id)?;
+        let a = o.archive.local()?.clone();
         listing::check_path(&dir)?;
         listing::ensure_dir(&o.archive, &dir)?;
         let mut out = shared.picks.get(&parent, Role::ExtractParent)?;
@@ -439,7 +518,7 @@ pub async fn start_extract(
             TaskKind::Extract,
             Some(id),
             sink(&app),
-            jobs::extract(o.archive.clone(), dir, out),
+            jobs::extract(a, dir, out),
         )
     })
 }
@@ -454,7 +533,7 @@ pub async fn start_search(
     pattern: String,
 ) -> AppResult<TaskId> {
     guard(|| {
-        let a = shared.registry.get(id)?.archive.clone();
+        let a = shared.registry.get(id)?.archive.local()?.clone();
         shared.tasks.start(
             TaskKind::Search,
             Some(id),

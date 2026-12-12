@@ -2,7 +2,9 @@
 //! that outlives its archive can only miss, never reach another archive.
 
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::remote::{Stats, StatsView};
 use crate::sorted::SnapshotCache;
+use crate::source::Source;
 use corfs::Archive;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -15,7 +17,10 @@ pub type ArchiveId = u32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveInfo {
+    /// The file path, or the URL of a remote archive (fragment dropped).
     pub path: String,
+    /// Opened by URL: browsing works, whole-archive scans (verify, extract, search) do not.
+    pub remote: bool,
     pub file_count: u64,
     pub archive_length: u64,
     pub block_count: usize,
@@ -26,23 +31,43 @@ pub struct ArchiveInfo {
     pub root_length: u64,
     /// Root table plus every index block.
     pub index_bytes: u64,
-    /// Identity of the file when it was opened (`len:mtime`), so the UI can tell at
-    /// the next launch whether the same file is still there.
+    /// Identity of what was opened, so the UI can tell at the next launch whether the
+    /// same archive is still there: `len:mtime` of a file, `remote:len:root CRC` of a
+    /// URL (both known without an extra request).
     pub fingerprint: String,
-    /// `/vsicorfs/<archive>` for "copy GDAL path" (`gdal::prefix`); `None` when no
-    /// GDAL path can name this file.
+    /// `/vsicorfs/<archive>` for "copy GDAL path" (`gdal::prefix`; a URL goes through
+    /// GDAL's `/vsicurl/`); `None` when no GDAL path can name this archive.
     pub gdal_prefix: Option<String>,
 }
 
 pub struct Opened {
-    pub archive: Archive,
-    path: PathBuf,
-    /// File identity at open time (docs/viewer-plan.md §5): a mapped file that is
-    /// modified in place shows changed bytes, and truncation can raise SIGBUS. We
-    /// cannot prevent that, but we can notice it and stop reading.
-    stamp: Stamp,
+    pub archive: Source,
+    origin: Origin,
     /// Sorted listings of recently shown small directories; dropped with the archive.
     pub snapshots: SnapshotCache,
+}
+
+enum Origin {
+    File {
+        path: PathBuf,
+        /// File identity at open time (docs/viewer-plan.md §5): a mapped file that is
+        /// modified in place shows changed bytes, and truncation can raise SIGBUS. We
+        /// cannot prevent that, but we can notice it and stop reading.
+        stamp: Stamp,
+    },
+    /// Not watched for changes: the library checks the server's ETag and length on
+    /// every response instead, and a check would cost a request.
+    Url { stats: Arc<Stats> },
+}
+
+impl Opened {
+    /// Requests and bytes so far; `None` for a local archive.
+    pub fn stats(&self) -> Option<StatsView> {
+        match &self.origin {
+            Origin::File { .. } => None,
+            Origin::Url { stats } => Some(stats.view()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +92,23 @@ impl Stamp {
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map_or_else(|| "-".to_owned(), |d| d.as_nanos().to_string());
         format!("{}:{t}", self.len)
+    }
+}
+
+fn info(archive: &Source, path: String, fingerprint: String, gdal: Option<String>) -> ArchiveInfo {
+    let h = archive.header();
+    ArchiveInfo {
+        path,
+        remote: matches!(archive, Source::Remote(_)),
+        file_count: archive.file_count(),
+        archive_length: h.archive_length,
+        block_count: archive.block_count(),
+        case_insensitive: h.case_insensitive,
+        root_offset: h.root.offset,
+        root_length: h.root.length,
+        index_bytes: archive.index_bytes(),
+        fingerprint,
+        gdal_prefix: gdal,
     }
 }
 
@@ -113,37 +155,59 @@ impl Registry {
                 path.display().to_string(),
             ));
         }
-        let archive = Archive::open(path)?;
-        let h = archive.header();
+        let archive = Source::Local(Archive::open(path)?);
         let shown = path.display().to_string();
-        let info = ArchiveInfo {
-            gdal_prefix: crate::gdal::prefix(&shown),
-            path: shown,
-            file_count: archive.file_count(),
-            archive_length: h.archive_length,
-            block_count: archive.block_count(),
-            case_insensitive: h.case_insensitive,
-            root_offset: h.root.offset,
-            root_length: h.root.length,
-            index_bytes: archive.index_bytes(),
-            fingerprint: stamp.fingerprint(),
-        };
+        let info = info(
+            &archive,
+            shown.clone(),
+            stamp.fingerprint(),
+            crate::gdal::prefix(&shown),
+        );
+        let id = self.insert(Opened {
+            archive,
+            origin: Origin::File {
+                path: path.to_path_buf(),
+                stamp,
+            },
+            snapshots: SnapshotCache::default(),
+        })?;
+        Ok((id, info))
+    }
+
+    /// Opens the archive at `url` (any accepted spelling; see `remote::normalize`). With
+    /// `expect`, an archive that no longer has that fingerprint is refused with `Changed`.
+    /// Blocks for the first request (or two).
+    pub fn open_url(&self, url: &str, expect: Option<&str>) -> AppResult<(ArchiveId, ArchiveInfo)> {
+        let url = crate::remote::normalize(url)?;
+        let (remote, stats) = crate::remote::open(&url)?;
+        let h = remote.header();
+        let fingerprint = format!("remote:{}:{:08x}", h.archive_length, h.root.crc32c);
+        if expect.is_some_and(|e| e != fingerprint) {
+            return Err(AppError::new(
+                ErrorKind::Changed,
+                "the archive at the URL is not the same",
+            ));
+        }
+        let archive = Source::Remote(remote);
+        let gdal = crate::gdal::prefix(&format!("/vsicurl/{url}"));
+        let info = info(&archive, url, fingerprint, gdal);
+        let id = self.insert(Opened {
+            archive,
+            origin: Origin::Url { stats },
+            snapshots: SnapshotCache::default(),
+        })?;
+        Ok((id, info))
+    }
+
+    fn insert(&self, opened: Opened) -> AppResult<ArchiveId> {
         let mut s = self.state();
         s.next = s
             .next
             .checked_add(1)
             .ok_or_else(|| AppError::new(ErrorKind::Internal, "archive ids exhausted"))?;
         let id = s.next;
-        s.open.insert(
-            id,
-            Arc::new(Opened {
-                archive,
-                path: path.to_path_buf(),
-                stamp,
-                snapshots: SnapshotCache::default(),
-            }),
-        );
-        Ok((id, info))
+        s.open.insert(id, Arc::new(opened));
+        Ok(id)
     }
 
     pub fn close(&self, id: ArchiveId) -> bool {
@@ -151,7 +215,8 @@ impl Registry {
     }
 
     /// The archive `id`, after checking that its file still looks as it did when it
-    /// was opened. A changed archive is closed and reported as `Changed`.
+    /// was opened (local archives only). A changed archive is closed and reported as
+    /// `Changed`.
     pub fn get(&self, id: ArchiveId) -> AppResult<Arc<Opened>> {
         let opened = self.state().open.get(&id).cloned().ok_or_else(|| {
             AppError::new(
@@ -159,11 +224,16 @@ impl Registry {
                 format!("archive {id} is not open"),
             )
         })?;
-        if stamp(&opened.path).ok() != Some(opened.stamp) {
+        if let Origin::File {
+            path,
+            stamp: at_open,
+        } = &opened.origin
+            && stamp(path).ok() != Some(*at_open)
+        {
             self.close(id);
             return Err(AppError::new(
                 ErrorKind::Changed,
-                opened.path.display().to_string(),
+                path.display().to_string(),
             ));
         }
         Ok(opened)
@@ -185,7 +255,13 @@ mod tests {
         assert!(!info.case_insensitive);
         assert_eq!(info.archive_length, std::fs::metadata(&p).unwrap().len());
         assert_eq!(
-            r.get(id).unwrap().archive.get("x/a.txt").unwrap(),
+            r.get(id)
+                .unwrap()
+                .archive
+                .local()
+                .unwrap()
+                .get("x/a.txt")
+                .unwrap(),
             Some(&b"hello"[..])
         );
         let (id2, _) = r.open(&p, None).unwrap();

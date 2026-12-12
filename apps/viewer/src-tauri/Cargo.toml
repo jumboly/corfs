@@ -18,7 +18,8 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-corfs = { path = "../../../crates/corfs" }
+# `http`: archives opened by URL (stage 3a), read with the library's own HTTP Range source.
+corfs = { path = "../../../crates/corfs", features = ["http"] }
 # Only for `validate_path`: the protocol handler rejects malformed paths before any lookup.
 corfs-core = { path = "../../../crates/corfs-core" }
 tauri = { version = "2", features = [] }

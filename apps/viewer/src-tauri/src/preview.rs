@@ -108,13 +108,23 @@ pub fn image_type(name: &str) -> Option<&'static str> {
     IMAGE_TYPES.iter().find(|(e, _)| *e == ext).map(|(_, t)| *t)
 }
 
+fn text_extension(name: &str) -> bool {
+    image_type(name).is_none()
+        && extension(name).is_some_and(|e| TEXT_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// Whether [`classify`] looks at the bytes of `name` at all. When it does not, the head
+/// need not be read (for a remote archive that saves a request per selected file).
+pub fn needs_head(name: &str) -> bool {
+    text_extension(name)
+}
+
 /// How to preview `name` given its first bytes, and for text the encoding to start with.
 pub fn classify(name: &str, head: &[u8]) -> (Preview, Option<TextEncoding>) {
     if image_type(name).is_some() {
         return (Preview::Image, None);
     }
-    let text_ext = extension(name).is_some_and(|e| TEXT_EXTENSIONS.contains(&e.as_str()));
-    match text_ext.then(|| text_encoding(head)).flatten() {
+    match text_extension(name).then(|| text_encoding(head)).flatten() {
         Some(enc) => (Preview::Text, Some(enc)),
         None => (Preview::Binary, None),
     }

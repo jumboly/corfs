@@ -392,7 +392,7 @@ mod tests {
             }
             inner(ev);
         });
-        let a = reg.get(id).unwrap().archive.clone();
+        let a = reg.get(id).unwrap().archive.local().unwrap().clone();
         let t = tasks
             .start(TaskKind::Verify, Some(id), sink, verify(a))
             .unwrap();
