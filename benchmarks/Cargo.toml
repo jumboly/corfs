@@ -1,0 +1,12 @@
+[package]
+name = "corfs-benchmarks"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+corfs = { path = "../crates/corfs" }
+# Stored-only ZIP64 baseline; compression back ends are not needed.
+zip = { version = "8", default-features = false }
