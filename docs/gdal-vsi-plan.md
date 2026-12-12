@@ -1,6 +1,7 @@
 # GDAL 仮想ファイルシステム（VSI）対応の計画
 
-状態: **計画のみ・未着手**。着手は、エントリーキー導入のフォーマット変更（`spec/format.md` 6 節）が実装・再計測された後。
+状態: **段階 1 実装済み**（ローカルのアーカイブ、`bindings/gdal/`。使い方と制約は `bindings/gdal/README.md`）。
+検証は macOS aarch64 + GDAL 3.12.3 のみ。リモート（段階 2）と配布（段階 3）は未着手。
 
 ## 1. 目的
 
@@ -84,6 +85,33 @@ unlink / mkdir / rename / write などは登録しない。
 1. ローカルのアーカイブ + open / stat / read_dir / read。`ogrinfo` で Shapefile が開けるところまで。
 2. GDAL の VSI を `RangeSource` にしたリモート対応、アーカイブのレジストリ。
 3. 配布物（各 OS 向けのプラグインのビルド手順、`GDAL_DRIVER_PATH` の設定方法の文書化）。
+
+**段階 1 で実装したもの**（段階 2 のレジストリを含む）:
+
+- `/vsicorfs/` の stat / read_dir / open / read / seek / tell / eof / close、GDAL 3.10 以上では error / clear_err。
+  flush も登録した（何もせず成功）。Shapefile ドライバーは読み取り専用のハンドルも閉じるときに flush し、未登録だと GDAL がエラーを出すため。
+- 最低 GDAL 3.0（`VSIInstallPluginHandler`・確保関数・`read_dir` の件数上限が揃う版）。構造体のフィールドは版を見て、存在するものだけ書く
+  （3.2 で `nBufferSize` / `nCacheSize` / `sibling_files`、3.7 で `advise_read`、3.10 で `error` / `clear_err` が追加された）。GDAL 側のバッファリングは使わない（mmap からの複写がもう 1 段増えるだけ）。
+- `GDAL_DRIVER_PATH` からの読み込み（`gdal_corfs.<so|dylib|dll>` → `GDALRegister_corfs`）と、明示登録の `corfs_gdal_register()`。
+- アーカイブのレジストリ（正規化したパス → `Archive`、16 件、LRU、長さと更新日時が変われば開き直す）。
+- `read_dir` は件数上限 + 1 件まで返す。GDAL は「上限を超えた」ことでしか打ち切りを知らないため（`GDALOpenInfo::GetSiblingFiles`）。
+- テスト: Shapefile（`.cpg` 付き、ディレクトリとしても）・GeoTIFF・COG の結果が展開したファイルと一致、書き込みの拒否、壊れた入力、
+  大文字・小文字を区別しないアーカイブ、5,000 ファイルのディレクトリ、`/vsimem/` と同じ eof・位置の振る舞い、複数スレッドからの同時読み出し。
+
+**段階 2 に向けて観測したこと**（GDAL 3.12.3、1 コマンドあたりのコールバック回数）:
+
+| コマンド | 直下が少ないディレクトリ | 直下 5,000 ファイル |
+|---|---|---|
+| `gdalinfo` GeoTIFF（外部 `.ovr` 付き） | stat 4、open 2、read_dir 1 | stat 64、open 18、read_dir 2 |
+| `gdalinfo` COG | stat 2、open 1、read_dir 1 | stat 53、open 11、read_dir 1 |
+| `ogrinfo -al` Shapefile | open 8、stat・read_dir なし | 同じ |
+| `ogrinfo -al -so` ディレクトリ | stat 2、open 13、read_dir 2 | 同じ |
+
+列挙が上限を超えると、存在しない付随ファイルの確認が数十回の stat / open になる。リモートではこれらが同じインデックスブロックに当たる限りキャッシュで済むが、
+ブロック取得と同時に「このディレクトリに無いこと」を答えられるか（否定のキャッシュ）が段階 2 の要点になる。
+
+**残り**: 段階 2 のリモート対応（`/vsicorfs/{/vsicurl/…}/…`。今は「not supported yet」のエラー）。レジストリは今はアーカイブを開く間ロックを保持する（ローカルでは一瞬）が、
+リモートではリクエストの間ロックを持たない形に変える必要がある。段階 3 の配布、Linux・Windows でのビルドと読み込み、QGIS・Python からの利用の確認。
 
 GDAL 本体への取り込み（upstream）は、フォーマットの互換性保証を開始した後の話であり、ここでは扱わない。
 

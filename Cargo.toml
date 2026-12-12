@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*", "benchmarks"]
-exclude = ["poc"]
+exclude = ["poc", "bindings/gdal"]
 resolver = "3"
 
 [workspace.package]

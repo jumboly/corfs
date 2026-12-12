@@ -1,0 +1,27 @@
+[package]
+name = "corfs-gdal"
+version = "0.1.0"
+description = "GDAL virtual file system (/vsicorfs/) plugin for CORFS archives"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+publish = false
+
+# Not a member of the root workspace (it is in its `exclude` list): this crate only
+# links and tests where GDAL is installed, and must not break `cargo test --workspace`.
+[workspace]
+
+[lib]
+# A C ABI shared library loaded by GDAL. The rlib is only there so that `cargo test`
+# rebuilds the library before the integration tests: with a cdylib alone it does not,
+# and the tests would load a stale plugin.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+corfs = { path = "../../crates/corfs" }
+# `struct stat` (GDAL's VSIStatBufL), errno and dlopen; hand-writing their
+# per-platform layouts would be the fragile part of the FFI.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
