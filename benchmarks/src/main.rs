@@ -52,6 +52,7 @@ fn hash(x: u64) -> u64 {
 /// `struct rusage` as 18 words, declared by hand so the crate needs no `libc`.
 /// On 64-bit macOS/Linux the two timevals take words 0..4, then `ru_maxrss` (4),
 /// `ixrss`, `idrss`, `isrss`, `ru_minflt` (8), `ru_majflt` (9), ...
+#[cfg(unix)]
 fn rusage() -> [i64; 18] {
     #[repr(C)]
     struct RUsage([i64; 18]);
@@ -62,6 +63,13 @@ fn rusage() -> [i64; 18] {
     // SAFETY: `RUsage` is at least as large as `struct rusage` on 64-bit macOS/Linux.
     unsafe { getrusage(0, &mut r) };
     r.0
+}
+
+/// The benchmarks are run on macOS/Linux; elsewhere the tool only has to build,
+/// so resource figures read as zero rather than pulling in a platform API.
+#[cfg(not(unix))]
+fn rusage() -> [i64; 18] {
+    [0; 18]
 }
 
 /// Peak RSS in bytes (macOS reports bytes, Linux KiB).
@@ -1152,12 +1160,30 @@ struct CountingFile {
 
 impl RangeSource for CountingFile {
     fn read_range(&self, offset: u64, len: u64) -> corfs::Result<Vec<u8>> {
-        use std::os::unix::fs::FileExt;
         use std::sync::atomic::Ordering::Relaxed;
         self.reqs.fetch_add(1, Relaxed);
         self.bytes.fetch_add(len, Relaxed);
         let mut buf = vec![0; len as usize];
-        self.file.read_exact_at(&mut buf, offset)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(&mut buf, offset)?;
+        }
+        #[cfg(windows)]
+        {
+            // `seek_read` may return short; it has no `read_exact` counterpart.
+            use std::os::windows::fs::FileExt;
+            let mut done = 0;
+            while done < buf.len() {
+                let n = self
+                    .file
+                    .seek_read(&mut buf[done..], offset + done as u64)?;
+                if n == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                done += n;
+            }
+        }
         Ok(buf)
     }
 
