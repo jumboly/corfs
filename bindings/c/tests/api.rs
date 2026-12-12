@@ -505,70 +505,9 @@ fn url_unsupported_without_http() {
 #[cfg(feature = "http")]
 mod remote {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// A minimal HTTP/1.1 server for one object with `Range` support, one request per
-    /// connection. Counts requests.
-    fn serve(data: Vec<u8>) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/t.corfs", listener.local_addr().unwrap());
-        let data = Arc::new(data);
-        let count = Arc::new(AtomicUsize::new(0));
-        let c = count.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                c.fetch_add(1, Ordering::SeqCst);
-                let data = data.clone();
-                std::thread::spawn(move || respond(stream, &data));
-            }
-        });
-        (url, count)
-    }
-
-    fn respond(stream: TcpStream, data: &[u8]) {
-        let mut r = BufReader::new(stream.try_clone().unwrap());
-        let mut range = None;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if r.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
-            }
-            let l = line.trim_end();
-            if l.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = l.split_once(':') {
-                if k.eq_ignore_ascii_case("range") {
-                    range = Some(v.trim().to_owned());
-                }
-            }
-        }
-        let total = data.len() as u64;
-        let mut w = stream;
-        let parsed = range.as_deref().and_then(|r| {
-            let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
-            Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
-        });
-        let Some((start, end)) = parsed.filter(|&(a, b)| a <= b && a < total) else {
-            let head = format!(
-                "HTTP/1.1 416 X\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            let _ = w.write_all(head.as_bytes());
-            return;
-        };
-        let end = end.min(total - 1);
-        let body = &data[start as usize..=end as usize];
-        let head = format!(
-            "HTTP/1.1 206 X\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = w.write_all(head.as_bytes());
-        let _ = w.write_all(body);
-    }
+    use common::serve;
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
 
     fn open_url(url: &str) -> Result<*mut CorfsArchive, i32> {
         let mut a = null_mut();
