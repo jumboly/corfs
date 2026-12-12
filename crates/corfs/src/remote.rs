@@ -12,7 +12,7 @@ mod http;
 pub use http::HttpSource;
 
 use crate::index::{self, Index};
-use crate::{DirEntry, Error, Metadata, Result};
+use crate::{DirEntry, Error, Found, ListKinds, Metadata, Result};
 use corfs_core::{Extent, Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -157,6 +157,12 @@ impl RemoteArchive {
         self.root().map_or(0, |r| r.len())
     }
 
+    /// As [`Archive::index_bytes`](crate::Archive::index_bytes): from the root, which is
+    /// in memory, so no request is made.
+    pub fn index_bytes(&self) -> u64 {
+        index::index_bytes(self)
+    }
+
     /// Whole file contents, CRC-checked against the index entry.
     pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let Some(e) = index::file(self, path)? else {
@@ -246,6 +252,15 @@ impl RemoteArchive {
         index::metadata(self, path)
     }
 
+    /// As [`Archive::lookup`](crate::Archive::lookup). A file in a case-sensitive
+    /// archive costs at most one block fetch, as [`get`](Self::get) (and shares it with a
+    /// following `get`); in a case-insensitive archive each ancestor directory adds a
+    /// lookup of its own, so up to one block fetch per path component (fewer when blocks
+    /// are shared or cached).
+    pub fn lookup(&self, path: &str) -> Result<Option<Found>> {
+        index::lookup(self, path)
+    }
+
     /// Immediate children of `dir`: its files, then its subdirectories, each group in
     /// key order (spec §6.2; not a mixed name order, and in a case-insensitive archive
     /// `ab` comes before `a`). Names are as spelled in the archive.
@@ -262,6 +277,18 @@ impl RemoteArchive {
         f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>> {
         index::for_each_dir_entry(self, dir, after, f)
+    }
+
+    /// As [`Archive::for_each_dir_entry_by_kind`](crate::Archive::for_each_dir_entry_by_kind):
+    /// fetches only the blocks holding the range of the kinds asked for.
+    pub fn for_each_dir_entry_by_kind<B>(
+        &self,
+        dir: &str,
+        kinds: ListKinds,
+        after: Option<(&str, Metadata)>,
+        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>> {
+        index::for_each_dir_entry_by_kind(self, dir, kinds, after, f)
     }
 
     pub fn open_file(&self, path: &str) -> Result<Option<RemoteFile>> {

@@ -6,21 +6,25 @@
 pub mod diff;
 mod extract;
 mod index;
+mod progress;
 mod reader;
 pub mod remote;
 mod tree;
 mod writer;
 
 pub use corfs_core::{Error as FormatError, Extent, Header};
-pub use extract::extract;
-pub use index::{DirEntry, Metadata};
+pub use extract::{extract, extract_dir, extract_dir_with_progress};
+pub use index::{DirEntry, Found, ListKinds, Metadata};
+pub use progress::Progress;
 pub use reader::{Archive, Entries, Entry, File};
-pub use writer::{ArchiveWriter, Dedup, Stats, WriteOptions, pack_dir};
+pub use writer::{ArchiveWriter, Dedup, Stats, WriteOptions, pack_dir, pack_dir_with_progress};
 
 use std::fmt;
 use std::io;
 use std::path::Path;
 
+/// Errors of every operation. A cancelled operation (see [`Progress`]) fails with an
+/// `Io` error for which [`Error::is_cancelled`] is true.
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),

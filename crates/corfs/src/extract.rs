@@ -1,8 +1,11 @@
+use crate::progress::{CHUNK, Progress, Reporter};
+use crate::reader::crc_reporting;
 use crate::tree::{Conflict, DirTracker, split_parent};
-use crate::{Archive, Entry, Error, Result, io_at};
-use corfs_core::{crc32c, fold_ascii};
+use crate::{Archive, Entry, Error, Metadata, Result, io_at};
+use corfs_core::{fold_ascii, validate_path};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 /// Writes every file and directory of `archive` below `out_dir` and returns the file
@@ -20,6 +23,51 @@ use std::path::{Path, PathBuf};
 /// A failed extract leaves whatever it wrote so far in `out_dir`; remove it before
 /// retrying.
 pub fn extract(archive: &Archive, out_dir: &Path) -> Result<u64> {
+    extract_dir_with_progress(archive, "", out_dir, |_| ControlFlow::Continue(()))
+}
+
+/// [`extract`] restricted to the subtree of directory `dir` (`""` is the whole
+/// archive): its contents, at any depth, are written below `out_dir` with paths
+/// relative to `dir` (so `out_dir` takes the place of `dir`, which is not created
+/// itself). The same rules as `extract` apply to `out_dir` and to every file and
+/// directory written. `dir` may be given in any ASCII case in a case-insensitive
+/// archive. A `dir` that does not exist or is a file is an error, found before
+/// `out_dir` is touched.
+///
+/// Only the index range of the subtree is read (see [`Archive::entries_in`]).
+pub fn extract_dir(archive: &Archive, dir: &str, out_dir: &Path) -> Result<u64> {
+    extract_dir_with_progress(archive, dir, out_dir, |_| ControlFlow::Continue(()))
+}
+
+/// [`extract_dir`] with progress reports and cancellation (see [`Progress`] for when
+/// `progress` is called; `total_files` is the header's file count for the whole archive,
+/// `None` for a subtree; paths are full archive paths).
+///
+/// Cancelling fails with an error for which [`Error::is_cancelled`] is true. Like any
+/// other failure it leaves what was written so far in `out_dir`, including a partly
+/// written file when the stop came within one: this function never deletes anything.
+/// A caller that wants no partial output removes `out_dir` itself.
+pub fn extract_dir_with_progress(
+    archive: &Archive,
+    dir: &str,
+    out_dir: &Path,
+    progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
+) -> Result<u64> {
+    // `metadata` finds nothing at an invalid path; say what is wrong with it instead.
+    if !dir.is_empty() {
+        validate_path(dir.as_bytes())?;
+    }
+    match archive.metadata(dir)? {
+        Some(Metadata::Dir) => {}
+        Some(Metadata::File { .. }) => {
+            return Err(Error::InvalidInput(format!("{dir}: not a directory")));
+        }
+        None => return Err(Error::InvalidInput(format!("{dir}: no such directory"))),
+    }
+    let total = dir.is_empty().then(|| archive.file_count());
+    let mut rep = Reporter::new(progress, total);
+    // Paths below `dir` start with it and a '/' (folding keeps lengths).
+    let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
     match fs::symlink_metadata(out_dir) {
         Ok(m) if m.is_dir() => {
             let mut it = fs::read_dir(out_dir).map_err(|e| io_at(out_dir, e))?;
@@ -56,17 +104,22 @@ pub fn extract(archive: &Archive, out_dir: &Path) -> Result<u64> {
     let mut tree = DirTracker::new(false);
     let mut closed = Vec::new();
     let mut count = 0;
-    let mut entries = archive.entries();
+    let mut entries = archive.entries_in(dir)?;
     while let Some(entry) = entries.next()? {
-        let (path, file) = match entry {
+        let (full, file) = match entry {
             Entry::File { path, data, extent } => (path, Some((data, extent))),
             Entry::Dir { path } => (path, None),
         };
-        // `entries` has validated the path, so it cannot escape `out_dir`.
+        // `entries` has validated the path, so it cannot escape `out_dir`, and so has
+        // the part below `dir`: whole components of it.
         let corrupt = |cause| Error::Corrupt {
-            at: path.to_owned(),
+            at: full.to_owned(),
             cause,
         };
+        let path = full
+            .get(skip..)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| corrupt(corfs_core::Error::Corrupt("path outside the subtree")))?;
         let conflict = |_: Conflict| {
             corrupt(corfs_core::Error::Corrupt(
                 "path is both a file and a directory",
@@ -74,11 +127,13 @@ pub fn extract(archive: &Archive, out_dir: &Path) -> Result<u64> {
         };
         if cfg!(windows) && path.split('/').any(|c| !windows_safe(c)) {
             return Err(Error::InvalidInput(format!(
-                "{path}: not a valid file name on Windows"
+                "{full}: not a valid file name on Windows"
             )));
         }
         if let Some((data, extent)) = file {
-            if crc32c(data) != extent.crc32c {
+            // Checked before writing, so a corrupt file is never written. Its bytes
+            // count as done when written.
+            if crc_reporting(data, &mut rep, full, false)? != extent.crc32c {
                 return Err(corrupt(corfs_core::Error::ChecksumMismatch));
             }
         }
@@ -102,7 +157,7 @@ pub fn extract(archive: &Archive, out_dir: &Path) -> Result<u64> {
         for (i, d) in dirs.iter().enumerate() {
             target.push(utf8(d));
             if i >= first_new {
-                fs::create_dir(&target).map_err(|e| at(&target, path, e))?;
+                fs::create_dir(&target).map_err(|e| at(&target, full, e))?;
             }
         }
         target.push(utf8(name));
@@ -113,16 +168,22 @@ pub fn extract(archive: &Archive, out_dir: &Path) -> Result<u64> {
                     .write(true)
                     .create_new(true)
                     .open(&target)
-                    .map_err(|e| at(&target, path, e))?;
-                f.write_all(data).map_err(|e| at(&target, path, e))?;
+                    .map_err(|e| at(&target, full, e))?;
+                let mut chunks = data.chunks(CHUNK).peekable();
+                while let Some(c) = chunks.next() {
+                    f.write_all(c).map_err(|e| at(&target, full, e))?;
+                    rep.bytes(c.len(), full, chunks.peek().is_some())?;
+                }
                 count += 1;
+                rep.file(full)?;
             }
             None => {
                 // A directory with entries beneath it was created when they came by.
                 if !tree.has_subdir(s_name) {
-                    fs::create_dir(&target).map_err(|e| at(&target, path, e))?;
+                    fs::create_dir(&target).map_err(|e| at(&target, full, e))?;
                 }
                 tree.add_dir_entry(s_name).map_err(conflict)?;
+                rep.report(full)?;
             }
         }
     }

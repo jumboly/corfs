@@ -1,3 +1,4 @@
+use crate::progress::{CHUNK, Progress, Reporter, cancelled_io, is_cancelled_io};
 use crate::tree::{Closed, DirTracker, split_parent, subtree_order};
 use crate::{Error, Result, io_at};
 use corfs_core::{
@@ -7,6 +8,7 @@ use corfs_core::{
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 const BUF_LEN: usize = 256 << 10;
@@ -596,6 +598,21 @@ fn same_bytes(f: &mut fs::File, a: u64, b: u64, len: u64, buf: &mut [u8]) -> io:
 /// `opts.root_reserve` is replaced by an estimate from a count of the tree (an extra
 /// pass over the directory listings only), so that the root usually lands at the front.
 pub fn pack_dir(src: &Path, dst: &Path, opts: WriteOptions) -> Result<Stats> {
+    pack_dir_with_progress(src, dst, opts, |_| ControlFlow::Continue(()))
+}
+
+/// [`pack_dir`] with progress reports and cancellation (see [`Progress`] for when
+/// `progress` is called; `bytes` counts bytes read from source files, `total_files` is
+/// the number of files found by the counting pass, and paths are archive paths).
+///
+/// Cancelling fails with an error for which [`Error::is_cancelled`] is true, as any
+/// other failure does: nothing appears at `dst`, and the temporary files are removed.
+pub fn pack_dir_with_progress(
+    src: &Path,
+    dst: &Path,
+    opts: WriteOptions,
+    progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
+) -> Result<Stats> {
     // The temp file is created next to `dst`; inside `src` the walk would read the
     // archive into itself.
     let dst_dir = match dst.parent() {
@@ -609,33 +626,60 @@ pub fn pack_dir(src: &Path, dst: &Path, opts: WriteOptions) -> Result<Stats> {
             dst.display()
         )));
     }
+    let (entries, dirs) = count_entries(src)?;
     let opts = WriteOptions {
-        root_reserve: root_reserve(count_entries(src)?, opts.block_size),
+        root_reserve: root_reserve(entries, opts.block_size),
         ..opts
     };
+    let mut rep = Reporter::new(progress, Some(entries - dirs));
     let mut w = ArchiveWriter::create(dst, opts)?;
     let mut prefix = String::new();
-    walk(&mut w, src, &mut prefix)?;
+    walk(&mut w, src, &mut prefix, &mut rep)?;
     w.finish()
 }
 
-/// Files and directories below `dir` (each is one index entry), counted from the
-/// listings alone, without `stat` or opening files, so that sizing the reservation
-/// costs little next to packing. Names and entry types are not checked: the real walk
-/// rejects them. A tree that changes in between only makes the estimate off.
-fn count_entries(dir: &Path) -> Result<u64> {
-    let mut n = 0;
+/// A source file read for packing, counted into the progress, with a report after
+/// each further `CHUNK` bytes. A cancellation surfaces as the read's error, which fails
+/// the `add` like any read error would.
+struct Counted<'r, F> {
+    file: fs::File,
+    rep: &'r mut Reporter<F>,
+    path: &'r str,
+    since: usize,
+}
+
+impl<F: FnMut(&Progress<'_>) -> ControlFlow<()>> Read for Counted<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.rep.add_bytes(n);
+        self.since += n;
+        if self.since >= CHUNK {
+            self.since = 0;
+            self.rep.report(self.path).map_err(|_| cancelled_io())?;
+        }
+        Ok(n)
+    }
+}
+
+/// Files and directories below `dir` (each is one index entry), and how many of them
+/// are directories, counted from the listings alone, without `stat` or opening files, so
+/// that sizing the reservation costs little next to packing. Names and entry types are
+/// not checked: the real walk rejects them. A tree that changes in between only makes
+/// the estimate (and the progress total) off.
+fn count_entries(dir: &Path) -> Result<(u64, u64)> {
+    let (mut n, mut dirs) = (0, 0);
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
         for e in fs::read_dir(&d).map_err(|e| io_at(&d, e))? {
             let e = e.map_err(|e| io_at(&d, e))?;
             if e.file_type().map_err(|err| io_at(&e.path(), err))?.is_dir() {
                 todo.push(e.path());
+                dirs += 1;
             }
             n += 1;
         }
     }
-    Ok(n)
+    Ok((n, dirs))
 }
 
 /// Encoded bytes per index entry: 20 (extent) + 2 (varints) + 0.25 (restart slot) +
@@ -679,7 +723,12 @@ fn root_reserve(entries: u64, block_size: usize) -> u64 {
         .clamp(MIN_ROOT_RESERVE, MAX_ROOT_RESERVE)
 }
 
-fn walk(w: &mut ArchiveWriter, dir: &Path, prefix: &mut String) -> Result<()> {
+fn walk<F: FnMut(&Progress<'_>) -> ControlFlow<()>>(
+    w: &mut ArchiveWriter,
+    dir: &Path,
+    prefix: &mut String,
+    rep: &mut Reporter<F>,
+) -> Result<()> {
     // (name as searched: folded in a case-insensitive archive, name as found).
     let mut files: Vec<(Vec<u8>, String)> = Vec::new();
     let mut dirs: Vec<(Vec<u8>, String)> = Vec::new();
@@ -718,21 +767,30 @@ fn walk(w: &mut ArchiveWriter, dir: &Path, prefix: &mut String) -> Result<()> {
     dirs.sort_unstable_by(|a, b| subtree_order(&a.0, &b.0));
     for (_, name) in files {
         let path = dir.join(&name);
-        let mut f = fs::File::open(&path).map_err(|e| io_at(&path, e))?;
+        let file = fs::File::open(&path).map_err(|e| io_at(&path, e))?;
         let len = prefix.len();
         prefix.push_str(&name);
+        let mut f = Counted {
+            file,
+            rep,
+            path: prefix,
+            since: 0,
+        };
         w.add(prefix, &mut f).map_err(|e| match e {
-            Error::Io(io) => io_at(&path, io),
+            // Rewrapping would lose the cancellation the error carries.
+            Error::Io(io) if !is_cancelled_io(&io) => io_at(&path, io),
             other => other,
         })?;
+        rep.file(prefix)?;
         prefix.truncate(len);
     }
     for (_, name) in dirs {
         let len = prefix.len();
         prefix.push_str(&name);
         w.add_dir(prefix)?;
+        rep.report(prefix)?;
         prefix.push('/');
-        walk(w, &dir.join(&name), prefix)?;
+        walk(w, &dir.join(&name), prefix, rep)?;
         prefix.truncate(len);
     }
     Ok(())

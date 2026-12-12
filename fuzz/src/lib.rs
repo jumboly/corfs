@@ -2,7 +2,8 @@
 //! few lines on top of these.
 
 use corfs::remote::{RangeSource, RemoteArchive};
-use corfs::{DirEntry, Metadata};
+use corfs::{DirEntry, Found, ListKinds, Metadata};
+use std::ops::ControlFlow;
 use corfs_core::{Extent, HEADER_LEN, MAX_BLOCK_LEN, Table, TableBuilder, crc32c};
 use std::ops::Range;
 
@@ -224,8 +225,73 @@ pub fn fix_crcs(a: &mut [u8], toggle_ci: bool) {
 /// The read API common to the local and remote readers, so one crawl drives both.
 pub trait Reader {
     fn read_dir(&self, dir: &str) -> Option<Vec<DirEntry>>;
-    /// `get`, `metadata`, `open_file` and partial reads of one path.
+    fn by_kind(
+        &self,
+        dir: &str,
+        kinds: ListKinds,
+        after: Option<(&str, Metadata)>,
+    ) -> Option<Vec<DirEntry>>;
+    fn lookup(&self, path: &str) -> corfs::Result<Option<Found>>;
+    fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>>;
+    /// `get`, `metadata`, `lookup`, `open_file` and partial reads of one path.
     fn touch(&self, path: &str);
+}
+
+/// Collects a listing (`for_each_dir_entry_by_kind` of either reader).
+fn listing(
+    f: impl FnOnce(&mut dyn FnMut(&str, Metadata) -> ControlFlow<()>) -> corfs::Result<ControlFlow<()>>,
+) -> Option<Vec<DirEntry>> {
+    let mut out = Vec::new();
+    let flow = f(&mut |name, kind| {
+        out.push(DirEntry {
+            name: name.to_owned(),
+            kind,
+        });
+        ControlFlow::Continue(())
+    })
+    .ok()?;
+    assert!(flow.is_continue());
+    Some(out)
+}
+
+/// `lookup` finds what `metadata` finds, of the same kind and size, whenever both
+/// succeed (in a case-insensitive archive `lookup` also reads the ancestors' entries,
+/// which may fail on their own).
+fn check_lookup(r: &impl Reader, path: &str) {
+    let (Ok(found), Ok(meta)) = (r.lookup(path), r.metadata(path)) else {
+        return;
+    };
+    match (found, meta) {
+        (None, None) | (Some(Found::Dir { .. }), Some(Metadata::Dir)) => {}
+        (Some(Found::File { extent, .. }), Some(Metadata::File { len })) => {
+            assert_eq!(extent.length, len, "{path}")
+        }
+        (f, m) => panic!("{path}: lookup {f:?}, metadata {m:?}"),
+    }
+}
+
+/// Listing by kind is the full listing filtered whenever the listings succeed: the
+/// same scans of the same blocks. Resuming is only exercised here (on an index that is
+/// out of order its answers are unspecified); the `verify` target checks it on archives
+/// that pass `verify`.
+pub fn check_by_kind(r: &impl Reader, dir: &str, all: &[DirEntry], after: &str) {
+    let is_dir = |e: &&DirEntry| e.kind == Metadata::Dir;
+    if let Some(files) = r.by_kind(dir, ListKinds::Files, None) {
+        let want: Vec<DirEntry> = all.iter().filter(|e| !is_dir(e)).cloned().collect();
+        assert_eq!(files, want, "files of {dir}");
+    }
+    if let Some(dirs) = r.by_kind(dir, ListKinds::Dirs, None) {
+        let want: Vec<DirEntry> = all.iter().filter(is_dir).cloned().collect();
+        assert_eq!(dirs, want, "subdirectories of {dir}");
+    }
+    if let Some(first) = all.first() {
+        let _ = r.by_kind(dir, ListKinds::All, Some((&first.name, first.kind)));
+    }
+    for kinds in [ListKinds::Files, ListKinds::Dirs] {
+        for kind in [Metadata::Dir, Metadata::File { len: 0 }] {
+            let _ = r.by_kind(dir, kinds, Some((after, kind)));
+        }
+    }
 }
 
 impl Reader for RemoteArchive {
@@ -233,9 +299,26 @@ impl Reader for RemoteArchive {
         RemoteArchive::read_dir(self, dir).ok()
     }
 
+    fn by_kind(
+        &self,
+        dir: &str,
+        kinds: ListKinds,
+        after: Option<(&str, Metadata)>,
+    ) -> Option<Vec<DirEntry>> {
+        listing(|f| self.for_each_dir_entry_by_kind(dir, kinds, after, f))
+    }
+
+    fn lookup(&self, path: &str) -> corfs::Result<Option<Found>> {
+        RemoteArchive::lookup(self, path)
+    }
+
+    fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>> {
+        RemoteArchive::metadata(self, path)
+    }
+
     fn touch(&self, path: &str) {
         let _ = self.get(path);
-        let _ = self.metadata(path);
+        check_lookup(self, path);
         if let Ok(Some(f)) = self.open_file(path) {
             let mut buf = [0u8; 64];
             for at in [0, f.len() / 2, f.len().saturating_sub(1), u64::MAX] {
@@ -256,12 +339,14 @@ pub fn crawl(r: &impl Reader, extra: &[&str]) {
     {
         r.touch(p);
     }
+    let after = extra.first().copied().unwrap_or("a");
     let mut queue = vec![String::new()];
     let mut budget = 64usize;
     while let Some(dir) = queue.pop() {
         let Some(list) = r.read_dir(&dir) else {
             continue;
         };
+        check_by_kind(r, &dir, &list, after);
         for e in list {
             let Some(b) = budget.checked_sub(1) else {
                 return;
@@ -291,10 +376,27 @@ impl Reader for corfs::Archive {
         corfs::Archive::read_dir(self, dir).ok()
     }
 
+    fn by_kind(
+        &self,
+        dir: &str,
+        kinds: ListKinds,
+        after: Option<(&str, Metadata)>,
+    ) -> Option<Vec<DirEntry>> {
+        listing(|f| self.for_each_dir_entry_by_kind(dir, kinds, after, f))
+    }
+
+    fn lookup(&self, path: &str) -> corfs::Result<Option<Found>> {
+        corfs::Archive::lookup(self, path)
+    }
+
+    fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>> {
+        corfs::Archive::metadata(self, path)
+    }
+
     fn touch(&self, path: &str) {
         use std::io::{Read, Seek, SeekFrom};
         let _ = self.get(path);
-        let _ = self.metadata(path);
+        check_lookup(self, path);
         if let Ok(Some(mut f)) = self.open_file(path) {
             let mut buf = [0u8; 64];
             let _ = f.read(&mut buf);

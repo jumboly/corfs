@@ -1,9 +1,10 @@
-use crate::index::{self, Index};
+use crate::index::{self, Index, enter_spelled};
+use crate::progress::{CHUNK, Progress, Reporter};
 use crate::tree::{Closed, DirTracker, join, stem};
-use crate::{DirEntry, Error, Metadata, Result, io_at};
+use crate::{DirEntry, Error, Found, ListKinds, Metadata, Result, io_at};
 use corfs_core::{
-    Cursor, Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, Table, crc32c, decode_key,
-    name_spelling,
+    Cursor, Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, Table, crc32c, crc32c_append,
+    decode_key, fold_ascii, name_spelling, validate_path,
 };
 use memmap2::Mmap;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -79,6 +80,12 @@ impl Archive {
         self.root().map_or(0, |r| r.len())
     }
 
+    /// Bytes of the whole index: the root table plus every index block. Summed from the
+    /// block extents in the root, so it costs one step per block and reads no block.
+    pub fn index_bytes(&self) -> u64 {
+        index::index_bytes(self)
+    }
+
     /// File contents as a slice of the mapping, without copying.
     pub fn get(&self, path: &str) -> Result<Option<&[u8]>> {
         match index::file(self, path)? {
@@ -90,6 +97,18 @@ impl Archive {
     /// `""` is the root directory.
     pub fn metadata(&self, path: &str) -> Result<Option<Metadata>> {
         index::metadata(self, path)
+    }
+
+    /// The entry at `path` (in any ASCII case in a case-insensitive archive) with its
+    /// path as stored, and for a file its extent (offset, length, CRC-32C). `""` is the
+    /// root directory.
+    ///
+    /// Cost: as [`metadata`](Self::metadata) in a case-sensitive archive (the stored
+    /// path is the one given). In a case-insensitive archive the stored spelling of each
+    /// ancestor directory is held by that directory's own entry (spec §6.4), so a path
+    /// of `n` components costs `n` lookups (plus one when it is a directory).
+    pub fn lookup(&self, path: &str) -> Result<Option<Found>> {
+        index::lookup(self, path)
     }
 
     /// Immediate children of `dir`: its files, then its subdirectories, each group in
@@ -113,6 +132,21 @@ impl Archive {
         index::for_each_dir_entry(self, dir, after, f)
     }
 
+    /// [`for_each_dir_entry`](Self::for_each_dir_entry) restricted to the files or the
+    /// subdirectories of `dir` (or both, which is `for_each_dir_entry`). Only the index
+    /// range of the kinds asked for is read: a directory's files and its subdirectories
+    /// are separate ranges (spec §6.2). `after` means what it means in the combined
+    /// order, so after a directory no file follows and after a file every directory does.
+    pub fn for_each_dir_entry_by_kind<B>(
+        &self,
+        dir: &str,
+        kinds: ListKinds,
+        after: Option<(&str, Metadata)>,
+        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>> {
+        index::for_each_dir_entry_by_kind(self, dir, kinds, after, f)
+    }
+
     pub fn open_file(&self, path: &str) -> Result<Option<File>> {
         let Some(e) = index::file(self, path)? else {
             return Ok(None);
@@ -134,6 +168,8 @@ impl Archive {
             next_block: 0,
             block_len: 0,
             cursor: None,
+            prefix: Vec::new(),
+            seek: false,
             parent: Vec::new(),
             parent_path_len: 0,
             dir: Vec::new(),
@@ -142,10 +178,56 @@ impl Archive {
         }
     }
 
+    /// [`entries`](Self::entries) restricted to everything below directory `dir` (its
+    /// files and directories at any depth, not `dir` itself; `""` is the whole archive).
+    /// Paths are full archive paths as stored, in key order. `dir` may be given in any
+    /// ASCII case in a case-insensitive archive; a missing directory, or a file, yields
+    /// nothing.
+    ///
+    /// The subtree is one contiguous range of keys, those starting with `dir/` (spec
+    /// §6.2), so only the blocks holding it are read, plus at most the one before when
+    /// the subtree starts on a block boundary (the root cannot tell whether that block
+    /// still holds some of it). In a case-insensitive archive the stored spelling of
+    /// each directory is looked up once as the scan enters it, as in `entries`; for
+    /// `dir` and its ancestors that is a lookup outside the subtree.
+    pub fn entries_in(&self, dir: &str) -> Result<Entries<'_>> {
+        let mut e = self.entries();
+        if dir.is_empty() {
+            return Ok(e);
+        }
+        validate_path(dir.as_bytes())?;
+        e.prefix.extend_from_slice(dir.as_bytes());
+        if self.inner.header.case_insensitive {
+            fold_ascii(&mut e.prefix);
+        }
+        e.prefix.push(b'/');
+        e.next_block = self.root()?.floor(&e.prefix)?.unwrap_or(0);
+        e.seek = true;
+        Ok(e)
+    }
+
     /// Full check of every structure and every byte the archive references, including
     /// the archive-wide rules of spec §5 and §6.3. Memory is bounded by the listings of
     /// the directories on the current path (see `tree`), not by the archive size.
     pub fn verify(&self) -> Result<()> {
+        self.verify_with_progress(|_| ControlFlow::Continue(()))
+    }
+
+    /// [`verify`](Self::verify) with progress reports and cancellation (see
+    /// [`Progress`] for when `progress` is called; `total_files` is the header's file
+    /// count). Paths in the reports are as in `verify`'s messages: in a
+    /// case-insensitive archive the parent directories appear folded. A cancelled
+    /// check fails with an error for which [`Error::is_cancelled`] is true; the archive
+    /// is only ever read.
+    pub fn verify_with_progress(
+        &self,
+        progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let mut rep = Reporter::new(progress, Some(self.inner.header.file_count));
+        // The current path for reports, rebuilt only when the parent changes (as in
+        // `Entries`), so that reporting costs no allocation or copy of the parent per entry.
+        let mut cur = String::new();
+        let mut cur_parent_len = 0;
         // Messages are built only on failure: formatting one per entry would dominate.
         let at = |what: String, cause| Error::Corrupt { at: what, cause };
         let corrupt = |what: String, why| Error::Corrupt {
@@ -215,6 +297,14 @@ impl Archive {
                 tree.enter(d.parent_dir(), d.parent_dir(), &mut closed)
                     .map_err(conflict)?;
                 check_closed(&mut closed)?;
+                if first_of_parent(&prev, prev_parent, d.parent) {
+                    cur.clear();
+                    // decode_key has validated a parent it had not seen, so this is UTF-8.
+                    cur.push_str(std::str::from_utf8(d.parent).unwrap_or_default());
+                    cur_parent_len = cur.len();
+                }
+                cur.truncate(cur_parent_len);
+                cur.push_str(d.spelling);
                 match d.kind {
                     Kind::File => {
                         let (s, end) = range(&e, len).map_err(|c| at(path_at(), c))?;
@@ -223,11 +313,12 @@ impl Archive {
                             .map
                             .get(s..end)
                             .ok_or(corfs_core::Error::Truncated)?;
-                        if crc32c(data) != e.crc32c {
+                        if crc_reporting(data, &mut rep, &cur, true)? != e.crc32c {
                             return Err(at(path_at(), corfs_core::Error::ChecksumMismatch));
                         }
                         tree.add_file(d.key_name);
                         files += 1;
+                        rep.file(&cur)?;
                     }
                     Kind::Dir => {
                         if e != Extent::default() {
@@ -237,6 +328,7 @@ impl Archive {
                             ));
                         }
                         tree.add_dir_entry(d.key_name).map_err(conflict)?;
+                        rep.report(&cur)?;
                     }
                 }
                 prev_parent = d.parent.len();
@@ -302,6 +394,33 @@ impl Index for Archive {
     }
 }
 
+/// Whether a key with parent `parent` is the first after keys with another parent
+/// (`prev[..prev_parent]` is the previous key's parent; `prev` is empty before the first).
+fn first_of_parent(prev: &[u8], prev_parent: usize, parent: &[u8]) -> bool {
+    prev.is_empty() || prev.get(..prev_parent) != Some(parent)
+}
+
+/// CRC-32C of `data`, reporting between chunks so that a large file shows progress and
+/// can be cancelled part way. The bytes are counted as done only if `count`.
+pub(crate) fn crc_reporting<F: FnMut(&Progress<'_>) -> ControlFlow<()>>(
+    data: &[u8],
+    rep: &mut Reporter<F>,
+    path: &str,
+    count: bool,
+) -> Result<u32> {
+    let mut crc = 0;
+    let mut chunks = data.chunks(CHUNK).peekable();
+    while let Some(c) = chunks.next() {
+        crc = crc32c_append(crc, c);
+        rep.bytes(
+            if count { c.len() } else { 0 },
+            path,
+            chunks.peek().is_some(),
+        )?;
+    }
+    Ok(crc)
+}
+
 /// Every directory that has entries beneath it must have a directory entry (spec §6.3).
 fn check_closed(closed: &mut Vec<Closed>) -> Result<()> {
     for c in closed.drain(..) {
@@ -350,6 +469,11 @@ pub struct Entries<'a> {
     next_block: usize,
     block_len: usize,
     cursor: Option<Cursor<'a>>,
+    /// Only keys starting with this are yielded (`entries_in`); the scan ends at the
+    /// first key past them.
+    prefix: Vec<u8>,
+    /// The next block loaded is the first of the scan: start at the prefix within it.
+    seek: bool,
     /// Parent prefix of the previous key, already validated, and the length of its
     /// spelled form at the start of `path`: consecutive keys mostly share their parent,
     /// which then is neither validated nor copied again.
@@ -362,6 +486,13 @@ pub struct Entries<'a> {
 }
 
 impl<'a> Entries<'a> {
+    /// Ends the scan for good: later calls yield nothing either.
+    fn end<T>(&mut self) -> Option<T> {
+        self.next_block = usize::MAX;
+        self.cursor = None;
+        None
+    }
+
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Entry<'_, 'a>>> {
         // Advance to a block with entries left (only an empty, corrupt block has none).
@@ -371,15 +502,35 @@ impl<'a> Entries<'a> {
             .is_none_or(|c| c.index() >= self.block_len)
         {
             // Parsing the root is O(1), so it is cheaper to redo than to store with its error.
-            if self.next_block >= self.archive.root()?.len() {
+            let root = self.archive.root()?;
+            if self.next_block >= root.len() {
                 self.cursor = None;
                 return Ok(None);
+            }
+            // A later block starts with its root key; if that is past the prefix, so is
+            // the whole block, which then need not be read.
+            if !self.seek && !self.prefix.is_empty() {
+                let within = root.cursor(self.next_block).and_then(|mut c| {
+                    Ok(c.next()?.is_some_and(|(k, _)| k.starts_with(&self.prefix)))
+                });
+                // A root key that cannot be read ends the scan too, so that a caller who
+                // keeps going after the error is not handed it forever.
+                if !matches!(within, Ok(true)) {
+                    self.end::<()>();
+                    within?;
+                    return Ok(None);
+                }
             }
             // Advance first so a caller that keeps going after an error cannot loop forever.
             self.next_block += 1;
             let block = Table::parse(Index::block(self.archive, self.next_block - 1)?)?;
             self.block_len = block.len();
-            self.cursor = Some(block.cursor(0)?);
+            let start = if std::mem::take(&mut self.seek) {
+                block.lower_bound(&self.prefix)?
+            } else {
+                0
+            };
+            self.cursor = Some(block.cursor(start)?);
         }
         let Some(cursor) = self.cursor.as_mut() else {
             return Ok(None);
@@ -387,6 +538,9 @@ impl<'a> Entries<'a> {
         let (key, e) = cursor
             .next()?
             .ok_or(corfs_core::Error::Corrupt("missing entry"))?;
+        if !key.starts_with(&self.prefix) {
+            return Ok(self.end());
+        }
         let ci = self.archive.inner.header.case_insensitive;
         let d = decode_key(key, ci, &self.parent).map_err(|cause| Error::Corrupt {
             at: key.escape_ascii().to_string(),
@@ -429,42 +583,6 @@ impl<'a> Entries<'a> {
             Kind::Dir => Entry::Dir { path },
         }))
     }
-}
-
-/// Moves `dir`/`spelled` to the directory `to` (as searched), looking up the spelling of
-/// each directory not already on the path. A directory without an entry (a corrupt
-/// archive; `verify` reports it) keeps its folded name.
-fn enter_spelled(a: &Archive, to: &[u8], dir: &mut Vec<u8>, spelled: &mut Vec<u8>) -> Result<()> {
-    if dir.as_slice() == to {
-        return Ok(());
-    }
-    let keep = common_dirs(dir, to);
-    dir.truncate(keep);
-    spelled.truncate(keep);
-    for name in to[keep..].split(|&b| b == b'/').filter(|n| !n.is_empty()) {
-        if !dir.is_empty() {
-            dir.push(b'/');
-            spelled.push(b'/');
-        }
-        dir.extend_from_slice(name);
-        let path = std::str::from_utf8(dir)
-            .map_err(|_| corfs_core::Error::Corrupt("path is not UTF-8"))?;
-        match index::dir_spelling(a, path)? {
-            Some(s) if s.len() == name.len() => spelled.extend_from_slice(&s),
-            _ => spelled.extend_from_slice(name),
-        }
-    }
-    Ok(())
-}
-
-/// Length of the longest common ancestor-or-self of two directory paths.
-fn common_dirs(a: &[u8], b: &[u8]) -> usize {
-    let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let at_boundary = |p: &[u8]| p.len() == n || p.get(n) == Some(&b'/');
-    if at_boundary(a) && at_boundary(b) {
-        return n;
-    }
-    a[..n].iter().rposition(|&c| c == b'/').unwrap_or(0)
 }
 
 /// An open file: a range of the archive with its own position.

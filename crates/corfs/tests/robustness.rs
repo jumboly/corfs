@@ -466,6 +466,71 @@ fn hostile_index_paths_never_escape_out_dir() {
     }
 }
 
+/// The same for a subtree: `entries_in` and `extract_dir` of a directory `a` that has
+/// an entry, with hostile keys inside its key range (`a/` + ...). Every one must fail
+/// or stay inside the output directory, with paths relative to `a`.
+#[test]
+fn hostile_subtree_paths_never_escape_out_dir() {
+    let x: Option<&[u8]> = Some(b"pwned");
+    let ok: Raw = (b"a/\0ok", Some(b"fine"));
+    let dir: Raw = (b"\xffa", None);
+    let cases: Vec<(&str, Vec<Raw>)> = vec![
+        ("parent", vec![ok, (b"a/../\0evil", x), dir]),
+        ("deeper parent", vec![ok, (b"a/../../\0evil", x), dir]),
+        ("empty component", vec![ok, (b"a//\0b", x), dir]),
+        ("dot", vec![ok, (b"a/./\0b", x), dir]),
+        ("dotdot name", vec![ok, (b"a/\0..", x), dir]),
+        ("dotdot directory", vec![ok, (b"a/\xff..", None), dir]),
+        ("nul in name", vec![ok, (b"a/\0b\0c", x), dir]),
+        ("no kind byte", vec![ok, (b"a/bc", x), dir]),
+        ("not UTF-8", vec![ok, (b"a/\0\xc0\xaf", x), dir]),
+        (
+            "file and directory",
+            vec![(b"a/\0b", x), (b"a/\xffb", None), dir],
+        ),
+        ("beneath a file", vec![(b"a/\0b", x), (b"a/b/\0c", x), dir]),
+    ];
+    for (name, mut block) in cases {
+        block.sort_by_key(|(k, _)| *k);
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox = tmp.path().join("sandbox");
+        fs::create_dir(&sandbox).unwrap();
+        let path = tmp.path().join("h.corfs");
+        fs::write(&path, raw_archive(&[&block])).unwrap();
+        let a = Archive::open(&path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
+        assert!(a.verify().is_err(), "{name}");
+        let mut n = 0;
+        if let Ok(mut e) = a.entries_in("a") {
+            while let Ok(Some(entry)) = e.next() {
+                let p = match entry {
+                    Entry::File { path, .. } | Entry::Dir { path } => path,
+                };
+                assert!(
+                    p.starts_with("a/") && corfs_core::validate_path(p.as_bytes()).is_ok(),
+                    "{name}: {p}"
+                );
+                n += 1;
+                assert!(n < 10, "{name}: endless");
+            }
+        }
+        let out = sandbox.join("out");
+        assert!(
+            corfs::extract_dir(&a, "a", &out).is_err(),
+            "{name}: extract_dir succeeded"
+        );
+        assert!(
+            listing(&sandbox).iter().all(|p| p.starts_with("out/")),
+            "{name}: {:?}",
+            listing(&sandbox)
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2, "{name}");
+        // Only the benign file, under its path relative to `a`, or `b` of the conflicts.
+        for p in listing(&out) {
+            assert!(["ok", "b", "b/"].contains(&p.as_str()), "{name}: {p}");
+        }
+    }
+}
+
 /// `extract` checks `out_dir` with `symlink_metadata`, so a symlink *as* the output
 /// directory is refused (its doc: "no pre-existing symlink can redirect a write"),
 /// while symlinks among its parents are followed like any other path component.
