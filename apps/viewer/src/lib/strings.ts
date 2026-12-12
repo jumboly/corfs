@@ -1,6 +1,6 @@
 // Every user-visible string. Another language is another object of the same shape
 // (no i18n framework until one is needed).
-import type { ErrorKind } from './api';
+import type { ErrorKind, SortKey, TextEncoding } from './api';
 
 export const ja = {
   appName: 'CORFS Viewer',
@@ -22,25 +22,39 @@ export const ja = {
 
   pathLabel: 'パス',
   pathPlaceholder: 'パスを入力して Enter（例: a/b/c.png）',
+  pathEditHint: 'クリックまたは ⌘L でパスを入力',
   pathNotFound: '見つかりません',
   pathInvalid: 'パスの形式が正しくありません',
+  pathMore: '途中の階層',
   root: 'ルート',
-  up: '上の階層へ',
+  up: '上の階層へ（⌘↑）',
+  back: '戻る（⌘[）',
+  forward: '進む（⌘]）',
 
   colName: '名前',
   colKind: '種類',
   colSize: 'サイズ',
+  sortBy: (col: string, desc: boolean) => `${col}で並べ替え（${desc ? '降順' : '昇順'}）`,
+  sortUnavailable: (n: string) =>
+    `${n} 件を超えるフォルダーはアーカイブの順（キー順）で表示します。並べ替えはできません。`,
+  keyOrderNotice: 'アーカイブの順',
   kindFile: 'ファイル',
   kindDir: 'フォルダー',
+  kindExt: (ext: string) => `${ext} ファイル`,
   emptyDir: 'このフォルダーは空です',
   /** Count while the end has not been reached yet. */
   countAtLeast: (n: string) => `${n}+ 件`,
   count: (n: string) => `${n} 件`,
+  anchoredCount: (n: string) => `途中から ${n}+ 件`,
+  fromStart: '先頭から表示',
+  anchoredNote: '途中から表示しています（前の項目は読み込んでいません）',
+  typeAheadMiss: (q: string) => `「${q}」で始まる名前はありません`,
 
   caseInsensitive: '大文字・小文字を区別しない',
   caseInsensitiveHint: 'このアーカイブはパスの大文字・小文字を区別しません（ASCII のみ）。表示は格納された表記です。',
 
-  noSelection: 'ファイルを選ぶと、ここに内容と詳細を表示します',
+  noSelection: 'ファイルを選ぶと、ここに内容を表示します',
+  noDetails: '選んだ項目の詳細をここに表示します',
   dirSelected: 'フォルダー',
   previewEmptyFile: '空のファイル',
   previewHeadOnly: (n: string) => `先頭 ${n} のみ表示しています`,
@@ -51,31 +65,73 @@ export const ja = {
   previewText: 'テキスト',
   previewBinary: '16 進ダンプ',
   previewImage: '画像',
+  encoding: '文字コード',
+  encodingAuto: (detected: string) => `自動（${detected}）`,
+  encodingNames: { 'utf-8': 'UTF-8', shift_jis: 'Shift_JIS', 'euc-jp': 'EUC-JP' } satisfies Record<TextEncoding, string>,
 
   details: '詳細',
   detailPath: 'パス',
   detailSize: 'サイズ',
   detailKind: '種類',
+  detailOffset: 'オフセット',
+  detailCrc: 'CRC-32C',
   detailDimensions: '寸法',
   detailPreview: '表示方法',
   bytes: (n: string) => `${n} バイト`,
 
-  archive: 'アーカイブ',
+  archive: 'アーカイブ情報',
   archiveFile: 'ファイル',
   archiveFiles: 'ファイル数',
   archiveSize: 'サイズ',
+  archiveIndex: 'インデックス',
   archiveBlocks: 'インデックスブロック数',
   archiveRoot: 'ルートテーブル',
   archiveRootValue: (offset: string, len: string) => `${offset} から ${len}`,
   archiveCase: 'パスの大文字・小文字',
   archiveCaseSensitive: '区別する',
   archiveCaseInsensitive: '区別しない',
+  tree: 'フォルダー',
 
   saveAs: '名前を付けて保存…',
   saved: (p: string) => `保存しました: ${p}`,
 
+  copyPath: 'パスをコピー',
+  copyGdalPath: 'GDAL 用のパスをコピー',
+  copied: (p: string) => `コピーしました: ${p}`,
+  copyFailed: 'クリップボードにコピーできませんでした',
+  gdalUnavailable: 'このアーカイブのパスは GDAL の形式で表せません（波かっこの対応が取れていません）',
+  quickLook: 'クイックルック',
+  openFolder: '開く',
+
+  togglePane: (name: string, shown: boolean, keys: string) => `${name}を${shown ? '隠す' : '表示'}（${keys}）`,
+  paneTree: 'ツリー',
+  panePreview: 'プレビュー',
+  paneDetails: '詳細',
+  resizeTree: 'ツリーの幅',
+  resizePreview: 'プレビューの高さ',
+  resizeDetails: '詳細の幅',
+  splitterHint: 'ドラッグまたは矢印キーで調整、Enter で隠す・戻す、ダブルクリックで既定の大きさ',
+
+  quickLookClose: '閉じる（Esc）',
+  quickLookPosition: (i: string, n: string) => `${i} / ${n}`,
+
+  restoreFailed: (name: string) => `前回開いていた ${name} は見つからないか変更されたため、開きませんでした。`,
+  restoreDirMissing: (dir: string) => `前回の場所（${dir}）が見つからないため、ルートを表示しています。`,
+
   archiveChanged: 'アーカイブのファイルが変更されたため、閉じました。もう一度開いてください。',
   dismiss: '閉じる',
+
+  sortKeys: { name: '名前', kind: '種類', size: 'サイズ' } satisfies Record<SortKey, string>,
+
+  /** Shortcut labels as macOS menus write them. */
+  keys: {
+    tree: '⌃⌘S',
+    preview: '⇧⌘P',
+    details: '⌥⌘I',
+    copyPath: '⌥⌘C',
+    copyGdal: '⇧⌥⌘C',
+    quickLook: 'Space',
+  },
 
   errors: {
     not_found: '見つかりません',
@@ -85,6 +141,7 @@ export const ja = {
     corrupt: 'CORFS アーカイブではないか、壊れています',
     changed: 'アーカイブのファイルが変更されました',
     unknown_archive: 'アーカイブが開かれていません',
+    cancelled: '中止しました',
     io: '読み書きに失敗しました',
     internal: '内部エラーが発生しました',
   } satisfies Record<ErrorKind, string>,

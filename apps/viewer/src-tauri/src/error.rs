@@ -15,6 +15,9 @@ pub enum ErrorKind {
     /// The archive file changed on disk after it was opened; it has been closed.
     Changed,
     UnknownArchive,
+    /// A long operation was stopped by the user (`corfs::Error::is_cancelled`). Not a
+    /// failure to report as one; the stage 2b tools use it.
+    Cancelled,
     Io,
     /// A bug (e.g. a caught panic). Reported instead of taking the app down.
     Internal,
@@ -40,12 +43,22 @@ impl AppError {
 impl From<corfs::Error> for AppError {
     fn from(e: corfs::Error) -> Self {
         use corfs::FormatError as F;
+        // Checked first: a cancellation travels as an `Io` error (corfs keeps `Error`
+        // source-compatible that way).
+        if e.is_cancelled() {
+            return AppError::new(ErrorKind::Cancelled, e.to_string());
+        }
+        // The wildcard is unreachable today. It is there so that a new variant in the
+        // library (whose enum is not `non_exhaustive`) still builds here, shown as an
+        // I/O failure, instead of breaking the app.
+        #[allow(unreachable_patterns)]
         let kind = match &e {
             corfs::Error::Io(_) | corfs::Error::Remote(_) => ErrorKind::Io,
             corfs::Error::Format(F::InvalidPath(_)) | corfs::Error::InvalidInput(_) => {
                 ErrorKind::InvalidPath
             }
             corfs::Error::Format(_) | corfs::Error::Corrupt { .. } => ErrorKind::Corrupt,
+            _ => ErrorKind::Io,
         };
         AppError::new(kind, e.to_string())
     }
@@ -88,5 +101,36 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Corrupt);
         let e: AppError = corfs::Error::Format(corfs::FormatError::InvalidPath("x")).into();
         assert_eq!(e.kind, ErrorKind::InvalidPath);
+        let e: AppError = corfs::Error::InvalidInput("bad".into()).into();
+        assert_eq!(e.kind, ErrorKind::InvalidPath);
+        let e: AppError = corfs::Error::Remote("503".into()).into();
+        assert_eq!(e.kind, ErrorKind::Io);
+        let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let e: AppError = corfs::Error::Io(io).into();
+        assert_eq!(e.kind, ErrorKind::Io);
+        let e: AppError = corfs::Error::Corrupt {
+            at: "a".into(),
+            cause: corfs::FormatError::BadMagic,
+        }
+        .into();
+        assert_eq!(e.kind, ErrorKind::Corrupt);
+    }
+
+    /// A real cancellation from the library (a progress callback that stops at once),
+    /// not a hand-made error, so the test follows how corfs encodes it.
+    #[test]
+    fn cancellation_has_its_own_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = crate::testutil::pack(dir.path(), "a.corfs", &[("a.txt", b"aaaa")], false);
+        let a = corfs::Archive::open(&p).unwrap();
+        let err = a
+            .verify_with_progress(|_| std::ops::ControlFlow::Break(()))
+            .unwrap_err();
+        assert!(err.is_cancelled());
+        let e: AppError = err.into();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        // An ordinary I/O error is not a cancellation.
+        let e: AppError = corfs::Error::Io(std::io::Error::other("x")).into();
+        assert_eq!(e.kind, ErrorKind::Io);
     }
 }

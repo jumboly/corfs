@@ -1,28 +1,39 @@
 <script lang="ts">
-  import { api, type ArchiveId, type Entry } from '../lib/api';
-  import { PagedList, layout, revealScrollTop } from '../lib/paging';
-  import { sameName } from '../lib/paths';
+  import { untrack } from 'svelte';
+  import { api, SORT_LIMIT, type ArchiveId, type Entry, type Sort, type SortKey } from '../lib/api';
+  import { DirListing } from '../lib/listing';
+  import { layout, revealScrollTop } from '../lib/paging';
+  import { extensionOf } from '../lib/paths';
   import { int, size } from '../lib/format';
+  import { TypeAhead, isTypeable } from '../lib/typeahead';
   import { t } from '../lib/strings';
   import Icon from './Icon.svelte';
 
   let {
     id,
     dir,
-    caseInsensitive,
-    selectName = null,
+    sort,
+    selectRequest = null,
     onselect,
     onopendir,
     onup,
+    onsort,
+    oncontext,
+    onquicklook,
   }: {
     id: ArchiveId;
     dir: string;
-    caseInsensitive: boolean;
-    /** Select this entry once it shows up in the first loaded rows (path-bar jumps). */
-    selectName?: string | null;
+    sort: Sort;
+    /** Select the entry with this name once the listing is there (history, path jumps,
+     *  restore). A new object for every request, so the same name can be asked again. */
+    selectRequest?: { name: string } | null;
     onselect: (entry: Entry | null) => void;
     onopendir: (entry: Entry) => void;
     onup: () => void;
+    onsort: (sort: Sort) => void;
+    /** Context menu for the selected entry at a viewport position. */
+    oncontext: (entry: Entry, x: number, y: number) => void;
+    onquicklook: () => void;
   } = $props();
 
   const ROW = 28;
@@ -35,75 +46,150 @@
   let scrollTop = $state(0);
   let viewport = $state(400);
   let selected = $state(-1);
-  let pending: string | null = null;
+  let miss = $state<string | null>(null);
+  let missTimer: ReturnType<typeof setTimeout> | undefined;
+  let findSeq = 0;
+  const typeAhead = new TypeAhead();
 
-  // Read the props here, not only inside the fetch callback: that is what makes a new
-  // directory produce a new list.
-  const list = $derived.by(() => {
+  // Read the props here: a new directory or order is a new listing.
+  const listing = $derived.by(() => {
     const archive = id;
     const path = dir;
-    return new PagedList((after, limit) => api.listDir(archive, path, after, limit, false), {
-      pageSize: PAGE,
-      keepPages: KEEP,
-      onChange: () => version++,
-    });
+    const order = sort;
+    return new DirListing(
+      {
+        listSorted: (s, offset, limit) => api.listSorted(archive, path, s, offset, limit),
+        listDir: (after, limit) => api.listDir(archive, path, after, limit, false),
+        locate: (s, query, exact, limit) => api.locate(archive, path, s, query, exact, limit),
+      },
+      order,
+      { pageSize: PAGE, keepPages: KEEP, onChange: () => version++ },
+    );
   });
 
-  // A new directory: fresh scroll position and selection; the old list stops updating.
+  // A new listing: fresh scroll position; the selection is kept by name across a
+  // re-sort (same directory), dropped on a directory change.
+  let shownKey: string | null = null;
+  /** Name of the selected entry (the index means nothing in another listing). */
+  let selectedName: string | null = null;
   $effect(() => {
-    const l = list;
-    selected = -1;
-    scrollTop = 0;
-    if (scroller) scroller.scrollTop = 0;
-    pending = selectName;
+    const l = listing;
+    untrack(() => {
+      const key = `${id}\0${dir}`;
+      const keep = shownKey === key ? selectedName : null;
+      shownKey = key;
+      selectedName = null;
+      selected = -1;
+      scrollTop = 0;
+      if (scroller) scroller.scrollTop = 0;
+      typeAhead.reset();
+      l.start().then(() => {
+        if (keep !== null && l === listing) select(keep, true);
+      });
+    });
     return () => l.dispose();
   });
 
+  // Requests from outside (history, path bar, restore), once the mode is known.
+  let handled: object | null = null;
+  $effect(() => {
+    const r = selectRequest;
+    const l = listing;
+    void version;
+    if (!r || l.mode === 'probing' || handled === r) return;
+    handled = r;
+    untrack(() => select(r.name, true));
+  });
+
+  /** Finds `query` (a prefix, or a name when `exact`) and selects it, or reports a miss. */
+  async function select(query: string, exact: boolean): Promise<boolean> {
+    const seq = ++findSeq;
+    const l = listing;
+    let i: number | null = null;
+    try {
+      i = await l.find(query, exact);
+    } catch {
+      i = null;
+    }
+    if (seq !== findSeq || l !== listing) return false;
+    if (i === null) {
+      if (!exact) showMiss(query);
+      return false;
+    }
+    await l.ensure(i, i);
+    if (l !== listing) return false;
+    move(i);
+    return true;
+  }
+
+  function showMiss(q: string) {
+    miss = q;
+    clearTimeout(missTimer);
+    missTimer = setTimeout(() => (miss = null), 1500);
+  }
+
   const lay = $derived.by(() => {
     void version;
-    return layout(list.displayCount, ROW, viewport, scrollTop);
+    return layout(listing.displayCount, ROW, viewport, scrollTop);
   });
   const visible = $derived(Math.ceil(viewport / ROW) + 2);
   const rows = $derived.by(() => {
     void version;
     const out: { index: number; entry: Entry | undefined }[] = [];
-    const end = Math.min(list.displayCount, lay.first + visible);
-    for (let i = lay.first; i < end; i++) out.push({ index: i, entry: list.get(i) });
+    const end = Math.min(listing.displayCount, lay.first + visible);
+    for (let i = lay.first; i < end; i++) out.push({ index: i, entry: listing.get(i) });
     return out;
   });
 
   $effect(() => {
     void version;
-    list.ensure(lay.first, lay.first + visible);
-  });
-
-  // Path-bar jump to a file (or "up" from a directory): select that entry if it is
-  // among the rows loaded so far; in a huge directory it may not be, which is fine.
-  $effect(() => {
-    void version;
-    if (pending === null || (list.count === 0 && !list.done && !list.error)) return;
-    const want = pending;
-    pending = null;
-    for (let i = 0; i < list.count; i++) {
-      const e = list.get(i);
-      if (e && sameName(e.name, want, caseInsensitive)) {
-        move(i);
-        return;
-      }
-    }
+    listing.ensure(lay.first, lay.first + visible);
   });
 
   const countText = $derived.by(() => {
     void version;
-    return list.done ? t.count(int(list.count)) : list.count > 0 ? t.countAtLeast(int(list.count)) : '';
+    const n = listing.count;
+    if (listing.anchored) return t.anchoredCount(int(n));
+    return listing.done ? t.count(int(n)) : n > 0 ? t.countAtLeast(int(n)) : '';
   });
+  // The listing is a plain object; `version` is what makes its state reactive here.
+  const st = $derived.by(() => {
+    void version;
+    const l = listing;
+    return { mode: l.mode, anchored: l.anchored, done: l.done, count: l.count, error: l.error };
+  });
+  const sortable = $derived(st.mode === 'sorted');
+  const keyOrder = $derived(st.mode === 'key');
+
+  export function current(): Entry | null {
+    return selected >= 0 ? (listing.get(selected) ?? null) : null;
+  }
+
+  export function focus() {
+    scroller?.focus();
+  }
+
+  /** Moves to the next (+1) or previous (-1) file for Quick Look. Folders come first,
+   *  so the files are one run: the neighbour is a file or there is none. */
+  export async function stepFile(delta: 1 | -1): Promise<boolean> {
+    const l = listing;
+    const j = selected + delta;
+    if (selected < 0 || j < 0) return false;
+    await l.ensure(j, j);
+    const e = l.get(j);
+    if (l !== listing || !e || e.kind !== 'file') return false;
+    move(j);
+    return true;
+  }
 
   function move(i: number) {
-    if (list.count === 0) return;
-    i = Math.max(0, Math.min(i, list.count - 1));
+    if (listing.count === 0) return;
+    i = Math.max(0, Math.min(i, listing.count - 1));
     selected = i;
-    onselect(list.get(i) ?? null);
-    const st = revealScrollTop(i, list.displayCount, ROW, viewport, scrollTop);
+    const e = listing.get(i) ?? null;
+    selectedName = e?.name ?? null;
+    onselect(e);
+    const st = revealScrollTop(i, listing.displayCount, ROW, viewport, scrollTop);
     if (st !== null && scroller) {
       scroller.scrollTop = st;
       scrollTop = scroller.scrollTop;
@@ -114,36 +200,122 @@
     if (e?.kind === 'dir') onopendir(e);
   }
 
+  function rowRect(i: number) {
+    return scroller?.querySelector(`#row-${i}`)?.getBoundingClientRect() ?? scroller?.getBoundingClientRect();
+  }
+
   function onkeydown(ev: KeyboardEvent) {
+    const now = performance.now();
+    if (ev.key === ' ' && !typeAhead.active(now) && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      ev.preventDefault();
+      if (current()?.kind === 'file') onquicklook();
+      return;
+    }
+    if (isTypeable(ev) && !ev.isComposing) {
+      ev.preventDefault();
+      void select(typeAhead.type(ev.key, now), false);
+      return;
+    }
+    if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
+      const e = current();
+      if (e) {
+        ev.preventDefault();
+        const r = rowRect(selected);
+        if (r) oncontext(e, r.left + 24, r.bottom);
+      }
+      return;
+    }
     const page = Math.max(1, Math.floor(viewport / ROW) - 1);
     const keys: Record<string, () => void> = {
       ArrowDown: () => move(selected + 1),
       ArrowUp: () => move(selected < 0 ? 0 : selected - 1),
       PageDown: () => move(selected + page),
       PageUp: () => move(selected - page),
-      Home: () => move(0),
-      End: () => move(list.count - 1),
-      Enter: () => activate(list.get(selected)),
+      Home: () => {
+        // In an anchored list, Home goes to the real start of the directory.
+        if (listing.anchored) {
+          listing.unanchor();
+          selected = -1;
+          if (scroller) scroller.scrollTop = 0;
+          scrollTop = 0;
+          listing.ensure(0, 0).then(() => move(0));
+        } else move(0);
+      },
+      End: () => move(listing.count - 1),
+      Enter: () => activate(listing.get(selected)),
       Backspace: () => onup(),
     };
     const k = keys[ev.key];
     if (k && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       ev.preventDefault();
+      typeAhead.reset();
       k();
     } else if (ev.key === 'ArrowUp' && ev.metaKey) {
       // Finder's "enclosing folder".
       ev.preventDefault();
       onup();
+    } else if (ev.key === 'ArrowDown' && ev.metaKey) {
+      ev.preventDefault();
+      activate(listing.get(selected));
     }
+  }
+
+  function headerClick(key: SortKey) {
+    if (!sortable) return;
+    onsort(key === sort.key ? { key, desc: !sort.desc } : { key, desc: false });
+  }
+
+  const ariaSort = (key: SortKey) =>
+    sortable && sort.key === key ? (sort.desc ? 'descending' : 'ascending') : sortable ? 'none' : undefined;
+
+  function kindLabel(e: Entry): string {
+    if (e.kind === 'dir') return t.kindDir;
+    const ext = extensionOf(e.name);
+    return ext ? t.kindExt(ext.toUpperCase()) : t.kindFile;
+  }
+
+  function contextAt(ev: MouseEvent, index: number) {
+    ev.preventDefault();
+    move(index);
+    const e = listing.get(index);
+    if (e) oncontext(e, ev.clientX, ev.clientY);
+  }
+
+  function fromStart() {
+    listing.unanchor();
+    selected = -1;
+    if (scroller) scroller.scrollTop = 0;
+    scrollTop = 0;
+    scroller?.focus();
   }
 </script>
 
 <div class="list">
-  <div class="head" role="presentation">
-    <span class="c-name">{t.colName}</span>
-    <span class="c-kind">{t.colKind}</span>
-    <span class="c-size">{t.colSize}</span>
+  <div class="head" role="row" data-testid="list-head" title={keyOrder ? t.sortUnavailable(int(SORT_LIMIT)) : undefined}>
+    {#each [['name', t.colName], ['kind', t.colKind], ['size', t.colSize]] as [key, label] (key)}
+      <div class="h c-{key}" role="columnheader" aria-sort={ariaSort(key as SortKey)}>
+        <button
+          class="hbtn"
+          disabled={!sortable}
+          onclick={() => headerClick(key as SortKey)}
+          aria-label={sortable ? t.sortBy(label, sort.key === key ? !sort.desc : false) : label}
+          data-testid="sort-{key}"
+        >
+          <span>{label}</span>
+          {#if sortable && sort.key === key}
+            <svg class="arrow" class:desc={sort.desc} viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" /></svg>
+          {/if}
+        </button>
+      </div>
+    {/each}
   </div>
+
+  {#if st.anchored}
+    <div class="anchor-note" role="status" data-testid="anchored">
+      <span>{t.anchoredNote}</span>
+      <button class="btn quiet small" onclick={fromStart} data-testid="from-start">{t.fromStart}</button>
+    </div>
+  {/if}
 
   <div
     class="scroller"
@@ -156,14 +328,15 @@
     aria-label={t.colName}
     aria-activedescendant={selected >= 0 ? `row-${selected}` : undefined}
     data-testid="file-list"
+    data-mode={st.mode}
   >
-    {#if list.done && list.count === 0}
+    {#if st.done && st.count === 0 && !st.error}
       <div class="state">{t.emptyDir}</div>
-    {:else if list.error && list.count === 0}
+    {:else if st.error && st.count === 0}
       <div class="state error" role="alert">
-        <div>{t.errors[list.error.kind]}</div>
-        <div class="faint detail">{list.error.message}</div>
-        <button class="btn" onclick={() => list.retry()}>{t.retry}</button>
+        <div>{t.errors[st.error.kind]}</div>
+        <div class="faint detail">{st.error.message}</div>
+        <button class="btn" onclick={() => listing.retry()}>{t.retry}</button>
       </div>
     {:else}
       <div class="spacer" style:height="{lay.height}px">
@@ -182,15 +355,16 @@
                 data-kind={r.entry.kind}
                 onclick={() => move(r.index)}
                 ondblclick={() => activate(r.entry)}
+                oncontextmenu={(ev) => contextAt(ev, r.index)}
               >
                 <span class="c-name"><Icon kind={r.entry.kind} /><span class="name">{r.entry.name}</span></span>
-                <span class="c-kind muted">{r.entry.kind === 'dir' ? t.kindDir : t.kindFile}</span>
+                <span class="c-kind muted">{kindLabel(r.entry)}</span>
                 <span class="c-size num muted">{r.entry.len === null ? '—' : size(r.entry.len)}</span>
               </div>
-            {:else if list.error}
+            {:else if st.error}
               <div class="row status error" data-testid="error-row">
-                <span>{t.errors[list.error.kind]}</span>
-                <button class="btn quiet" onclick={() => list.retry()}>{t.retry}</button>
+                <span>{t.errors[st.error.kind]}</span>
+                <button class="btn quiet" onclick={() => listing.retry()}>{t.retry}</button>
               </div>
             {:else}
               <div class="row status faint" data-testid="loading-row">{t.loading}</div>
@@ -201,7 +375,15 @@
     {/if}
   </div>
 
-  <div class="foot faint num" data-testid="list-count">{countText}</div>
+  <div class="foot faint num">
+    {#if miss}
+      <span class="miss" role="status" data-testid="typeahead-miss">{t.typeAheadMiss(miss)}</span>
+    {/if}
+    {#if keyOrder}
+      <span class="order" title={t.sortUnavailable(int(SORT_LIMIT))} data-testid="key-order">{t.keyOrderNotice}</span>
+    {/if}
+    <span data-testid="list-count">{countText}</span>
+  </div>
 </div>
 
 <style>
@@ -215,7 +397,7 @@
   .head,
   .row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 96px 104px;
+    grid-template-columns: minmax(0, 1fr) 120px 96px;
     align-items: center;
     column-gap: 12px;
     padding: 0 14px;
@@ -226,9 +408,72 @@
     border-bottom: 1px solid var(--border);
     color: var(--text-2);
     font-size: 12px;
+    padding: 0 8px;
+    column-gap: 0;
+    grid-template-columns: minmax(0, 1fr) 132px 108px;
+  }
+  .h {
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    align-items: center;
+  }
+  .h.c-size {
+    justify-content: flex-end;
+  }
+  .hbtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font-size: 12px;
+    max-width: 100%;
+  }
+  .hbtn:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .hbtn:disabled {
+    color: inherit;
+  }
+  [aria-sort='ascending'] .hbtn,
+  [aria-sort='descending'] .hbtn {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .arrow {
+    width: 10px;
+    height: 10px;
+    flex: none;
+  }
+  .arrow.desc {
+    transform: rotate(180deg);
+  }
+  .arrow path {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
   .c-size {
     text-align: right;
+  }
+  .anchor-note {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 3px 14px;
+    font-size: 12px;
+    color: var(--warn-text);
+    background: var(--warn-bg);
+    border-bottom: 1px solid var(--border);
   }
   .scroller {
     flex: 1;
@@ -285,7 +530,8 @@
     gap: 8px;
     min-width: 0;
   }
-  .name {
+  .name,
+  .c-kind {
     overflow: hidden;
     text-overflow: ellipsis;
   }
@@ -312,8 +558,22 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    gap: 12px;
     border-top: 1px solid var(--border);
     font-size: 12px;
     background: var(--bg);
+    white-space: nowrap;
+  }
+  .miss {
+    margin-right: auto;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .order {
+    padding: 0 6px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    cursor: help;
   }
 </style>

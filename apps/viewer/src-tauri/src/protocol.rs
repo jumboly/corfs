@@ -12,8 +12,9 @@
 //!
 //! Security rules (archive content is untrusted, docs/viewer-plan.md §5):
 //! - `Content-Type` comes only from [`content_type`]: a few raster image types by
-//!   extension, `text/plain` when the UI asks for text, otherwise
-//!   `application/octet-stream`. Nothing is ever served as HTML, SVG, script or CSS.
+//!   extension, otherwise `application/octet-stream` (text previews are decoded by the
+//!   UI from bytes, in the encoding it picks). Nothing is ever served as HTML, SVG,
+//!   script or CSS.
 //! - Every response carries `X-Content-Type-Options: nosniff` and a sandboxing CSP,
 //!   so even a direct navigation to a URL cannot turn content into a document.
 //! - The path must pass spec §6.1 validation before any lookup; an unknown archive id,
@@ -99,12 +100,8 @@ pub fn parse_range(value: &str, len: u64) -> Result<(u64, u64), RangeError> {
 }
 
 /// The only content types this scheme ever sends.
-pub fn content_type(path: &str, as_text: bool) -> &'static str {
-    if as_text {
-        "text/plain; charset=utf-8"
-    } else {
-        image_type(path).unwrap_or("application/octet-stream")
-    }
+pub fn content_type(path: &str) -> &'static str {
+    image_type(path).unwrap_or("application/octet-stream")
 }
 
 /// Splits the request path into archive id and archive path.
@@ -123,10 +120,6 @@ fn parse_target(uri_path: &str) -> Result<(ArchiveId, String), StatusCode> {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok((id, path.to_owned()))
-}
-
-fn wants_text(query: Option<&str>) -> bool {
-    query.is_some_and(|q| q.split('&').any(|kv| kv == "text=1"))
 }
 
 pub fn handle(reg: &Registry, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
@@ -253,7 +246,7 @@ fn respond(reg: &Registry, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     let h = r.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type(&path, wants_text(req.uri().query()))),
+        HeaderValue::from_static(content_type(&path)),
     );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -325,14 +318,11 @@ mod tests {
             "a.svg", "a.SVG", "a.html", "a.htm", "a.xhtml", "a.js", "a.mjs", "a.css", "a.xml",
             "a.pdf", "a",
         ] {
-            let t = content_type(n, false);
-            assert_eq!(t, "application/octet-stream", "{n}");
-            assert_eq!(content_type(n, true), "text/plain; charset=utf-8", "{n}");
+            assert_eq!(content_type(n), "application/octet-stream", "{n}");
         }
-        assert_eq!(content_type("a/b.PNG", false), "image/png");
-        assert_eq!(content_type("a.jpg", false), "image/jpeg");
-        assert_eq!(content_type("a.webp", false), "image/webp");
-        assert_eq!(content_type("a.png", true), "text/plain; charset=utf-8");
+        assert_eq!(content_type("a/b.PNG"), "image/png");
+        assert_eq!(content_type("a.jpg"), "image/jpeg");
+        assert_eq!(content_type("a.webp"), "image/webp");
     }
 
     fn setup() -> (tempfile::TempDir, Registry, u32) {
@@ -349,7 +339,7 @@ mod tests {
             false,
         );
         let reg = Registry::default();
-        let (id, _) = reg.open(&p).unwrap();
+        let (id, _) = reg.open(&p, None).unwrap();
         (dir, reg, id)
     }
 
@@ -401,7 +391,11 @@ mod tests {
             &format!("corfs://localhost/{id}%2Ft%2Fpage.html?text=1"),
             None,
         );
-        assert_eq!(hdr(&r, "content-type"), Some("text/plain; charset=utf-8"));
+        assert_eq!(
+            hdr(&r, "content-type"),
+            Some("application/octet-stream"),
+            "a query cannot change the type"
+        );
         // Japanese name with a space and a literal '%', percent-encoded as the UI does.
         let r = get(
             &reg,

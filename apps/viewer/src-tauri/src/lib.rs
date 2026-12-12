@@ -1,14 +1,18 @@
-//! CORFS viewer, stage 1 (read-only). The logic lives in plain modules that are
+//! CORFS viewer, stages 1 and 2a (read-only browsing). The logic lives in plain modules that are
 //! tested without a window; this file and `commands` are the thin Tauri glue.
 
 mod commands;
 mod error;
+mod gdal;
 mod listing;
+mod natural;
 mod preview;
 mod protocol;
 mod recent;
 mod registry;
 mod selftest;
+mod settings;
+mod sorted;
 #[cfg(test)]
 mod testutil;
 
@@ -70,10 +74,14 @@ pub fn run() {
             commands::close_archive,
             commands::check_archive,
             commands::list_dir,
+            commands::list_sorted,
+            commands::locate,
             commands::stat,
             commands::save_file,
             commands::recent_list,
             commands::startup_path,
+            commands::settings_load,
+            commands::settings_save,
             selftest::self_test_report,
         ])
         .run(tauri::generate_context!())

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ancestors, basename, foldAscii, join, normalizeInput, parent, sameName } from './paths';
-import { decodeHead, hexDump, size } from './format';
+import { hexDump, size } from './format';
 
 describe('paths', () => {
   it('normalizes typed input', () => {
@@ -44,10 +44,5 @@ describe('format', () => {
     const d = hexDump(new Uint8Array([0x41, 0x00, 0x7f, 0x42]));
     expect(d).toBe('00000000  41 00 7f 42' + ' '.repeat(3 * 12 + 1) + '  A..B');
     expect(hexDump(new Uint8Array(17)).split('\n')).toHaveLength(2);
-  });
-
-  it('drops a character cut at the end of a prefix', () => {
-    const b = new TextEncoder().encode('あい');
-    expect(decodeHead(b.subarray(0, 4))).toBe('あ');
   });
 });

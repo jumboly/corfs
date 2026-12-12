@@ -1,16 +1,33 @@
 // In-memory fake archive for browser tests and design review (`vite --mode mock`).
-// It mimics the real backend's contract: key order (files, then subdirectories),
-// cursor paging capped at MAX_PAGE, typed errors, case-insensitive lookups.
-import type { Api, AppError, Cursor, Entry, FileInfo, OpenedArchive, Page, PreviewKind } from '../api';
-import { MAX_PAGE } from '../api';
-import { basename, foldAscii, join, parent } from '../paths';
+// It mimics the real backend's contract: key order with folders first, cursor paging
+// capped at MAX_PAGE, sorted listings of directories up to SORT_LIMIT entries, prefix
+// seeks, typed errors, case-insensitive lookups that return the stored spelling, and
+// settings that survive a reload (localStorage stands in for the config file).
+import type {
+  Api,
+  AppError,
+  Cursor,
+  Entry,
+  FileInfo,
+  Located,
+  OpenedArchive,
+  Page,
+  PreviewKind,
+  Settings,
+  Sort,
+  SortedPage,
+  TextEncoding,
+} from '../api';
+import { MAX_PAGE, SORT_LIMIT } from '../api';
+import { DEFAULT_LAYOUT } from '../layout';
+import { basename, extensionOf, foldAscii, join, parent } from '../paths';
 
 const SAMPLE = '/Users/you/data/sample.corfs';
 const BROKEN = '/Users/you/data/broken.corfs';
 
 interface Dir {
   path: string;
-  /** Sorted by folded name, like a case-insensitive archive. */
+  /** In key order of a case-insensitive archive. */
   files: string[];
   dirs: string[];
   len: (name: string) => number;
@@ -22,7 +39,8 @@ const LOGO_PNG =
 const TEXTS: Record<string, string> = {
   'README.txt':
     'CORFS サンプルアーカイブ\n========================\n\nこれはブラウザーテスト用の架空のアーカイブです。\n' +
-    'tiles/ には 200,000 個のファイル、many/ には 5,000 個のフォルダーがあります。\n\n' +
+    'tiles/ には 200,000 個のファイル（並べ替えない大きなフォルダー）、many/ には 5,000 個のフォルダー、\n' +
+    'photos/ には並べ替えられる画像、text/ には Shift_JIS・EUC-JP のテキストがあります。\n\n' +
     'The quick brown fox jumps over the lazy dog.\n',
   'page.html': '<!doctype html>\n<html>\n  <body>\n    <script>alert("this must never run")</script>\n  </body>\n</html>\n',
   'vector.svg':
@@ -34,29 +52,71 @@ const TEXTS: Record<string, string> = {
   'info.txt': 'subdirectory marker\n',
   'ReadMe.TXT': 'Stored as ReadMe.TXT; any case finds it in this archive.\n',
   'empty.txt': '',
+  'utf8-bom.txt': '﻿BOM 付きの UTF-8 です。\n',
+};
+
+// "東京都の地図データ（ダミー）\r\n緯度 35.68, ｶﾀｶﾅ\r\n" in Shift_JIS and in EUC-JP (the same
+// bytes as the Rust tests in src-tauri/src/preview.rs).
+const hex = (s: string) => Uint8Array.from(s.match(/../g)!.map((h) => parseInt(h, 16)));
+const SJIS = hex(
+  '938c8b9e937382cc926e907d8366815b835e8169835f837e815b816a0d0a88dc937820' + '33352e36382c20b6c0b6c50d0a',
+);
+const EUC = hex(
+  'c5ecb5fec5d4a4cec3cfbfdea5c7a1bca5bfa1caa5c0a5dfa1bca1cb0d0ab0dec5d920' + '33352e36382c208eb68ec08eb68ec50d0a',
+);
+/** Over 64 KiB, with the 64 KiB cut falling after a lead byte (one leading 'x'). */
+function longSjis(): Uint8Array {
+  const out = new Uint8Array(1 + SJIS.length * 1400);
+  out[0] = 0x78;
+  for (let i = 0; i < 1400; i++) out.set(SJIS, 1 + i * SJIS.length);
+  return out;
+}
+const BYTES: Record<string, () => Uint8Array> = {
+  'sjis.txt': () => SJIS,
+  'euc-jp.txt': () => EUC,
+  'long-sjis.txt': longSjis,
+};
+const ENCODING: Record<string, TextEncoding> = {
+  'sjis.txt': 'shift_jis',
+  'euc-jp.txt': 'shift_jis', // never EUC-JP automatically
+  'long-sjis.txt': 'shift_jis',
 };
 
 const enc = new TextEncoder();
 const fold = foldAscii;
-const byFold = (a: string, b: string) => (fold(a) < fold(b) ? -1 : fold(a) > fold(b) ? 1 : 0);
+/** Key order of a case-insensitive archive: folded name, then the 0xFE terminator,
+ *  which sorts after any character (so `ab` comes before `a`). */
+const keyOf = (n: string) => fold(n) + '￿';
+const byKey = (a: string, b: string) => (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : 0);
 
 function build(): Map<string, Dir> {
   const dirs = new Map<string, Dir>();
   const add = (path: string, files: string[], sub: string[], len?: (n: string) => number) => {
     dirs.set(fold(path), {
       path,
-      files: [...files].sort(byFold),
-      dirs: [...sub].sort(byFold),
-      len: len ?? ((n) => (n in TEXTS ? enc.encode(TEXTS[n]).length : n === 'logo.png' ? logoBytes().length : n === 'huge.png' ? 40 << 20 : n === 'data.bin' ? 20_000 : 3000)),
+      files: [...files].sort(byKey),
+      dirs: [...sub].sort(byKey),
+      len:
+        len ??
+        ((n) =>
+          n in TEXTS
+            ? enc.encode(TEXTS[n]).length
+            : n in BYTES
+              ? BYTES[n]().length
+              : /\.png$/i.test(n) && n !== 'huge.png'
+                ? logoBytes().length
+                : n === 'huge.png'
+                  ? 40 << 20
+                  : n === 'data.bin'
+                    ? 20_000
+                    : 3000),
     });
   };
-  add('', ['README.txt', 'logo.png', 'page.html', 'vector.svg', 'data.bin', 'empty.txt', 'huge.png'], [
-    'tiles',
-    'many',
-    'deep',
-    '日本語',
-    'MixedCase',
-  ]);
+  add(
+    '',
+    ['README.txt', 'logo.png', 'page.html', 'vector.svg', 'data.bin', 'empty.txt', 'huge.png'],
+    ['tiles', 'many', 'deep', '日本語', 'MixedCase', 'photos', 'text'],
+  );
   const tiles = Array.from({ length: 200_000 }, (_, i) => `tile_${String(i).padStart(6, '0')}.pbf`);
   add('tiles', tiles, [], (n) => 120 + ((Number(n.slice(5, 11)) * 7919) % 9000));
   const many = Array.from({ length: 5000 }, (_, i) => `d${String(i).padStart(4, '0')}`);
@@ -71,6 +131,14 @@ function build(): Map<string, Dir> {
   add('日本語', ['大阪府.json', '読んでね.md'], ['東京都']);
   add('日本語/東京都', ['地図.txt'], []);
   add('MixedCase', ['ReadMe.TXT'], []);
+  // Sortable: natural order (img2 before img10) differs from key order, mixed case.
+  const photos = Array.from({ length: 120 }, (_, i) => `img${i + 1}.png`);
+  photos.push('Alpha.png', 'beta.PNG', 'notes.txt', 'Zeta.bin');
+  add('photos', photos, ['album10', 'album2', 'Album1'], (n) =>
+    n === 'notes.txt' ? 12 : n === 'Zeta.bin' ? 99_999 : logoBytes().length + (n.length % 7) * 1000,
+  );
+  for (const a of ['album10', 'album2', 'Album1']) add(`photos/${a}`, ['cover.png'], []);
+  add('text', ['sjis.txt', 'euc-jp.txt', 'long-sjis.txt', 'utf8-bom.txt'], []);
   return dirs;
 }
 
@@ -86,7 +154,8 @@ function logoBytes(): Uint8Array {
 function content(path: string, len: number, n: number): Uint8Array {
   const name = basename(path);
   if (name in TEXTS) return enc.encode(TEXTS[name]).slice(0, n);
-  if (name === 'logo.png') return logoBytes().slice(0, n);
+  if (name in BYTES) return BYTES[name]().slice(0, n);
+  if (/\.png$/i.test(name) && name !== 'huge.png') return logoBytes().slice(0, n);
   // Deterministic noise, seeded by the path.
   let x = 2166136261;
   for (const c of path) x = Math.imul(x ^ c.charCodeAt(0), 16777619);
@@ -118,16 +187,105 @@ function findFile(path: string): { path: string; len: number } | null {
   return name ? { path: join(d.path, name), len: d.len(name) } : null;
 }
 
-/** Index of the first name sorting after `name` (binary search). */
-function after(names: string[], name: string): number {
+/** Index of the first name whose key is ≥ `key` (binary search). */
+function lowerBound(names: string[], key: string): number {
   let lo = 0;
   let hi = names.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (byFold(names[mid], name) <= 0) lo = mid + 1;
+    if (keyOf(names[mid]) < key) lo = mid + 1;
     else hi = mid;
   }
   return lo;
+}
+const after = (names: string[], name: string) => lowerBound(names, keyOf(name) + '￿');
+
+/** The natural order of src-tauri/src/natural.rs, for the fake sorted listings. */
+function natural(a: string, b: string): number {
+  const x = [...a];
+  const y = [...b];
+  let i = 0;
+  let j = 0;
+  const digit = (c: string | undefined) => c !== undefined && c >= '0' && c <= '9';
+  while (i < x.length && j < y.length) {
+    if (digit(x[i]) && digit(y[j])) {
+      let ei = i;
+      let ej = j;
+      while (digit(x[ei])) ei++;
+      while (digit(y[ej])) ej++;
+      const sx = x.slice(i, ei).join('').replace(/^0+/, '');
+      const sy = y.slice(j, ej).join('').replace(/^0+/, '');
+      if (sx.length !== sy.length) return sx.length - sy.length;
+      if (sx !== sy) return sx < sy ? -1 : 1;
+      i = ei;
+      j = ej;
+      continue;
+    }
+    const cx = fold(x[i]).codePointAt(0)!;
+    const cy = fold(y[j]).codePointAt(0)!;
+    if (cx !== cy) return cx - cy;
+    i++;
+    j++;
+  }
+  if (i < x.length) return 1;
+  if (j < y.length) return -1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function sortedEntries(d: Dir, sort: Sort): Entry[] {
+  const items: Entry[] = [
+    ...d.dirs.map((name) => ({ name, kind: 'dir' as const, len: null })),
+    ...d.files.map((name) => ({ name, kind: 'file' as const, len: d.len(name) })),
+  ];
+  const ext = (e: Entry) => (e.kind === 'dir' ? '' : (extensionOf(e.name)?.toLowerCase() ?? ''));
+  items.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+    let o = 0;
+    if (sort.key === 'kind') o = ext(a) < ext(b) ? -1 : ext(a) > ext(b) ? 1 : 0;
+    if (sort.key === 'size') o = (a.len ?? 0) - (b.len ?? 0);
+    if (o === 0) o = natural(a.name, b.name);
+    return sort.desc ? -o : o;
+  });
+  return items;
+}
+
+const snapshots = new Map<string, Entry[]>();
+function snapshot(d: Dir, sort: Sort): Entry[] | null {
+  if (d.files.length + d.dirs.length > SORT_LIMIT) return null;
+  const k = `${fold(d.path)}\0${sort.key}\0${sort.desc}`;
+  let s = snapshots.get(k);
+  if (!s) {
+    s = sortedEntries(d, sort);
+    snapshots.set(k, s);
+  }
+  return s;
+}
+
+function dirOf(dir: string): Dir {
+  checkPath(dir);
+  const d = dirsOf().get(fold(dir));
+  if (!d) throw err(findFile(dir) ? 'not_a_directory' : 'not_found', dir);
+  return d;
+}
+
+function listPage(d: Dir, cursor: Cursor | null, limit: number, dirsOnly: boolean): Page {
+  limit = Math.min(Math.max(limit, 1), MAX_PAGE);
+  const all: Entry[] = [];
+  let di = 0;
+  let fi = 0;
+  if (cursor && cursor.dir) di = after(d.dirs, cursor.name);
+  else if (cursor) {
+    di = d.dirs.length;
+    fi = after(d.files, cursor.name);
+  }
+  while (all.length < limit + 1 && di < d.dirs.length) all.push({ name: d.dirs[di++], kind: 'dir', len: null });
+  while (!dirsOnly && all.length < limit + 1 && fi < d.files.length) {
+    const name = d.files[fi++];
+    all.push({ name, kind: 'file', len: d.len(name) });
+  }
+  const entries = all.slice(0, limit);
+  const last = entries[entries.length - 1];
+  return { entries, next: all.length > limit && last ? { name: last.name, dir: last.kind === 'dir' } : null };
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -135,13 +293,28 @@ const previewOf = (name: string): PreviewKind =>
   /\.(png|jpe?g|gif|webp|bmp)$/i.test(name) ? 'image' : /\.(txt|md|json|html|svg)$/i.test(name) ? 'text' : 'binary';
 
 let changed = false;
+// Kept in localStorage so that a test can change the archive and then reload the app.
+const FP_KEY = 'corfs-mock-fingerprint';
+const GONE_KEY = 'corfs-mock-removed';
+const fingerprint = () => localStorage.getItem(FP_KEY) ?? 'mock:1';
+const removed = () => localStorage.getItem(GONE_KEY) === '1';
 let dropHandler: ((paths: string[]) => void) | null = null;
 let hoverHandler: ((over: boolean) => void) | null = null;
 const urls = new Map<string, string>();
+const SETTINGS_KEY = 'corfs-mock-settings';
 
 declare global {
   interface Window {
-    __mock?: { drop(paths: string[]): void; hover(over: boolean): void; change(): void };
+    __mock?: {
+      drop(paths: string[]): void;
+      hover(over: boolean): void;
+      change(): void;
+      /** The sample file is replaced by another one (a new fingerprint). */
+      replace(): void;
+      /** The sample file is gone. */
+      remove(): void;
+      saved(): Settings | null;
+    };
   }
 }
 if (typeof window !== 'undefined') {
@@ -149,6 +322,9 @@ if (typeof window !== 'undefined') {
     drop: (p) => dropHandler?.(p),
     hover: (o) => hoverHandler?.(o),
     change: () => (changed = true),
+    replace: () => localStorage.setItem(FP_KEY, 'mock:2'),
+    remove: () => localStorage.setItem(GONE_KEY, '1'),
+    saved: () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null'),
   };
 }
 
@@ -166,8 +342,36 @@ function opened(): OpenedArchive {
       caseInsensitive: true,
       rootOffset: 64,
       rootLength: 41_234,
+      indexBytes: 98_765_432,
+      fingerprint: fingerprint(),
+      gdalPrefix: `/vsicorfs/${SAMPLE}`,
     },
   };
+}
+
+function locateKey(d: Dir, query: string, exact: boolean, limit: number): Located | null {
+  let hit: Entry | null = null;
+  const q = fold(query);
+  if (exact) {
+    const dn = d.dirs.find((n) => fold(n) === q);
+    const fn = d.files.find((n) => fold(n) === q);
+    if (dn) hit = { name: dn, kind: 'dir', len: null };
+    else if (fn) hit = { name: fn, kind: 'file', len: d.len(fn) };
+  } else {
+    for (const [names, kind] of [
+      [d.dirs, 'dir'],
+      [d.files, 'file'],
+    ] as const) {
+      const name = names[lowerBound(names, q)];
+      if (name !== undefined && fold(name).startsWith(q)) {
+        hit = { name, kind, len: kind === 'dir' ? null : d.len(name) };
+        break;
+      }
+    }
+  }
+  if (!hit) return null;
+  const rest = listPage(d, { name: hit.name, dir: hit.kind === 'dir' }, Math.max(1, limit - 1), false);
+  return { index: null, page: { entries: [hit, ...rest.entries], next: rest.next } };
 }
 
 export const backend: Api = {
@@ -176,13 +380,16 @@ export const backend: Api = {
   },
   async recentList() {
     return [
-      { path: SAMPLE, exists: true },
+      { path: SAMPLE, exists: !removed() },
       { path: '/Volumes/old-disk/tiles-2019.corfs', exists: false },
     ];
   },
-  async openArchive(path) {
+  async openArchive(path, expect) {
     await wait(30);
-    if (path === SAMPLE) return opened();
+    if (path === SAMPLE && !removed()) {
+      if (expect !== undefined && expect !== fingerprint()) throw err('changed', path);
+      return opened();
+    }
     if (path === BROKEN) throw err('corrupt', 'corrupt archive: bad magic');
     throw err('not_found', `${path}: No such file or directory`);
   },
@@ -194,37 +401,54 @@ export const backend: Api = {
   async checkArchive() {
     if (changed) throw err('changed', SAMPLE);
   },
-  async listDir(_id, dir, cursor: Cursor | null, limit, dirsOnly): Promise<Page> {
+  async listDir(_id, dir, cursor, limit, dirsOnly): Promise<Page> {
     await wait(15);
-    checkPath(dir);
-    const d = dirsOf().get(fold(dir));
-    if (!d) throw err(findFile(dir) ? 'not_a_directory' : 'not_found', dir);
+    const d = dirOf(dir);
+    const page = listPage(d, cursor, limit, dirsOnly);
+    // As the backend: a tree listing that fits in one page is shown in natural order.
+    if (dirsOnly && !cursor && !page.next) page.entries.sort((a, b) => natural(a.name, b.name));
+    return page;
+  },
+  async listSorted(_id, dir, sort, offset, limit): Promise<SortedPage | null> {
+    await wait(15);
+    const d = dirOf(dir);
+    const s = snapshot(d, sort);
+    if (!s) return null;
     limit = Math.min(Math.max(limit, 1), MAX_PAGE);
-    const all: Entry[] = [];
-    let fi = dirsOnly ? d.files.length : 0;
-    let di = 0;
-    if (cursor && cursor.dir) {
-      fi = d.files.length;
-      di = after(d.dirs, cursor.name);
-    } else if (cursor) {
-      fi = after(d.files, cursor.name);
+    return { entries: s.slice(offset, offset + limit), total: s.length, dirs: d.dirs.length };
+  },
+  async locate(_id, dir, sort, query, exact, limit): Promise<Located | null> {
+    await wait(10);
+    const d = dirOf(dir);
+    if (sort) {
+      const s = snapshot(d, sort);
+      if (!s) throw err('internal', 'directory is not sorted');
+      const q = fold(query);
+      const i = s.findIndex((e) => (exact ? fold(e.name) === q : fold(e.name).startsWith(q)));
+      return i < 0 ? null : { index: i, page: null };
     }
-    while (all.length < limit + 1 && fi < d.files.length) {
-      const name = d.files[fi++];
-      all.push({ name, kind: 'file', len: d.len(name) });
-    }
-    while (all.length < limit + 1 && di < d.dirs.length) all.push({ name: d.dirs[di++], kind: 'dir', len: null });
-    const entries = all.slice(0, limit);
-    const last = entries[entries.length - 1];
-    return { entries, next: all.length > limit && last ? { name: last.name, dir: last.kind === 'dir' } : null };
+    return locateKey(d, query, exact, Math.min(Math.max(limit, 1), MAX_PAGE));
   },
   async stat(_id, path): Promise<FileInfo> {
     await wait(5);
     checkPath(path);
-    if (dirsOf().has(fold(path))) return { kind: 'dir', len: null, preview: null };
+    const d = dirsOf().get(fold(path));
+    const none = { offset: null, crc32c: null, preview: null, encoding: null };
+    if (d) return { kind: 'dir', path: d.path, len: null, ...none };
     const f = findFile(path);
     if (!f) throw err('not_found', path);
-    return { kind: 'file', len: f.len, preview: previewOf(f.path) };
+    const preview = previewOf(f.path);
+    let h = 0x811c9dc5;
+    for (const c of f.path) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
+    return {
+      kind: 'file',
+      path: f.path,
+      len: f.len,
+      offset: 4096 + (h % 1_000_000) * 64,
+      crc32c: h,
+      preview,
+      encoding: preview === 'text' ? (ENCODING[basename(f.path)] ?? 'utf-8') : null,
+    };
   },
   async saveFile(_id, path) {
     await wait(30);
@@ -254,5 +478,16 @@ export const backend: Api = {
       dropHandler = null;
       hoverHandler = null;
     };
+  },
+  async settingsLoad(): Promise<Settings> {
+    const fallback = { layout: { ...DEFAULT_LAYOUT }, session: null };
+    try {
+      return JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null') ?? fallback;
+    } catch {
+      return fallback;
+    }
+  },
+  async settingsSave(s) {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
   },
 };

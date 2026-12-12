@@ -38,9 +38,3 @@ export function hexDump(bytes: Uint8Array): string {
   }
   return lines.join('\n');
 }
-
-/** Decodes a prefix of a UTF-8 file; a character cut at the end is dropped rather
- *  than shown as U+FFFD (`stream: true` holds the incomplete tail back). */
-export function decodeHead(bytes: Uint8Array): string {
-  return new TextDecoder('utf-8').decode(bytes, { stream: true });
-}

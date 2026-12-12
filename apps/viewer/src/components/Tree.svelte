@@ -173,9 +173,4 @@
   .note.error {
     color: var(--danger);
   }
-  :global(.btn.small) {
-    height: 22px;
-    padding: 0 8px;
-    font-size: 12px;
-  }
 </style>

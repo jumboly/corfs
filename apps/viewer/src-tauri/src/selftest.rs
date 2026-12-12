@@ -5,8 +5,14 @@
 //! HEAD, a traversal attempt, an `<img>`), and reports back; the process prints the
 //! verdict and exits with 0 (ok), 1 (mismatch) or 2 (timeout).
 //!
+//! Stage 2a adds, still inside the WebView: the listing shows folders before files, the
+//! UI opened the archive named on the command line, `TextDecoder` knows `shift_jis` and
+//! `euc-jp`, a Shift_JIS text file (if the archive has one) is classified and decodes
+//! cleanly, and settings survive a save/load round trip through IPC.
+//!
 //! Kept apart from the app: without the variable nothing here runs, and the report
-//! command refuses to do anything.
+//! command refuses to do anything. Settings and the recent list go to a throwaway
+//! directory ([`config_dir`]), so a self-test never touches the user's own.
 
 use crate::Shared;
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -25,17 +31,36 @@ pub fn requested() -> bool {
     std::env::var_os(ENV).is_some()
 }
 
+/// The config directory to use instead of the app's, in self-test mode.
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    requested().then(|| {
+        std::env::temp_dir().join(format!("corfs-viewer-self-test-{}", std::process::id()))
+    })
+}
+
+fn cleanup() {
+    if let Some(d) = config_dir() {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 struct Expect {
     /// Hex of the first 16 bytes of the probed file, and its length.
     head: String,
     len: u64,
     has_image: bool,
+    /// Root listing as the UI should show it: `d` per folder, then `f` per file.
+    kinds: String,
+    /// File name of the archive (the root breadcrumb).
+    name: String,
+    has_sjis: bool,
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static EXPECT: Mutex<Option<Expect>> = Mutex::new(None);
 
 fn fail_now<R: Runtime>(app: &AppHandle<R>, why: &str) {
+    cleanup();
     eprintln!("self-test: FAIL {why}");
     app.exit(1);
 }
@@ -48,6 +73,7 @@ pub fn start<R: Runtime>(webview: &Webview<R>, archive: Option<&str>) {
     let watchdog = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(TIMEOUT);
+        cleanup();
         eprintln!("self-test: FAIL timeout after {TIMEOUT:?}");
         watchdog.exit(2);
     });
@@ -68,10 +94,10 @@ pub fn start<R: Runtime>(webview: &Webview<R>, archive: Option<&str>) {
 /// the first PNG/JPEG, and builds the probe script.
 fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
     let shared = app.state::<Shared>();
-    let (id, _) = shared.registry.open(std::path::Path::new(path))?;
+    let (id, _) = shared.registry.open(std::path::Path::new(path), None)?;
     let archive = shared.registry.get(id)?.archive.clone();
     let mut entries = archive.entries();
-    let (mut file, mut image) = (None, None);
+    let (mut file, mut image, mut sjis) = (None, None, None);
     while let Some(e) = entries.next()? {
         if let Entry::File { path, data, .. } = e {
             let is_image = crate::preview::image_type(path).is_some();
@@ -82,17 +108,43 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
             if image.is_none() && is_image {
                 image = Some(path.to_owned());
             }
-            if file.is_some() && image.is_some() {
+            if sjis.is_none()
+                && crate::preview::classify(path, data).1
+                    == Some(crate::preview::TextEncoding::ShiftJis)
+            {
+                sjis = Some(path.to_owned());
+            }
+            if file.is_some() && image.is_some() && sjis.is_some() {
                 break;
             }
         }
     }
+    // What the root looks like in the UI's order (the first page is enough).
+    let root = crate::listing::list_dir(&archive, "", None, crate::listing::MAX_LIMIT, false)?;
+    let kinds: String = root
+        .entries
+        .iter()
+        .map(|e| {
+            if e.kind == crate::listing::Kind::Dir {
+                'd'
+            } else {
+                'f'
+            }
+        })
+        .collect();
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let (file, head, len) =
         file.ok_or_else(|| AppError::new(ErrorKind::NotFound, "no non-empty file"))?;
     *EXPECT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Expect {
         head,
         len,
         has_image: image.is_some(),
+        kinds,
+        name,
+        has_sjis: sjis.is_some(),
     });
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     Ok(format!(
@@ -102,7 +154,30 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
   try {{
     for (let i = 0; i < 100 && !document.querySelector('[data-testid="file-row"]'); i++)
       await new Promise(r => setTimeout(r, 100));
+    // Let the first page settle (sorted or key order), then read the rows' kinds.
+    await new Promise(r => setTimeout(r, 300));
     out.rows = document.querySelectorAll('[data-testid="file-row"]').length;
+    out.kinds = Array.from(document.querySelectorAll('[data-testid="file-row"]'), r => r.dataset.kind[0]).join('');
+    const crumb = document.querySelector('[data-testid="crumb"]');
+    out.rootCrumb = crumb ? crumb.textContent.trim() : null;
+    try {{
+      out.decoders = new TextDecoder('shift_jis').decode(new Uint8Array([0x93, 0xfa, 0x96, 0x7b]))
+        + '|' + new TextDecoder('euc-jp').decode(new Uint8Array([0xc6, 0xfc, 0xcb, 0xdc]));
+    }} catch (e) {{ out.decoders = 'error: ' + e; }}
+    // Settings through IPC: save a value, read it back, put the original back.
+    const before = await T.invoke('settings_load');
+    await T.invoke('settings_save', {{ settings: {{ ...before, layout: {{ ...before.layout, treeWidth: 333.5 }} }} }});
+    out.settingsTree = (await T.invoke('settings_load')).layout.treeWidth;
+    await T.invoke('settings_save', {{ settings: before }});
+    const sjis = {sjis};
+    if (sjis) {{
+      const info = await T.invoke('stat', {{ id: {id}, path: sjis }});
+      out.sjisPreview = info.preview + '/' + info.encoding;
+      const b = await (await fetch(T.convertFileSrc({id} + '/' + sjis, 'corfs'), {{ headers: {{ Range: 'bytes=0-65535' }} }})).arrayBuffer();
+      const text = new TextDecoder('shift_jis').decode(b);
+      out.sjisText = text.slice(0, 40);
+      out.sjisClean = text.length > 0 && !text.includes('\uFFFD');
+    }}
     // Select the first listed file through the UI: its preview reads through the scheme.
     const row = document.querySelector('[data-testid="file-row"][data-kind="file"]');
     if (row) {{
@@ -138,6 +213,7 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
 }})();"#,
         file = q(&file),
         image = image.as_deref().map_or("null".into(), q),
+        sjis = sjis.as_deref().map_or("null".into(), q),
     ))
 }
 
@@ -170,12 +246,32 @@ pub fn self_test_report(app: AppHandle, report: String) -> AppResult<()> {
             "image decoded",
             !x.has_image || r["img"].as_str().is_some_and(|s| s != "error"),
         ),
+        (
+            "folders before files",
+            r["kinds"]
+                .as_str()
+                .is_some_and(|k| !k.is_empty() && x.kinds.starts_with(k)),
+        ),
+        (
+            "opened the archive from the command line",
+            r["rootCrumb"] == x.name.as_str(),
+        ),
+        (
+            "TextDecoder shift_jis and euc-jp",
+            r["decoders"] == "日本|日本",
+        ),
+        ("settings round trip", r["settingsTree"] == 333.5),
+        (
+            "Shift_JIS text classified and decoded",
+            !x.has_sjis || (r["sjisPreview"] == "text/shift_jis" && r["sjisClean"] == true),
+        ),
     ];
     let mut ok = true;
     for (name, pass) in checks {
         eprintln!("self-test: {} {name}", if pass { "pass" } else { "FAIL" });
         ok &= pass;
     }
+    cleanup();
     if ok {
         println!("ok");
         app.exit(0);

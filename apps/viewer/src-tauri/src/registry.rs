@@ -2,6 +2,7 @@
 //! that outlives its archive can only miss, never reach another archive.
 
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::sorted::SnapshotCache;
 use corfs::Archive;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -23,6 +24,14 @@ pub struct ArchiveInfo {
     /// the archive with one request (right after the header) or needs two.
     pub root_offset: u64,
     pub root_length: u64,
+    /// Root table plus every index block.
+    pub index_bytes: u64,
+    /// Identity of the file when it was opened (`len:mtime`), so the UI can tell at
+    /// the next launch whether the same file is still there.
+    pub fingerprint: String,
+    /// `/vsicorfs/<archive>` for "copy GDAL path" (`gdal::prefix`); `None` when no
+    /// GDAL path can name this file.
+    pub gdal_prefix: Option<String>,
 }
 
 pub struct Opened {
@@ -32,6 +41,8 @@ pub struct Opened {
     /// modified in place shows changed bytes, and truncation can raise SIGBUS. We
     /// cannot prevent that, but we can notice it and stop reading.
     stamp: Stamp,
+    /// Sorted listings of recently shown small directories; dropped with the archive.
+    pub snapshots: SnapshotCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +57,17 @@ fn stamp(path: &Path) -> std::io::Result<Stamp> {
         len: m.len(),
         mtime: m.modified().ok(),
     })
+}
+
+impl Stamp {
+    /// `len:mtime` (nanoseconds since the epoch, or `-` when the file system has none).
+    fn fingerprint(&self) -> String {
+        let t = self
+            .mtime
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or_else(|| "-".to_owned(), |d| d.as_nanos().to_string());
+        format!("{}:{t}", self.len)
+    }
 }
 
 #[derive(Default)]
@@ -66,7 +88,9 @@ impl Registry {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub fn open(&self, path: &Path) -> AppResult<(ArchiveId, ArchiveInfo)> {
+    /// Opens `path`. With `expect` (a fingerprint from an earlier run), a file that is
+    /// no longer the same is refused with `Changed` before it is mapped.
+    pub fn open(&self, path: &Path, expect: Option<&str>) -> AppResult<(ArchiveId, ArchiveInfo)> {
         // Stamp before mapping: a change in between is then seen by the next check.
         let stamp = stamp(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
@@ -83,16 +107,26 @@ impl Registry {
                 path.display().to_string(),
             ));
         }
+        if expect.is_some_and(|e| e != stamp.fingerprint()) {
+            return Err(AppError::new(
+                ErrorKind::Changed,
+                path.display().to_string(),
+            ));
+        }
         let archive = Archive::open(path)?;
         let h = archive.header();
+        let shown = path.display().to_string();
         let info = ArchiveInfo {
-            path: path.display().to_string(),
+            gdal_prefix: crate::gdal::prefix(&shown),
+            path: shown,
             file_count: archive.file_count(),
             archive_length: h.archive_length,
             block_count: archive.block_count(),
             case_insensitive: h.case_insensitive,
             root_offset: h.root.offset,
             root_length: h.root.length,
+            index_bytes: archive.index_bytes(),
+            fingerprint: stamp.fingerprint(),
         };
         let mut s = self.state();
         s.next = s
@@ -106,6 +140,7 @@ impl Registry {
                 archive,
                 path: path.to_path_buf(),
                 stamp,
+                snapshots: SnapshotCache::default(),
             }),
         );
         Ok((id, info))
@@ -145,7 +180,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = pack(dir.path(), "a.corfs", &[("x/a.txt", b"hello")], false);
         let r = Registry::default();
-        let (id, info) = r.open(&p).unwrap();
+        let (id, info) = r.open(&p, None).unwrap();
         assert_eq!(info.file_count, 1);
         assert!(!info.case_insensitive);
         assert_eq!(info.archive_length, std::fs::metadata(&p).unwrap().len());
@@ -153,7 +188,7 @@ mod tests {
             r.get(id).unwrap().archive.get("x/a.txt").unwrap(),
             Some(&b"hello"[..])
         );
-        let (id2, _) = r.open(&p).unwrap();
+        let (id2, _) = r.open(&p, None).unwrap();
         assert_ne!(id, id2, "ids are not reused");
         assert!(r.close(id));
         assert!(!r.close(id));
@@ -166,24 +201,63 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = Registry::default();
         assert_eq!(
-            r.open(&dir.path().join("nope.corfs")).unwrap_err().kind,
+            r.open(&dir.path().join("nope.corfs"), None)
+                .unwrap_err()
+                .kind,
             ErrorKind::NotFound
         );
-        assert_eq!(r.open(dir.path()).unwrap_err().kind, ErrorKind::NotAFile);
+        assert_eq!(
+            r.open(dir.path(), None).unwrap_err().kind,
+            ErrorKind::NotAFile
+        );
         let junk = dir.path().join("junk.corfs");
         std::fs::write(&junk, vec![7u8; 4096]).unwrap();
-        assert_eq!(r.open(&junk).unwrap_err().kind, ErrorKind::Corrupt);
+        assert_eq!(r.open(&junk, None).unwrap_err().kind, ErrorKind::Corrupt);
         let short = dir.path().join("short.corfs");
         std::fs::write(&short, b"tiny").unwrap();
-        assert_eq!(r.open(&short).unwrap_err().kind, ErrorKind::Corrupt);
+        assert_eq!(r.open(&short, None).unwrap_err().kind, ErrorKind::Corrupt);
         // A valid archive with one flipped byte in its root table.
         let p = pack(dir.path(), "ok.corfs", &[("a", b"1")], false);
         let mut bytes = std::fs::read(&p).unwrap();
-        let (id, info) = r.open(&p).unwrap();
+        let (id, info) = r.open(&p, None).unwrap();
         r.close(id);
         bytes[info.root_offset as usize] ^= 0xFF;
         std::fs::write(&p, &bytes).unwrap();
-        assert_eq!(r.open(&p).unwrap_err().kind, ErrorKind::Corrupt);
+        assert_eq!(r.open(&p, None).unwrap_err().kind, ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn info_and_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pack(dir.path(), "a.corfs", &[("x/a.txt", b"hello")], false);
+        let r = Registry::default();
+        let (id, info) = r.open(&p, None).unwrap();
+        let a = &r.get(id).unwrap().archive;
+        assert_eq!(info.index_bytes, a.index_bytes());
+        assert!(info.index_bytes >= info.root_length);
+        assert_eq!(
+            info.gdal_prefix.as_deref(),
+            Some(format!("/vsicorfs/{}", p.display()).as_str())
+        );
+        // The same file opens with its fingerprint; a rewritten one does not.
+        let (_, again) = r.open(&p, Some(&info.fingerprint)).unwrap();
+        assert_eq!(again.fingerprint, info.fingerprint);
+        assert_eq!(
+            r.open(&p, Some("1:2")).unwrap_err().kind,
+            ErrorKind::Changed
+        );
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        std::io::Write::write_all(&mut f, b"x").unwrap();
+        drop(f);
+        assert_eq!(
+            r.open(&p, Some(&info.fingerprint)).unwrap_err().kind,
+            ErrorKind::Changed
+        );
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(
+            r.open(&p, Some(&info.fingerprint)).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -191,7 +265,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = pack(dir.path(), "a.corfs", &[("a", b"1")], false);
         let r = Registry::default();
-        let (id, _) = r.open(&p).unwrap();
+        let (id, _) = r.open(&p, None).unwrap();
         // Appending changes the length (mtime granularity alone could miss a fast write).
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
         std::io::Write::write_all(&mut f, b"x").unwrap();

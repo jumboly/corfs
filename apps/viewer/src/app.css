@@ -140,3 +140,35 @@ button {
 .num {
   font-variant-numeric: tabular-nums;
 }
+
+[hidden] {
+  display: none !important;
+}
+
+/* While a splitter is dragged: its cursor everywhere, and no text selection. */
+html.resizing-col,
+html.resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+html.resizing-row,
+html.resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* The off-screen textarea of the clipboard fallback (lib/clipboard.ts). */
+.clipboard-proxy {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  opacity: 0;
+}
+
+.btn.small {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 12px;
+}

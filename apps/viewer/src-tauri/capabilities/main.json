@@ -11,10 +11,14 @@
     "allow-close-archive",
     "allow-check-archive",
     "allow-list-dir",
+    "allow-list-sorted",
+    "allow-locate",
     "allow-stat",
     "allow-save-file",
     "allow-recent-list",
     "allow-startup-path",
+    "allow-settings-load",
+    "allow-settings-save",
     "allow-self-test-report"
   ]
 }

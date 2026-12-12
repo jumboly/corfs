@@ -36,3 +36,10 @@ export function foldAscii(s: string): string {
 export function sameName(a: string, b: string, caseInsensitive: boolean): boolean {
   return caseInsensitive ? foldAscii(a) === foldAscii(b) : a === b;
 }
+
+/** Extension of a file name as the backend sees it (src-tauri/src/preview.rs): after
+ *  the last dot, not for dotfiles; null when there is none. */
+export function extensionOf(name: string): string | null {
+  const i = name.lastIndexOf('.');
+  return i > 0 && i < name.length - 1 ? name.slice(i + 1) : null;
+}
