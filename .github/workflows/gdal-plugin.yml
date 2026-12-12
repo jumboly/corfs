@@ -4,6 +4,8 @@
 #
 # Every job sets CORFS_GDAL_REQUIRE=1: a test that cannot find GDAL (or curl, or the
 # S3 mock where it is installed) fails instead of printing SKIPPED.
+# `cargo test --no-fail-fast`: one run shows the failures of every test file, not
+# only of the first one that fails (a GDAL-version difference rarely stays in one).
 # Packages are uploaded as workflow artifacts only; nothing is published.
 name: GDAL plugin
 
@@ -89,7 +91,7 @@ jobs:
       # the dynamic loader).
       - if: matrix.gdal == 'conda'
         run: echo "CORFS_GDAL_LIB=$CONDA_PREFIX/lib/libgdal.so" >> "$GITHUB_ENV"
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
       - if: matrix.package
         name: Package
         run: |
@@ -141,7 +143,7 @@ jobs:
       - run: gdalinfo --version
       - if: matrix.gdal == 'conda'
         run: echo "CORFS_GDAL_LIB=$CONDA_PREFIX/lib/libgdal.dylib" >> "$GITHUB_ENV"
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
       - if: matrix.package
         name: Package (universal)
         run: |
@@ -181,7 +183,7 @@ jobs:
           init-shell: bash
       - run: gdalinfo --version
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
       - name: Package
         run: |
           ./package.sh

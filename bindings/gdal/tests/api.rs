@@ -96,7 +96,9 @@ fn load() -> Env {
     }
 }
 
-/// Tests that read the process-wide archive counter must not overlap.
+/// Tests that read the process-wide archive counter must not overlap, nor overlap with
+/// any test that opens an archive (which moves the counter): every test that opens one
+/// through `/vsicorfs/` takes this lock.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Deterministic, file-specific content.
@@ -626,6 +628,7 @@ fn truncated_transfer_during_a_read() {
     let Some(env) = env("truncated_transfer_during_a_read") else {
         return;
     };
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let g = &env.gdal;
     let (www, srv) = serve(env, "www-trunc");
     let a = pack(env, "trunc.corfs", &[("x.bin".into(), content(9, 2 << 20))]);

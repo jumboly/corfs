@@ -403,7 +403,10 @@ fn broken_inputs_fail_with_a_message() {
             let m = r.messages();
             assert!(!m.trim().is_empty(), "{what} ({prog}): no message");
             match msg {
-                Some(MISSING) => assert!(says_missing(&m), "{what} ({prog}): {m}"),
+                Some(MISSING) => assert!(
+                    reports_missing(Some(&f.plugins), &f.root, prog, &[path], &m),
+                    "{what} ({prog}): {m}"
+                ),
                 Some(want) => assert!(m.contains(want), "{what} ({prog}): {m}"),
                 None => {}
             }

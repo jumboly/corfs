@@ -33,11 +33,27 @@ pub fn curl_available(test: &str) -> bool {
     if !gdal_available(test) {
         return false;
     }
-    let ok = Command::new("gdalinfo")
-        .arg("--build")
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("CURL_ENABLED=YES"));
-    ok || skip(test, "this GDAL has no /vsicurl/ (built without curl)")
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(gdal_has_curl) || skip(test, "this GDAL has no /vsicurl/ (built without curl)")
+}
+
+/// Whether the GDAL on PATH has `/vsicurl/`. `gdalinfo --build` says so since GDAL 3.7
+/// (`CURL_ENABLED=YES`); older ones do not list curl at all (3.4.1 prints only the
+/// GEOS lines), so there /vsicurl/ is asked directly: with curl it sends a request to
+/// a local server, without it the path is just a missing local file.
+fn gdal_has_curl() -> bool {
+    let Ok(o) = Command::new("gdalinfo").arg("--build").output() else {
+        return false;
+    };
+    let build = String::from_utf8_lossy(&o.stdout);
+    if build.contains("CURL_ENABLED=") {
+        return build.contains("CURL_ENABLED=YES");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let srv = http::Server::start(dir.path());
+    let url = format!("/vsicurl/{}", srv.url("probe.tif"));
+    run(None, dir.path(), "gdalinfo", &[&url], &[]);
+    !srv.take_log().is_empty()
 }
 
 /// `GDAL_VERSION_NUM` of the `gdalinfo` on PATH (e.g. 3120300), `None` if there is none.
@@ -87,6 +103,38 @@ pub fn real_dir(p: &Path) -> PathBuf {
 /// system".
 pub fn says_missing(s: &str) -> bool {
     s.contains("No such file") || s.contains("does not exist in the file system")
+}
+
+/// Whether `m`, the messages of `prog args…` whose last argument is a path that does
+/// not exist, tell the user so: in GDAL's words for a missing file ([`says_missing`]),
+/// or, where the tool names no cause at all, word for word what the same tool says
+/// about a missing plain file. GDAL 3.4's `ogrinfo` is such a tool: for any path that
+/// is not there it prints only "FAILURE: Unable to open datasource `…' with the
+/// following drivers." and the list. The plugin reports a missing archive as a missing
+/// file without a message of its own (GDAL stats many paths that do not exist, such as
+/// sidecar files, and those must stay silent), so that is all such a GDAL can show.
+pub fn reports_missing(
+    plugins: Option<&Path>,
+    cwd: &Path,
+    prog: &str,
+    args: &[&str],
+    m: &str,
+) -> bool {
+    if says_missing(m) {
+        return true;
+    }
+    let (path, head) = args.split_last().expect("a path argument");
+    let plain = "no-such-dir/no-such-file.tif";
+    let r = run(plugins, cwd, prog, &[head, &[plain]].concat(), &[]);
+    let same = without(m, path) == without(&r.messages(), plain);
+    if same {
+        let _ = writeln!(
+            std::io::stderr(),
+            "NOTE {prog}: names no cause for a missing path (seen with GDAL 3.4's \
+             ogrinfo); checked to say exactly what it says for a missing plain file"
+        );
+    }
+    same
 }
 
 /// The plugin as cargo built it for this test run.

@@ -327,9 +327,14 @@ fn s3_mock_matches_plain_objects() {
     );
     // A missing object.
     let path = format!("/vsicorfs//vsis3/{BUCKET}/missing.corfs/dir/roads.shp");
-    let r = run_s3(&d, &m, "ogrinfo", &["-so", &path], &[]);
+    let args = ["-so", &path];
+    let r = run_s3(&d, &m, "ogrinfo", &args, &[]);
     assert!(r.failed_cleanly(), "{}", r.messages());
-    assert!(says_missing(&r.messages()), "{}", r.messages());
+    assert!(
+        reports_missing(Some(&d.plugins), &d.root, "ogrinfo", &args, &r.messages()),
+        "{}",
+        r.messages()
+    );
 }
 
 /// HTTPS with a self-signed certificate (moto's `-s`): refused by default (curl checks

@@ -535,7 +535,10 @@ fn server_failures_are_clean_errors() {
             let m = r.messages();
             assert!(!m.trim().is_empty(), "{what} ({prog}): no message");
             match msg {
-                Some("No such file") => assert!(says_missing(&m), "{what} ({prog}): {m}"),
+                Some("No such file") => assert!(
+                    reports_missing(Some(&s.plugins), &s.root, prog, &[path], &m),
+                    "{what} ({prog}): {m}"
+                ),
                 Some(want) => assert!(m.contains(want), "{what} ({prog}): {m}"),
                 None => {}
             }
@@ -577,10 +580,14 @@ fn server_failures_are_clean_errors() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
+    // libcurl's own words reach the user. After "Failed to connect to 127.0.0.1…"
+    // their spelling differs between libcurl versions ("Couldn't connect to server"
+    // with Homebrew's GDAL on macOS, "Could not connect to server" with conda-forge's,
+    // "Connection refused" with Ubuntu 22.04's), so only the shared part is required.
     fails(
         "connection refused",
         &format!("/vsicorfs/{{/vsicurl/http://127.0.0.1:{dead}/a.corfs}}/dir/roads.shp"),
-        Some("Couldn't connect"),
+        Some("Failed to connect to 127.0.0.1"),
     );
     // Shorter than a header.
     fs::write(s.www.join("tiny.corfs"), b"CORFS").unwrap();
