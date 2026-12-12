@@ -293,12 +293,21 @@ fn vsi_stat(path: &str) -> Result<Stamp, Option<String>> {
     // SAFETY: `struct stat` is plain data, valid when zeroed.
     let mut st: VsiStatBufL = unsafe { std::mem::zeroed() };
     // SAFETY: GDAL fills `st`; valid NUL-terminated name.
-    let rc = unsafe {
-        VSIErrorReset();
-        let flags = VSI_STAT_NATURE_FLAG | VSI_STAT_SIZE_FLAG | VSI_STAT_SET_ERROR_FLAG;
-        VSIStatExL(c.as_ptr(), &mut st, flags)
-    };
+    let stat = |st: &mut VsiStatBufL, flags| unsafe { VSIStatExL(c.as_ptr(), st, flags) };
+    // Whether it exists and, if not, why. Asked without VSI_STAT_SIZE_FLAG because
+    // before GDAL 3.9, /vsicurl/ (and the cloud file systems built on it) fetched the
+    // size first with errors off, cached the failure and then had no reason left to
+    // report: a 500 or a 403 came out as "no such file" (seen with GDAL 3.4).
+    // SAFETY: plain call.
+    unsafe { VSIErrorReset() };
+    let mut rc = stat(&mut st, VSI_STAT_NATURE_FLAG | VSI_STAT_SET_ERROR_FLAG);
     let (no, msg) = last();
+    if rc == 0 {
+        // The size, which the first call may have left out (0); answered from GDAL's
+        // cache of object properties, which the first call has just filled. (Failing
+        // now, the object went away in between: "no such file".)
+        rc = stat(&mut st, VSI_STAT_NATURE_FLAG | VSI_STAT_SIZE_FLAG);
+    }
     // SAFETY: restores the saved state; "%s" with one NUL-terminated argument.
     unsafe {
         if saved.0 == VSIE_NONE {
