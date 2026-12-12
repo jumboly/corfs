@@ -26,6 +26,18 @@ pub const CPLE_OPEN_FAILED: c_int = 4;
 pub const CPLE_NOT_SUPPORTED: c_int = 6;
 /// `#define VSI_STAT_SET_ERROR_FLAG 0x8` (cpl_vsi.h:207)
 pub const VSI_STAT_SET_ERROR_FLAG: c_int = 0x8;
+/// `#define VSI_STAT_NATURE_FLAG 0x2` (cpl_vsi.h:203)
+pub const VSI_STAT_NATURE_FLAG: c_int = 0x2;
+/// `#define VSI_STAT_SIZE_FLAG 0x4` (cpl_vsi.h:205)
+pub const VSI_STAT_SIZE_FLAG: c_int = 0x4;
+
+/// `#define VSIE_None 0` (cpl_vsi_error.h:29)
+pub const VSIE_NONE: c_int = 0;
+/// `#define VSIE_ObjectNotFound 8` (cpl_vsi_error.h:36)
+pub const VSIE_OBJECT_NOT_FOUND: c_int = 8;
+
+/// `VSILFILE` (cpl_vsi.h:131), opaque.
+pub type VsiLFile = c_void;
 
 pub type StatCb =
     unsafe extern "C" fn(*mut c_void, *const c_char, *mut VsiStatBufL, c_int) -> c_int;
@@ -39,6 +51,15 @@ pub type FlushCb = unsafe extern "C" fn(*mut c_void) -> c_int;
 pub type CloseCb = unsafe extern "C" fn(*mut c_void) -> c_int;
 pub type ErrorCb = unsafe extern "C" fn(*mut c_void) -> c_int;
 pub type ClearErrCb = unsafe extern "C" fn(*mut c_void);
+/// cpl_vsi.h:644 `int (*)(void *pFile, int nRanges, void **ppData,
+/// const vsi_l_offset *panOffsets, const size_t *panSizes)`
+pub type ReadMultiRangeCb = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    *mut *mut c_void,
+    *const VsiLOffset,
+    *const usize,
+) -> c_int;
 
 /// Unused callback slots: only their size (one function pointer) matters.
 type Unused = *mut c_void;
@@ -67,7 +88,7 @@ pub struct PluginCallbacks {
     pub tell: Option<TellCb>,
     pub seek: Option<SeekCb>,
     pub read: Option<ReadCb>,
-    read_multi_range: Unused,
+    pub read_multi_range: Option<ReadMultiRangeCb>,
     get_range_status: Unused,
     pub eof: Option<EofCb>,
     write: Unused,
@@ -103,4 +124,27 @@ unsafe extern "C" {
     pub fn VSIStrdup(s: *const c_char) -> *mut c_char;
     /// cpl_string.h:55 `void CSLDestroy(char **)`
     pub fn CSLDestroy(list: *mut *mut c_char);
+
+    // ---- Reading an archive through another VSI file system (stage 2) ----
+    /// cpl_vsi.h:143
+    pub fn VSIFOpenL(name: *const c_char, access: *const c_char) -> *mut VsiLFile;
+    /// cpl_vsi.h:148
+    pub fn VSIFCloseL(fp: *mut VsiLFile) -> c_int;
+    /// cpl_vsi.h:149
+    pub fn VSIFSeekL(fp: *mut VsiLFile, offset: VsiLOffset, whence: c_int) -> c_int;
+    /// cpl_vsi.h:153 `size_t VSIFReadL(void *, size_t, size_t, VSILFILE *)`
+    pub fn VSIFReadL(buf: *mut c_void, size: usize, count: usize, fp: *mut VsiLFile) -> usize;
+    /// cpl_vsi.h:213
+    pub fn VSIStatExL(name: *const c_char, buf: *mut VsiStatBufL, flags: c_int) -> c_int;
+    /// cpl_error.h:203
+    pub fn CPLGetLastErrorMsg() -> *const c_char;
+    /// cpl_vsi_error.h:76-81: the separate error state that `VSIStatExL` fills when
+    /// given `VSI_STAT_SET_ERROR_FLAG` (e.g. the HTTP status), without a `CPLError`.
+    pub fn VSIError(err_no: c_int, fmt: *const c_char, ...);
+    pub fn VSIErrorReset();
+    pub fn VSIGetLastErrorNo() -> c_int;
+    pub fn VSIGetLastErrorMsg() -> *const c_char;
+    /// cpl_error.h:204 (GDAL 2.3+): tells whether a call emitted an error, without
+    /// resetting the application's error state to find out.
+    pub fn CPLGetErrorCounter() -> u32;
 }

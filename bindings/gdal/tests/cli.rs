@@ -380,9 +380,10 @@ fn broken_inputs_fail_with_a_message() {
             None,
         ),
         (
-            "archive behind /vsi",
+            // Supported since stage 2; this one simply does not exist.
+            "missing archive behind /vsi",
             "/vsicorfs/{/vsimem/x.corfs}/raster/strip.tif",
-            Some("not supported yet"),
+            Some("No such file"),
         ),
     ];
     for (what, path, msg) in cases {

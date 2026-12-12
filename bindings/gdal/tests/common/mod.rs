@@ -2,6 +2,8 @@
 //! message on the terminal) when `gdalinfo` is not on PATH.
 #![allow(dead_code)]
 
+pub mod http;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +20,25 @@ pub fn gdal_available(test: &str) -> bool {
         let _ = writeln!(
             std::io::stderr(),
             "SKIPPED {test}: gdalinfo not found on PATH (these tests need GDAL)"
+        );
+    }
+    ok
+}
+
+/// `true` if GDAL is installed and was built with curl (`/vsicurl/`); otherwise the
+/// skip is reported like [`gdal_available`]'s.
+pub fn curl_available(test: &str) -> bool {
+    if !gdal_available(test) {
+        return false;
+    }
+    let ok = Command::new("gdalinfo")
+        .arg("--build")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("CURL_ENABLED=YES"));
+    if !ok {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {test}: this GDAL has no /vsicurl/ (built without curl)"
         );
     }
     ok

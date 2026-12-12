@@ -1,24 +1,31 @@
 //! GDAL virtual file system `/vsicorfs/` for CORFS archives (`docs/gdal-vsi-plan.md`).
 //!
-//! `/vsicorfs/<archive>/<path inside>` opens a file inside a local archive without
-//! extracting it. The handler goes through GDAL's C plugin API
-//! (`VSIInstallPluginHandler`), not its C++ classes, whose ABI changes between versions.
+//! `/vsicorfs/<archive>/<path inside>` opens a file inside an archive without
+//! extracting it. A local archive is mapped (`corfs::Archive`); one behind another GDAL
+//! file system (`/vsicurl/`, `/vsis3/`, …) is read with range reads through GDAL's own
+//! VSI functions (`corfs::remote::RemoteArchive` over `source::VsiSource`).
+//! The handler goes through GDAL's C plugin API (`VSIInstallPluginHandler`), not its
+//! C++ classes, whose ABI changes between versions.
 //!
-//! All `unsafe` is at the C boundary in this file and `ffi.rs`; every callback catches
-//! panics, because unwinding into GDAL's C++ frames is undefined behaviour.
+//! All `unsafe` is at the C boundary in this file, `source.rs` and `ffi.rs`; every
+//! callback catches panics, because unwinding into GDAL's C++ frames is undefined
+//! behaviour.
 
 mod ffi;
 mod path;
 mod registry;
+mod source;
 
+use corfs::remote::{RemoteArchive, RemoteFile, RemoteOptions};
 use corfs::{Archive, Metadata};
 use ffi::*;
-use registry::Registry;
+use registry::{Registry, Stamp};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 const PREFIX: &CStr = c"/vsicorfs/";
 
@@ -94,6 +101,12 @@ fn register() -> bool {
         (&raw mut (*cb).tell).write(Some(cb_tell));
         (&raw mut (*cb).seek).write(Some(cb_seek));
         (&raw mut (*cb).read).write(Some(cb_read));
+        // Its presence also tells drivers (GTiff) that batching their reads pays off
+        // (`VSIHasOptimizedReadMultiRange`): a COG window then becomes one call here
+        // instead of one read per tile. Measured over /vsicurl/ (README): a 300×200
+        // window 7 → 5 requests and 511 → 347 KB; `gdalinfo -checksum` 6.2 → 4.8 MB.
+        // Local archives get it too (it is per prefix); there it is a copy from the map.
+        (&raw mut (*cb).read_multi_range).write(Some(cb_read_multi_range));
         (&raw mut (*cb).eof).write(Some(cb_eof));
         (&raw mut (*cb).close).write(Some(cb_close));
         // Not a write callback in effect: drivers flush read handles too (the
@@ -195,7 +208,7 @@ impl Fail {
 
 /// The archive and inner path named by a callback's file name (the part after
 /// `/vsicorfs/`; GDAL strips the prefix before calling the plugin).
-fn resolve(name: *const c_char) -> Result<(Archive, String, String), Fail> {
+fn resolve(name: *const c_char) -> Result<(Arch, String, String), Fail> {
     if name.is_null() {
         return Err(Fail::Error(
             CPLE_APP_DEFINED,
@@ -216,38 +229,170 @@ fn resolve(name: *const c_char) -> Result<(Archive, String, String), Fail> {
             "{full}: no archive in the path (expected /vsicorfs/<file>.corfs/<path> or /vsicorfs/{{<archive>}}/<path>)"
         )));
     };
-    if split.archive.starts_with("/vsi") {
-        return Err(Fail::Error(
-            CPLE_NOT_SUPPORTED,
+    let open_failed = |e: corfs::Error| match e {
+        corfs::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            Fail::Missing(format!("{full}: archive {}: {io}", split.archive))
+        }
+        corfs::Error::Io(io) => Fail::Error(
+            CPLE_FILE_IO,
+            format!("{full}: cannot open archive {}: {io}", split.archive),
+        ),
+        // Raised by the VSI source: the request failed, not the format.
+        e @ corfs::Error::Remote(_) => Fail::Error(
+            CPLE_FILE_IO,
+            format!("{full}: cannot read archive {}: {e}", split.archive),
+        ),
+        e => Fail::Error(
+            CPLE_OPEN_FAILED,
             format!(
-                "{full}: archives behind another GDAL virtual file system ({}) are not supported yet; use a local file path",
+                "{full}: {} is not a readable CORFS archive: {e}",
                 split.archive
             ),
-        ));
-    }
-    let archive = REGISTRY
-        .get(Path::new(split.archive))
-        .map_err(|e| match e {
-            corfs::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-                Fail::Missing(format!("{full}: archive {}: {io}", split.archive))
-            }
-            corfs::Error::Io(io) => Fail::Error(
+        ),
+    };
+    // Any `/vsi…/` path goes through GDAL, even `/vsimem/` or a local file spelled as
+    // VSI path: GDAL knows how to read those, the mmap reader does not.
+    let archive = if split.archive.starts_with("/vsi") {
+        let stamp = vsi_stat(split.archive).map_err(|why| match why {
+            None => Fail::Missing(format!(
+                "{full}: archive {} not found (or not a file)",
+                split.archive
+            )),
+            Some(why) => Fail::Error(
                 CPLE_FILE_IO,
-                format!("{full}: cannot open archive {}: {io}", split.archive),
-            ),
-            e => Fail::Error(
-                CPLE_OPEN_FAILED,
-                format!(
-                    "{full}: {} is not a readable CORFS archive: {e}",
-                    split.archive
-                ),
+                format!("{full}: cannot stat archive {}: {why}", split.archive),
             ),
         })?;
+        REGISTRY
+            .get_remote(split.archive, stamp, || {
+                let src = source::VsiSource::open(split.archive, stamp.len)?;
+                RemoteArchive::open(src, RemoteOptions::default())
+            })
+            .map(Arch::Remote)
+            .map_err(open_failed)?
+    } else {
+        REGISTRY
+            .get(Path::new(split.archive))
+            .map(Arch::Local)
+            .map_err(open_failed)?
+    };
     Ok((archive, full, split.inner.to_owned()))
 }
 
+/// Size and modification time of a regular file behind a VSI path, as GDAL knows them.
+/// `/vsicurl/` and the cloud file systems answer from GDAL's own cache of object
+/// properties once the object has been seen, so this costs no request on reuse (the
+/// registry calls it on every lookup to notice a replaced object).
+///
+/// `Err(None)`: there is no such file. `Err(Some(why))`: GDAL could not tell, e.g. the
+/// server answered 500 or 403; "no such file" would then send the user looking in the
+/// wrong place.
+fn vsi_stat(path: &str) -> Result<Stamp, Option<String>> {
+    let c = CString::new(path).map_err(|_| None)?;
+    // The VSI error state (`VSIError`) is GDAL's per-thread side channel for why a
+    // stat failed, filled only with `VSI_STAT_SET_ERROR_FLAG`. GDAL turns a pending one
+    // into the user-visible error when an open fails, so ours is read and the caller's
+    // state put back as it was: the plugin must not change what the application sees.
+    let last = || {
+        // SAFETY: plain calls; the message is a NUL-terminated thread-local string.
+        unsafe {
+            let p = VSIGetLastErrorMsg();
+            let msg = (!p.is_null()).then(|| CStr::from_ptr(p).to_owned());
+            (VSIGetLastErrorNo(), msg.unwrap_or_default())
+        }
+    };
+    let saved = last();
+    // SAFETY: `struct stat` is plain data, valid when zeroed.
+    let mut st: VsiStatBufL = unsafe { std::mem::zeroed() };
+    // SAFETY: GDAL fills `st`; valid NUL-terminated name.
+    let rc = unsafe {
+        VSIErrorReset();
+        let flags = VSI_STAT_NATURE_FLAG | VSI_STAT_SIZE_FLAG | VSI_STAT_SET_ERROR_FLAG;
+        VSIStatExL(c.as_ptr(), &mut st, flags)
+    };
+    let (no, msg) = last();
+    // SAFETY: restores the saved state; "%s" with one NUL-terminated argument.
+    unsafe {
+        if saved.0 == VSIE_NONE {
+            VSIErrorReset();
+        } else {
+            VSIError(saved.0, c"%s".as_ptr(), saved.1.as_ptr());
+        }
+    }
+    if rc != 0 {
+        let msg = msg.to_string_lossy();
+        // `/vsicurl/` reports a missing object as an HTTP error with the status in the
+        // text; the cloud file systems as `VSIE_ObjectNotFound`.
+        let missing = no == VSIE_NONE
+            || no == VSIE_OBJECT_NOT_FOUND
+            || msg.ends_with(" 404")
+            || msg.ends_with(" 410");
+        return Err((!missing).then(|| msg.into_owned()));
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(None);
+    }
+    Ok(Stamp {
+        len: u64::try_from(st.st_size).map_err(|_| None)?,
+        // 0 = unknown (e.g. no Last-Modified header): then only the length can tell a
+        // replaced object apart.
+        mtime: u64::try_from(st.st_mtime)
+            .ok()
+            .filter(|&s| s > 0)
+            .map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+    })
+}
+
+/// A local (mapped) or remote archive; the callbacks treat both alike.
+enum Arch {
+    Local(Archive),
+    Remote(RemoteArchive),
+}
+
+/// An open file of either kind of archive.
+enum Data {
+    Local(corfs::File),
+    Remote(RemoteFile),
+}
+
+impl Arch {
+    fn metadata(&self, inner: &str) -> corfs::Result<Option<Metadata>> {
+        match self {
+            Arch::Local(a) => a.metadata(inner),
+            Arch::Remote(a) => a.metadata(inner),
+        }
+    }
+
+    fn for_each_dir_entry<B>(
+        &self,
+        dir: &str,
+        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+    ) -> corfs::Result<ControlFlow<B>> {
+        match self {
+            Arch::Local(a) => a.for_each_dir_entry(dir, None, f),
+            Arch::Remote(a) => a.for_each_dir_entry(dir, None, f),
+        }
+    }
+
+    fn open_file(&self, inner: &str) -> corfs::Result<Option<Data>> {
+        Ok(match self {
+            Arch::Local(a) => a.open_file(inner)?.map(Data::Local),
+            Arch::Remote(a) => a.open_file(inner)?.map(Data::Remote),
+        })
+    }
+}
+
+impl Data {
+    fn len(&self) -> u64 {
+        match self {
+            Data::Local(f) => f.len(),
+            Data::Remote(f) => f.len(),
+        }
+    }
+}
+
 /// Metadata of `inner`, with lookup errors classified like [`resolve`]'s.
-fn lookup(archive: &Archive, full: &str, inner: &str) -> Result<Metadata, Fail> {
+fn lookup(archive: &Arch, full: &str, inner: &str) -> Result<Metadata, Fail> {
     match archive.metadata(inner) {
         Ok(Some(m)) => Ok(m),
         Ok(None) | Err(corfs::Error::Format(corfs::FormatError::InvalidPath(_))) => Err(
@@ -316,7 +461,7 @@ unsafe extern "C" fn cb_read_dir(
                 .filter(|&n| n > 0)
                 .map(|n| n.saturating_add(1));
             let mut names = Vec::new();
-            let r = a.for_each_dir_entry(&inner, None, |n, _| {
+            let r = a.for_each_dir_entry(&inner, |n, _| {
                 // Names never contain NUL (spec §6.1); skip rather than fail if one did.
                 if let Ok(c) = CString::new(n) {
                     names.push(c);
@@ -363,11 +508,13 @@ fn to_csl(names: &[CString]) -> *mut *mut c_char {
     }
 }
 
-/// An open file: its own position and end-of-file flag over the shared mapping.
+/// An open file: its own position and flags over the shared archive.
 struct Handle {
-    file: corfs::File,
+    file: Data,
     pos: u64,
     eof: bool,
+    /// A remote read failed (as `ferror`); cleared like `eof` by `clear_err`.
+    error: bool,
 }
 
 /// `VSIFilesystemPluginOpenCallback` (cpl_vsi.h:617). Read modes only.
@@ -413,6 +560,7 @@ unsafe extern "C" fn cb_open(
                 file,
                 pos: 0,
                 eof: false,
+                error: false,
             }))
             .cast(),
             Err(f) => {
@@ -485,21 +633,144 @@ unsafe extern "C" fn cb_read(h: *mut c_void, buf: *mut c_void, size: usize, coun
             report(CPLE_APP_DEFINED, "/vsicorfs/: read into a null buffer");
             return 0;
         }
-        let bytes = h.file.as_bytes();
-        let rest = usize::try_from(h.pos)
-            .ok()
-            .and_then(|p| bytes.get(p..))
-            .unwrap_or_default();
-        let n = rest.len().min(want);
-        // SAFETY: GDAL guarantees `buf` holds `size * count` bytes (checked above not to
-        // overflow, and non-null); `n` is at most that, and the source is our mapping,
-        // which cannot overlap a buffer GDAL owns.
-        unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), buf.cast::<u8>(), n) };
+        let n = match &h.file {
+            Data::Local(f) => {
+                let bytes = f.as_bytes();
+                let rest = usize::try_from(h.pos)
+                    .ok()
+                    .and_then(|p| bytes.get(p..))
+                    .unwrap_or_default();
+                let n = rest.len().min(want);
+                // SAFETY: GDAL guarantees `buf` holds `size * count` bytes (checked above
+                // not to overflow, and non-null); `n` is at most that, and the source is
+                // our mapping, which cannot overlap a buffer GDAL owns.
+                unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), buf.cast::<u8>(), n) };
+                n
+            }
+            Data::Remote(f) => {
+                // SAFETY: as above, `buf` holds `want` bytes that GDAL owns and does not
+                // touch during the call.
+                let dst = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), want) };
+                // `read_at` fills all it can: short only at the end of the file.
+                match f.read_at(h.pos, dst) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        report(CPLE_FILE_IO, &format!("/vsicorfs/: {e}"));
+                        h.error = true;
+                        return 0;
+                    }
+                }
+            }
+        };
         h.pos += n as u64;
         if n < want {
             h.eof = true;
         }
         n / size
+    })
+}
+
+/// Largest span one merged read of `cb_read_multi_range` covers (a range longer than
+/// this is still read whole), bounding its temporary buffer; as `get_many` in `corfs`.
+const MAX_MERGED_LEN: u64 = 16 << 20;
+
+/// `VSIFilesystemPluginReadMultiRangeCallback` (cpl_vsi.h:644): fills `data[i]` with
+/// `sizes[i]` bytes at `offsets[i]`; 0 on success, -1 if any range fails or lies beyond
+/// the end. The position is left unchanged, as in GDAL's default implementation.
+///
+/// Remote: nearby ranges are merged (`corfs::remote::plan_ranges`, with the gap that
+/// `get_many` uses) and each merged span is one `read_at`, so a COG window costs about
+/// one request per run of neighbouring tiles rather than chunk-aligned reads per tile.
+unsafe extern "C" fn cb_read_multi_range(
+    h: *mut c_void,
+    n: c_int,
+    data: *mut *mut c_void,
+    offsets: *const VsiLOffset,
+    sizes: *const usize,
+) -> c_int {
+    guard("read_multi_range", -1, || {
+        // SAFETY: see `handle`.
+        let Some(h) = (unsafe { handle(h) }) else {
+            return -1;
+        };
+        let Ok(n) = usize::try_from(n) else {
+            return -1;
+        };
+        if n == 0 {
+            return 0;
+        }
+        if data.is_null() || offsets.is_null() || sizes.is_null() {
+            return -1;
+        }
+        // SAFETY: GDAL passes `n` entries in each array; checked non-null.
+        let (data, offsets, sizes) = unsafe {
+            (
+                std::slice::from_raw_parts(data, n),
+                std::slice::from_raw_parts(offsets, n),
+                std::slice::from_raw_parts(sizes, n),
+            )
+        };
+        if data.iter().zip(sizes).any(|(p, &s)| p.is_null() && s > 0) {
+            return -1;
+        }
+        // Copies `src` into `data[i]`, which GDAL sized to `sizes[i]` bytes.
+        let fill = |i: usize, src: &[u8]| {
+            // SAFETY: `data[i]` is non-null (checked) and holds `sizes[i]` bytes; callers
+            // pass exactly that many, from our own buffers.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), data[i].cast::<u8>(), src.len()) }
+        };
+        match &h.file {
+            Data::Local(f) => {
+                let bytes = f.as_bytes();
+                for i in 0..n {
+                    let r = usize::try_from(offsets[i])
+                        .ok()
+                        .and_then(|o| bytes.get(o..o.checked_add(sizes[i])?));
+                    let Some(src) = r else { return -1 };
+                    fill(i, src);
+                }
+                0
+            }
+            Data::Remote(f) => {
+                let extents: Vec<corfs::Extent> = offsets
+                    .iter()
+                    .zip(sizes)
+                    .map(|(&offset, &len)| corfs::Extent {
+                        offset,
+                        length: len as u64,
+                        crc32c: 0,
+                    })
+                    .collect();
+                let gap = RemoteOptions::default().merge_gap_bytes;
+                let plan = match corfs::remote::plan_ranges(&extents, gap, MAX_MERGED_LEN) {
+                    Ok(p) => p,
+                    Err(_) => return -1,
+                };
+                for r in plan {
+                    let Ok(len) = usize::try_from(r.len) else {
+                        return -1;
+                    };
+                    let mut buf = vec![0u8; len];
+                    match f.read_at(r.offset, &mut buf) {
+                        Ok(got) if got == len => {}
+                        // Short: a range reaches past the end of the file.
+                        Ok(_) => return -1,
+                        Err(e) => {
+                            report(CPLE_FILE_IO, &format!("/vsicorfs/: {e}"));
+                            h.error = true;
+                            return -1;
+                        }
+                    }
+                    for m in r.members {
+                        // Inside `buf` by construction of the plan (each member lies
+                        // whole within its range).
+                        let start = (offsets[m] - r.offset) as usize;
+                        fill(m, &buf[start..start + sizes[m]]);
+                    }
+                }
+                0
+            }
+        }
     })
 }
 
@@ -512,10 +783,13 @@ unsafe extern "C" fn cb_eof(h: *mut c_void) -> c_int {
     })
 }
 
-/// `VSIFilesystemPluginErrorCallback` (cpl_vsi.h:703). Reads from the mapping cannot
-/// fail short of a crash (SIGBUS on a truncated file), so there is never an error.
-unsafe extern "C" fn cb_error(_h: *mut c_void) -> c_int {
-    0
+/// `VSIFilesystemPluginErrorCallback` (cpl_vsi.h:703). Only remote reads can fail;
+/// reads from the mapping cannot, short of a crash (SIGBUS on a truncated file).
+unsafe extern "C" fn cb_error(h: *mut c_void) -> c_int {
+    // SAFETY: see `handle`.
+    guard("error", 0, || {
+        unsafe { handle(h) }.map_or(0, |h| c_int::from(h.error))
+    })
 }
 
 /// `VSIFilesystemPluginClearErrCallback` (cpl_vsi.h:709)
@@ -524,6 +798,7 @@ unsafe extern "C" fn cb_clear_err(h: *mut c_void) {
     guard("clear_err", (), || {
         if let Some(h) = unsafe { handle(h) } {
             h.eof = false;
+            h.error = false;
         }
     })
 }

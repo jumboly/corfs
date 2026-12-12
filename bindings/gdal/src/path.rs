@@ -3,7 +3,8 @@
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Split<'a> {
-    /// The archive as written by the user (a local path in this stage).
+    /// The archive as written by the user: a local path, or any GDAL VSI path
+    /// (`/vsicurl/https://…`, `/vsis3/…`, `/vsimem/…`), taken verbatim.
     pub archive: &'a str,
     /// Path inside the archive without leading or trailing `/`; `""` is the root.
     pub inner: &'a str,
@@ -14,11 +15,12 @@ pub struct Split<'a> {
 /// does for `.zip`), or is given explicitly in braces: `{/data/archive}/a/b.shp`.
 ///
 /// Returns `None` when no archive can be found. Backslashes are not separators.
-/// A directory whose name ends with `.corfs` in front of the archive needs braces:
-/// telling it apart would need a `stat`, and this function does no I/O.
+/// A directory (or a URL's host name) ending with `.corfs` in front of the archive
+/// needs braces, and so does a URL with a query string (`a.corfs?sig=…` does not end
+/// with `.corfs`): telling these apart would need a `stat`, and this does no I/O.
 pub fn split(s: &str) -> Option<Split<'_>> {
     let (archive, rest) = if let Some(braced) = s.strip_prefix('{') {
-        // Braces may nest (`{/vsicurl/{...}}` in stage 2), so match them by depth.
+        // Braces may nest (`{/vsizip/{/vsicurl/…}/x.corfs}`), so match them by depth.
         let mut depth = 1usize;
         let end = braced.char_indices().find_map(|(i, c)| {
             match c {
@@ -151,6 +153,79 @@ mod tests {
         // Backslashes are not separators.
         assert_eq!(sp("C:\\d\\a.corfs\\x"), None);
         assert_eq!(sp("C:\\d\\a.corfs/x"), Some(("C:\\d\\a.corfs", "x")));
+    }
+
+    #[test]
+    fn nested_vsi_paths() {
+        // Without braces: up to the first `.corfs` component, URL slashes included.
+        assert_eq!(
+            sp("/vsicurl/https://h/p/a.corfs/dir/x.shp"),
+            Some(("/vsicurl/https://h/p/a.corfs", "dir/x.shp"))
+        );
+        assert_eq!(
+            sp("/vsis3/bucket/a.corfs/dir/x.shp"),
+            Some(("/vsis3/bucket/a.corfs", "dir/x.shp"))
+        );
+        assert_eq!(sp("/vsimem/a.corfs"), Some(("/vsimem/a.corfs", "")));
+        // With braces the content is verbatim, whatever it contains.
+        assert_eq!(
+            sp("{/vsicurl/https://h/a.corfs}/x"),
+            Some(("/vsicurl/https://h/a.corfs", "x"))
+        );
+        assert_eq!(
+            sp("{/vsizip/{/vsicurl/https://h/z.zip}/a.corfs}/x"),
+            Some(("/vsizip/{/vsicurl/https://h/z.zip}/a.corfs", "x"))
+        );
+    }
+
+    #[test]
+    fn query_strings_need_braces() {
+        assert_eq!(
+            sp("{/vsicurl/https://h/a.corfs?sig=a/b&x=1}/dir/x.shp"),
+            Some(("/vsicurl/https://h/a.corfs?sig=a/b&x=1", "dir/x.shp"))
+        );
+        // Unbraced, `a.corfs?sig=1` is not a `.corfs` name; a later component may be,
+        // which gives a wrong split; GDAL then reports the archive as missing.
+        assert_eq!(sp("/vsicurl/https://h/a.corfs?sig=1/dir/x.shp"), None);
+        assert_eq!(
+            sp("/vsicurl/https://h/a.corfs?u=/b.corfs/x"),
+            Some(("/vsicurl/https://h/a.corfs?u=/b.corfs", "x"))
+        );
+    }
+
+    #[test]
+    fn corfs_in_host_names_and_directories() {
+        // A host or directory named like an archive is taken as the archive...
+        assert_eq!(
+            sp("/vsicurl/https://data.corfs/a.corfs/x"),
+            Some(("/vsicurl/https://data.corfs", "a.corfs/x"))
+        );
+        assert_eq!(
+            sp("/vsis3/b/v1.corfs/a.corfs/x"),
+            Some(("/vsis3/b/v1.corfs", "a.corfs/x"))
+        );
+        // ... so braces are needed there; a host merely containing `.corfs` is fine.
+        assert_eq!(
+            sp("{/vsicurl/https://data.corfs/a.corfs}/x"),
+            Some(("/vsicurl/https://data.corfs/a.corfs", "x"))
+        );
+        assert_eq!(
+            sp("/vsicurl/https://x.corfs.example/a.corfs/x"),
+            Some(("/vsicurl/https://x.corfs.example/a.corfs", "x"))
+        );
+    }
+
+    #[test]
+    fn double_slashes_in_vsi_paths() {
+        // `/vsicorfs//vsis3/…`: GDAL strips `/vsicorfs/`, leaving an absolute VSI path.
+        assert_eq!(
+            sp("/vsicurl/http://h//a.corfs//dir//x"),
+            Some(("/vsicurl/http://h//a.corfs", "dir//x"))
+        );
+        assert_eq!(
+            sp("{/vsicurl/http://h/a.corfs}//x/"),
+            Some(("/vsicurl/http://h/a.corfs", "x"))
+        );
     }
 
     #[test]
