@@ -351,17 +351,20 @@ impl ArchiveWriter {
         out.sync_all()?;
         drop(out);
         // A hard link is an atomic "create if absent" on Linux, macOS and Windows alike,
-        // so a concurrently created `dst` is never clobbered. `rename` would replace an
-        // existing file on Unix (and std's Windows rename does too), and a re-check before
-        // it leaves a race. Cost: filesystems without hard links (FAT, some network
-        // mounts) are unsupported.
-        fs::hard_link(&self.out_tmp.path, &self.dst).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                exists(&self.dst)
-            } else {
-                e.into()
+        // so a concurrently created `dst` is never clobbered; `rename` would replace it.
+        // Filesystems without hard links (exFAT/FAT, some network mounts) are common for
+        // moving datasets around, so there we fall back to check-then-rename and accept
+        // its small race.
+        match fs::hard_link(&self.out_tmp.path, &self.dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(exists(&self.dst)),
+            Err(_) => {
+                if self.dst.symlink_metadata().is_ok() {
+                    return Err(exists(&self.dst));
+                }
+                fs::rename(&self.out_tmp.path, &self.dst)?;
             }
-        })?;
+        }
         // Make the new directory entry durable too (Unix only; Windows has no dir fsync).
         #[cfg(unix)]
         if let Some(dir) = self.dst.parent().filter(|p| !p.as_os_str().is_empty()) {
