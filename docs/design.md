@@ -170,6 +170,7 @@ OS マウントは、フォーマットとライブラリには何も入れず�
 実行例: `cargo +nightly fuzz run --fuzz-dir fuzz archive -- -jobs=4 -workers=4 -max_total_time=600 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10 -max_len=16384`（`-max_len` は header 128、table・table_structured 8192、prefix_scan 4096、prefix_scan_structured 2048、archive・verify 16384）。
 
 - `header`: `Header::parse` と再符号化の一致。`table`: 任意バイト列のテーブルで全操作が panic しないこと、`validate` を通れば列挙・検索が一致し `TableBuilder` で同一バイト列に戻る（符号化の一意性）。`table_structured`: 生成したキー集合と BTreeMap モデルの一致＋変異。
+- `plan_ranges`: `get_many` の Range 統合計画（任意のエクステントと上限値で panic せず、各メンバーが割り当てられた範囲に完全に含まれること）。コーパスは git 管理外。
 - `prefix_scan`: 壊れたルート・ブロックで `PrefixScan` の `feed` 回数 ≤ ルート件数（停止性）、途中停止後は終了していること。`prefix_scan_structured`: 任意のキー集合・ブロック分割・接頭辞・再開位置・途中停止での列挙と素朴なモデルの一致。
 - `archive`（`RemoteArchive`、メモリ上の `RangeSource`）と `verify`（`Archive` を一時ファイル経由で: `open`・`verify`・`entries`・検索・`File`。`verify` を通ったアーカイブでは `entries` の各エントリーがパスで再び見つかること）。先頭バイトが奇数なら変異後に CRC と `archive_length` を付け直し、CRC の先のパーサーまで届かせる（ビット 1 が立っていれば大文字・小文字を区別しないフラグも反転する）。
 - 対象外: `extract`（ファイルシステムへの書き込み）、ライター・`pack_dir`、`HttpSource`（HTTP 応答の解釈）、`BlockCache` の並行動作、2^32 件級の巨大テーブル（`-max_len` の範囲外）。

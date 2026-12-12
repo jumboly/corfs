@@ -6,3 +6,7 @@ fuzz/coverage/
 fuzz/tmp/
 fuzz/corpus/archive/
 fuzz/corpus/verify/
+
+# Agent worktrees
+.claude/
+fuzz/corpus/plan_ranges/

@@ -24,6 +24,7 @@ corfs list dataset.corfs map/osaka                 # 直下の子のみ
 corfs cat  dataset.corfs map/osaka/roads.shp > roads.shp
 corfs verify dataset.corfs                         # 全構造と全ファイルの CRC を検査
 corfs extract dataset.corfs ./restored             # 出力先は存在しないか空であること
+corfs diff old.corfs new.corfs                     # 追加・削除・変更を列挙（本体は読まない。--exact で本体も比較）
 
 corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
 ```
