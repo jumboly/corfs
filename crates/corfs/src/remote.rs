@@ -11,16 +11,24 @@ mod http;
 #[cfg(feature = "http")]
 pub use http::HttpSource;
 
+use crate::index::{self, Index};
 use crate::{DirEntry, Error, Metadata, Result};
-use corfs_core::{DirWalk, Extent, HEADER_LEN, Header, MAX_BLOCK_LEN, Table, crc32c};
+use corfs_core::{HEADER_LEN, Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The one abstraction: something that can return a byte range of an immutable object.
 pub trait RangeSource: Send + Sync {
     /// Must return exactly `len` bytes starting at `offset`, or an error. Must never return more or fewer.
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>>;
+
+    /// The object's total length, if known (e.g. from an earlier response). Used to
+    /// detect a truncated or replaced object at open (spec §3, check 5).
+    fn total_len(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +70,15 @@ impl RemoteArchive {
     pub fn open(source: impl RangeSource + 'static, opts: RemoteOptions) -> Result<RemoteArchive> {
         let source: Box<dyn RangeSource> = Box::new(source);
         let header = Header::parse(&read_exact(&*source, 0, HEADER_LEN as u64)?)?;
+        if source
+            .total_len()
+            .is_some_and(|t| t != header.archive_length)
+        {
+            return Err(corfs_core::Error::Corrupt(
+                "archive length does not match the object size",
+            )
+            .into());
+        }
         // Checked before fetching so that a corrupt or hostile header cannot make us
         // download and hold an arbitrarily large root.
         if header.root.length > opts.max_root_bytes {
@@ -103,7 +120,7 @@ impl RemoteArchive {
 
     /// Whole file contents, CRC-checked against the index entry.
     pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        let Some(e) = self.lookup(path.as_bytes())? else {
+        let Some(e) = index::file(self, path)? else {
             return Ok(None);
         };
         // The range check against `archive_length` comes first, so a corrupt length
@@ -119,50 +136,31 @@ impl RemoteArchive {
         Ok(Some(data))
     }
 
-    /// `""` is the root directory. Directories exist only as prefixes of file paths.
+    /// `""` is the root directory. A directory costs at most one block fetch.
     pub fn metadata(&self, path: &str) -> Result<Option<Metadata>> {
-        if path.is_empty() {
-            return Ok(Some(Metadata::Dir));
-        }
-        if let Some(e) = self.lookup(path.as_bytes())? {
-            return Ok(Some(Metadata::File { len: e.length }));
-        }
-        let mut q = Vec::with_capacity(path.len() + 1);
-        q.extend_from_slice(path.as_bytes());
-        q.push(b'/');
-        // See `Table::has_prefix`: at most one block is needed (and the lookup above
-        // usually fetched it already).
-        let root = self.root()?;
-        if root.has_prefix(&q)? {
-            return Ok(Some(Metadata::Dir));
-        }
-        if let Some(b) = root.floor(&q)? {
-            if Table::parse(&self.block(b)?)?.has_prefix(&q)? {
-                return Ok(Some(Metadata::Dir));
-            }
-        }
-        Ok(None)
+        index::metadata(self, path)
     }
 
-    /// Immediate children of `dir` in key order. A missing directory lists nothing.
+    /// Immediate children of `dir`: its files, then its subdirectories, each group in
+    /// key order (spec §6.2; not a mixed name order, and in a case-insensitive archive
+    /// `ab` comes before `a`). Names are as spelled in the archive.
+    /// A missing directory lists nothing. Fetches only the blocks holding the listing.
     pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
-        let root = self.root()?;
-        let mut walk = DirWalk::new(&root, dir.as_bytes())?;
-        let mut out = Vec::new();
-        while let Some(b) = walk.next_block() {
-            let bytes = self.block(b)?;
-            walk.feed(&root, &Table::parse(&bytes)?, |name, extent| {
-                out.push(DirEntry {
-                    name: name.to_owned(),
-                    kind: extent.map_or(Metadata::Dir, |e| Metadata::File { len: e.length }),
-                });
-            })?;
-        }
-        Ok(out)
+        index::read_dir(self, dir)
+    }
+
+    /// As [`Archive::for_each_dir_entry`](crate::Archive::for_each_dir_entry).
+    pub fn for_each_dir_entry<B>(
+        &self,
+        dir: &str,
+        after: Option<(&str, Metadata)>,
+        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>> {
+        index::for_each_dir_entry(self, dir, after, f)
     }
 
     pub fn open_file(&self, path: &str) -> Result<Option<RemoteFile>> {
-        let Some(e) = self.lookup(path.as_bytes())? else {
+        let Some(e) = index::file(self, path)? else {
             return Ok(None);
         };
         e.check_within(self.inner.header.archive_length)?;
@@ -178,16 +176,9 @@ impl RemoteArchive {
         Ok(Table::parse(&self.inner.root)?)
     }
 
-    fn lookup(&self, key: &[u8]) -> Result<Option<Extent>> {
-        let Some(b) = self.root()?.floor(key)? else {
-            return Ok(None);
-        };
-        Ok(Table::parse(&self.block(b)?)?.get(key)?)
-    }
-
     /// Index block `i`, from the cache or fetched and fully checked (spec §7: remote
     /// readers check every block they fetch).
-    fn block(&self, i: usize) -> Result<Arc<Vec<u8>>> {
+    fn fetch_block(&self, i: usize) -> Result<Arc<[u8]>> {
         let e = self.root()?.extent(i)?;
         self.inner.cache.get_or_load(i, || {
             let at = || format!("index block {i}");
@@ -204,8 +195,24 @@ impl RemoteArchive {
                 return Err(corrupt(corfs_core::Error::ChecksumMismatch));
             }
             Table::parse(&bytes).map_err(corrupt)?;
-            Ok(Arc::new(bytes))
+            Ok(Arc::from(bytes))
         })
+    }
+}
+
+impl Index for RemoteArchive {
+    type Block<'a> = Arc<[u8]>;
+
+    fn header(&self) -> &Header {
+        &self.inner.header
+    }
+
+    fn root(&self) -> Result<Table<'_>> {
+        RemoteArchive::root(self)
+    }
+
+    fn block(&self, i: usize) -> Result<Arc<[u8]>> {
+        self.fetch_block(i)
     }
 }
 
@@ -307,7 +314,7 @@ struct CacheState {
 
 enum Slot {
     Loading,
-    Ready { data: Arc<Vec<u8>>, last_use: u64 },
+    Ready { data: Arc<[u8]>, last_use: u64 },
 }
 
 impl BlockCache {
@@ -328,8 +335,8 @@ impl BlockCache {
     fn get_or_load(
         &self,
         key: usize,
-        load: impl FnOnce() -> Result<Arc<Vec<u8>>>,
-    ) -> Result<Arc<Vec<u8>>> {
+        load: impl FnOnce() -> Result<Arc<[u8]>>,
+    ) -> Result<Arc<[u8]>> {
         let mut st = self.lock();
         loop {
             st.clock += 1;
@@ -365,7 +372,7 @@ impl BlockCache {
 struct Pending<'a> {
     cache: &'a BlockCache,
     key: usize,
-    data: Option<Arc<Vec<u8>>>,
+    data: Option<Arc<[u8]>>,
 }
 
 impl Drop for Pending<'_> {
@@ -404,8 +411,8 @@ impl Drop for Pending<'_> {
 mod tests {
     use super::*;
 
-    fn block(n: usize) -> Result<Arc<Vec<u8>>> {
-        Ok(Arc::new(vec![0; n]))
+    fn block(n: usize) -> Result<Arc<[u8]>> {
+        Ok(Arc::from(vec![0; n]))
     }
 
     fn cached(c: &BlockCache) -> (Vec<usize>, usize) {

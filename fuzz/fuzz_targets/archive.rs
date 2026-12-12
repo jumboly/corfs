@@ -1,7 +1,8 @@
 #![no_main]
 //! Whole-archive remote reader over untrusted bytes, in memory. The first byte picks
 //! the mode: odd = re-seal the CRCs after mutation so the parsers behind the checksum
-//! comparisons get exercised, even = take the bytes as they are.
+//! comparisons get exercised (bit 1 also flips the case-insensitive flag), even = take the
+//! bytes as they are.
 use corfs::remote::{RemoteArchive, RemoteOptions};
 use corfs_fuzz::{MemSource, crawl, fix_crcs, input_path};
 use libfuzzer_sys::fuzz_target;
@@ -12,7 +13,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut bytes = archive.to_vec();
     if mode & 1 == 1 {
-        fix_crcs(&mut bytes);
+        fix_crcs(&mut bytes, mode & 2 != 0);
     }
     let opts = RemoteOptions {
         block_cache_bytes: 1 << 16,

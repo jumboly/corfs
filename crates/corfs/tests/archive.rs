@@ -1,4 +1,6 @@
+use corfs::Entry;
 use corfs::{Archive, ArchiveWriter, Dedup, Error, Metadata, WriteOptions, extract, pack_dir};
+use corfs_core::{Kind, entry_key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -28,21 +30,54 @@ fn write_tree(root: &Path, model: &Model) {
 
 /// Reads a directory tree back into a model (regular files only).
 fn read_tree(root: &Path) -> Model {
-    fn go(dir: &Path, prefix: &str, out: &mut Model) {
+    read_tree_and_dirs(root).0
+}
+
+/// Files and every directory (empty or not) below `root`.
+fn read_tree_and_dirs(root: &Path) -> (Model, BTreeSet<String>) {
+    fn go(dir: &Path, prefix: &str, out: &mut Model, dirs: &mut BTreeSet<String>) {
         for e in fs::read_dir(dir).unwrap() {
             let e = e.unwrap();
             let name = e.file_name().into_string().unwrap();
             let p = format!("{prefix}{name}");
             if e.file_type().unwrap().is_dir() {
-                go(&e.path(), &format!("{p}/"), out);
+                dirs.insert(p.clone());
+                go(&e.path(), &format!("{p}/"), out, dirs);
             } else {
                 out.insert(p, fs::read(e.path()).unwrap());
             }
         }
     }
     let mut m = Model::new();
-    go(root, "", &mut m);
-    m
+    let mut d = BTreeSet::new();
+    go(root, "", &mut m, &mut d);
+    (m, d)
+}
+
+/// The model's files in the writer's order (by entry key, spec §6.2).
+fn in_key_order(model: &Model) -> Vec<(&String, &Vec<u8>)> {
+    let mut v: Vec<_> = model.iter().collect();
+    v.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
+    v
+}
+
+fn write_model(dst: &Path, o: WriteOptions, model: &Model) {
+    let mut w = ArchiveWriter::create(dst, o).unwrap();
+    for (p, d) in in_key_order(model) {
+        w.add(p, &mut d.as_slice()).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// Every directory implied by the model's paths (the root excluded).
+fn model_dirs(model: &Model) -> BTreeSet<String> {
+    let mut d = BTreeSet::new();
+    for p in model.keys() {
+        for (i, _) in p.match_indices('/') {
+            d.insert(p[..i].to_owned());
+        }
+    }
+    d
 }
 
 fn sample_model() -> Model {
@@ -69,32 +104,41 @@ fn sample_model() -> Model {
     m
 }
 
-/// Immediate children of `dir` according to the model, as (name, kind) in key order.
-fn model_dir(model: &Model, dir: &str) -> Vec<(String, Metadata)> {
+/// Immediate children of `dir` according to the model (plus `extra_dirs`, which may be
+/// empty): files by name, then directories by name.
+fn model_dir_with(model: &Model, extra_dirs: &[&str], dir: &str) -> Vec<(String, Metadata)> {
     let prefix = if dir.is_empty() {
         String::new()
     } else {
         format!("{dir}/")
     };
-    let mut by_key = BTreeMap::new();
-    for (p, d) in model.range(prefix.clone()..) {
+    let mut files = BTreeMap::new();
+    let mut dirs = BTreeSet::new();
+    for p in model
+        .keys()
+        .map(String::as_str)
+        .chain(extra_dirs.iter().copied())
+    {
         let Some(rest) = p.strip_prefix(&prefix) else {
-            break;
+            continue;
         };
         match rest.split_once('/') {
-            Some((name, _)) => by_key.insert(format!("{name}/"), (name.to_owned(), Metadata::Dir)),
-            None => by_key.insert(
-                rest.to_owned(),
-                (
-                    rest.to_owned(),
-                    Metadata::File {
-                        len: d.len() as u64,
-                    },
-                ),
-            ),
-        };
+            Some((name, _)) => {
+                dirs.insert(name.to_owned());
+            }
+            None if model.contains_key(p) => {
+                files.insert(rest.to_owned(), model[p].len() as u64);
+            }
+            None => {
+                dirs.insert(rest.to_owned());
+            }
+        }
     }
-    by_key.into_values().collect()
+    files
+        .into_iter()
+        .map(|(n, len)| (n, Metadata::File { len }))
+        .chain(dirs.into_iter().map(|n| (n, Metadata::Dir)))
+        .collect()
 }
 
 fn opts(block_size: usize) -> WriteOptions {
@@ -132,15 +176,30 @@ fn check_archive(a: &Archive, model: &Model) {
     }
     let mut e = a.entries();
     let mut seen = Vec::new();
-    while let Some((p, d, ext)) = e.next().unwrap() {
-        assert_eq!(model.get(p).map(Vec::as_slice), Some(d), "{p}");
-        assert_eq!(ext.length, d.len() as u64);
-        seen.push(p.to_owned());
+    let mut dirs = BTreeSet::new();
+    while let Some(entry) = e.next().unwrap() {
+        match entry {
+            Entry::File { path, data, extent } => {
+                assert_eq!(model.get(path).map(Vec::as_slice), Some(data), "{path}");
+                assert_eq!(extent.length, data.len() as u64);
+                seen.push(path.to_owned());
+            }
+            Entry::Dir { path } => {
+                assert_eq!(a.metadata(path).unwrap(), Some(Metadata::Dir), "{path}");
+                dirs.insert(path.to_owned());
+            }
+        }
     }
-    assert_eq!(seen, model.keys().cloned().collect::<Vec<_>>());
+    let want: Vec<String> = in_key_order(model)
+        .into_iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(seen, want);
+    // Every implied directory has its entry; any extra ones are empty directories.
+    assert!(dirs.is_superset(&model_dirs(model)), "{dirs:?}");
 }
 
-fn check_dirs(a: &Archive, model: &Model, dirs: &[&str]) {
+fn check_dirs(a: &Archive, model: &Model, empty: &[&str], dirs: &[&str]) {
     for d in dirs {
         let got: Vec<(String, Metadata)> = a
             .read_dir(d)
@@ -148,7 +207,7 @@ fn check_dirs(a: &Archive, model: &Model, dirs: &[&str]) {
             .into_iter()
             .map(|e| (e.name, e.kind))
             .collect();
-        assert_eq!(got, model_dir(model, d), "read_dir {d:?}");
+        assert_eq!(got, model_dir_with(model, empty, d), "read_dir {d:?}");
         assert_eq!(a.metadata(d).unwrap(), Some(Metadata::Dir), "{d}");
     }
 }
@@ -159,9 +218,16 @@ fn round_trip() {
     let src = tmp.path().join("src");
     let model = sample_model();
     write_tree(&src, &model);
+    // Empty directories, nested ones and one beside files are kept.
+    let empty = ["void", "nest/ed/empty", "deep/a/b/void", "日本語/空き"];
+    for d in empty {
+        fs::create_dir_all(src.join(d)).unwrap();
+    }
     let dst = tmp.path().join("out.corfs");
     let stats = pack_dir(&src, &dst, opts(512)).unwrap();
     assert_eq!(stats.files, model.len() as u64);
+    let (_, src_dirs) = read_tree_and_dirs(&src);
+    assert_eq!(stats.dirs, src_dirs.len() as u64);
     assert_eq!(
         stats.data_bytes,
         model.values().map(|d| d.len() as u64).sum::<u64>()
@@ -175,6 +241,7 @@ fn round_trip() {
     check_dirs(
         &a,
         &model,
+        &empty,
         &[
             "",
             "many",
@@ -186,6 +253,17 @@ fn round_trip() {
             "ab",
         ],
     );
+    for d in ["", "deep/a/b", "nest", "nest/ed", "日本語"] {
+        assert_eq!(
+            read_dir_pairs(&a, d),
+            model_dir_with(&model, &empty, d),
+            "{d:?}"
+        );
+    }
+    for d in empty {
+        assert_eq!(a.metadata(d).unwrap(), Some(Metadata::Dir), "{d}");
+        assert!(a.read_dir(d).unwrap().is_empty(), "{d}");
+    }
     for missing in ["nope", "many/07/zzz", "a/b", "ab/x/y", "dee", "many/0"] {
         assert_eq!(a.get(missing).unwrap(), None, "{missing}");
         assert_eq!(a.metadata(missing).unwrap(), None, "{missing}");
@@ -213,7 +291,15 @@ fn round_trip() {
 
     let out = tmp.path().join("extracted");
     assert_eq!(extract(&a, &out).unwrap(), model.len() as u64);
-    assert_eq!(read_tree(&out), model);
+    assert_eq!(read_tree_and_dirs(&out), (model, src_dirs));
+}
+
+fn read_dir_pairs(a: &Archive, dir: &str) -> Vec<(String, Metadata)> {
+    a.read_dir(dir)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.kind))
+        .collect()
 }
 
 #[test]
@@ -225,35 +311,73 @@ fn every_block_boundary_is_found() {
     for i in 0..300u32 {
         model.insert(format!("d{}/f{i:04}", i % 7), i.to_le_bytes().to_vec());
     }
-    let mut w = ArchiveWriter::create(&dst, opts(1)).unwrap();
-    for (p, d) in &model {
-        w.add(p, &mut d.as_slice()).unwrap();
-    }
-    w.finish().unwrap();
+    write_model(&dst, opts(1), &model);
     let a = Archive::open(&dst).unwrap();
-    assert_eq!(a.block_count(), model.len());
+    // Plus one block per directory entry d0..d6.
+    assert_eq!(a.block_count(), model.len() + 7);
     check_archive(&a, &model);
-    check_dirs(&a, &model, &["", "d0", "d6"]);
+    check_dirs(&a, &model, &[], &["", "d0", "d6"]);
 }
 
 #[test]
 fn empty_archive() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
-    fs::create_dir_all(src.join("only/empty/dirs")).unwrap();
+    fs::create_dir(&src).unwrap();
     let dst = tmp.path().join("e.corfs");
     let stats = pack_dir(&src, &dst, WriteOptions::default()).unwrap();
-    assert_eq!(stats.files, 0);
+    assert_eq!((stats.files, stats.dirs), (0, 0));
     assert_eq!(stats.archive_bytes, 64 + 8);
     let a = Archive::open(&dst).unwrap();
     check_archive(&a, &Model::new());
     assert_eq!(a.block_count(), 0);
     assert!(a.read_dir("").unwrap().is_empty());
     assert_eq!(a.metadata("").unwrap(), Some(Metadata::Dir));
-    assert_eq!(a.metadata("only").unwrap(), None);
+    assert_eq!(a.metadata("x").unwrap(), None);
     let out = tmp.path().join("x");
     assert_eq!(extract(&a, &out).unwrap(), 0);
-    assert!(read_tree(&out).is_empty());
+    assert_eq!(read_tree_and_dirs(&out), Default::default());
+}
+
+#[test]
+fn archive_of_only_empty_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("only/empty/dirs")).unwrap();
+    fs::create_dir_all(src.join("only/more")).unwrap();
+    let dst = tmp.path().join("e.corfs");
+    let stats = pack_dir(&src, &dst, WriteOptions::default()).unwrap();
+    assert_eq!((stats.files, stats.dirs), (0, 4));
+    let a = Archive::open(&dst).unwrap();
+    a.verify().unwrap();
+    assert_eq!(a.file_count(), 0);
+    let names = |d| {
+        a.read_dir(d)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(""), ["only"]);
+    assert_eq!(names("only"), ["empty", "more"]);
+    assert_eq!(names("only/empty"), ["dirs"]);
+    assert!(names("only/empty/dirs").is_empty());
+    assert_eq!(a.metadata("only/empty/dirs").unwrap(), Some(Metadata::Dir));
+    let out = tmp.path().join("x");
+    assert_eq!(extract(&a, &out).unwrap(), 0);
+    assert_eq!(read_tree_and_dirs(&out), read_tree_and_dirs(&src));
+
+    // Just one empty directory, written directly.
+    let dst = tmp.path().join("one.corfs");
+    let mut w = ArchiveWriter::create(&dst, WriteOptions::default()).unwrap();
+    w.add_dir("lonely").unwrap();
+    assert_eq!(w.finish().unwrap().dirs, 1);
+    let a = Archive::open(&dst).unwrap();
+    a.verify().unwrap();
+    assert_eq!(
+        read_dir_pairs(&a, ""),
+        [("lonely".to_owned(), Metadata::Dir)]
+    );
 }
 
 #[test]
@@ -266,6 +390,7 @@ fn deterministic() {
     let o = WriteOptions {
         dedup: Dedup::Archive,
         block_size: 4096,
+        ..Default::default()
     };
     pack_dir(&src, &tmp.path().join("1.corfs"), o).unwrap();
     pack_dir(&src, &tmp.path().join("2.corfs"), o).unwrap();
@@ -300,6 +425,7 @@ fn dedup_scopes() {
             WriteOptions {
                 dedup,
                 block_size: 64 << 10,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -339,15 +465,23 @@ fn dedup_of_last_file_truncates() {
     check_archive(&Archive::open(&dst).unwrap(), &model);
 }
 
+/// Adds `paths` (a trailing `/` means `add_dir`); all but the last must be accepted.
+fn add(w: &mut ArchiveWriter, p: &str) -> corfs::Result<()> {
+    match p.strip_suffix('/') {
+        Some(d) => w.add_dir(d),
+        None => w.add(p, &mut &b"x"[..]),
+    }
+}
+
 fn expect_rejected(paths: &[&str]) {
     let tmp = tempfile::tempdir().unwrap();
     let dst = tmp.path().join("x.corfs");
     let mut w = ArchiveWriter::create(&dst, WriteOptions::default()).unwrap();
     let (last, ok) = paths.split_last().unwrap();
     for p in ok {
-        w.add(p, &mut &b"x"[..]).unwrap();
+        add(&mut w, p).unwrap();
     }
-    assert!(w.add(last, &mut &b"x"[..]).is_err(), "{paths:?}");
+    assert!(add(&mut w, last).is_err(), "{paths:?}");
     drop(w);
     assert!(leftovers(tmp.path()).is_empty());
     assert!(!dst.exists());
@@ -359,9 +493,38 @@ fn writer_rejects_bad_input() {
     expect_rejected(&["a", "a"]);
     expect_rejected(&["a", "a.txt", "a0", "a/b"]);
     expect_rejected(&["x/y", "x/y/z"]);
-    for bad in ["", "/a", "a/", "a//b", "../x", "a/./b", "a\0b"] {
+    // Files of a directory come before its subdirectories.
+    expect_rejected(&["d/sub/x", "d/f"]);
+    expect_rejected(&["d/sub/", "d/f"]);
+    // Subtrees in `name/` order: `a.b/` < `a/`.
+    expect_rejected(&["a/x", "a.b/x"]);
+    // add_dir(P) sorts as `P/`: before its contents, not after.
+    expect_rejected(&["a/x", "a/"]);
+    expect_rejected(&["a/", "a/"]);
+    // File and directory with the same path, in either declared order.
+    expect_rejected(&["a", "a/"]);
+    expect_rejected(&["d/a", "d/a/"]);
+    for bad in ["", "/a", "a//", "a//b", "../x", "a/./b", "a\0b", "./"] {
         expect_rejected(&[bad]);
     }
+}
+
+#[test]
+fn writer_errors_state_the_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w =
+        ArchiveWriter::create(&tmp.path().join("x.corfs"), WriteOptions::default()).unwrap();
+    w.add("d/sub/x", &mut &b"x"[..]).unwrap();
+    let msg = w.add("d/f", &mut &b"x"[..]).unwrap_err().to_string();
+    assert!(msg.contains("d/f") && msg.contains("d/sub/x"), "{msg}");
+    assert!(
+        msg.contains("files first") && msg.contains("name + '/'"),
+        "{msg}"
+    );
+    w.add("e", &mut &b"x"[..]).unwrap_err();
+    w.add("f/g", &mut &b"x"[..]).unwrap();
+    let msg = w.add_dir("f/g").unwrap_err().to_string();
+    assert!(msg.contains("both a file and a directory"), "{msg}");
 }
 
 #[test]
@@ -469,7 +632,7 @@ fn poke(a: &Archive) {
             let _ = f.read_to_end(&mut v);
         }
     }
-    for d in ["", "b"] {
+    for d in ["", "b", "b/z"] {
         let _ = a.read_dir(d);
     }
     let mut e = a.entries();
@@ -489,13 +652,15 @@ fn corruption_is_detected_without_panics() {
     let mut w = ArchiveWriter::create(&dst, opts(40)).unwrap();
     for (p, d) in [
         ("a", &b"alpha"[..]),
-        ("b/c", b"charlie"),
-        ("b/d", b"delta!"),
         ("e", b""),
         ("f", b"foxtrot"),
+        ("b/c", b"charlie"),
+        ("b/d", b"delta!"),
     ] {
         w.add(p, &mut &*d).unwrap();
     }
+    // Directory entries (zero extents) are covered by the block CRCs too.
+    w.add_dir("b/z").unwrap();
     w.finish().unwrap();
     let good = fs::read(&dst).unwrap();
     let a = Archive::open(&dst).unwrap();
@@ -540,11 +705,7 @@ fn concurrent_reads() {
             rand_bytes(u64::from(i), (i % 200) as usize),
         );
     }
-    let mut w = ArchiveWriter::create(&dst, opts(1024)).unwrap();
-    for (p, d) in &model {
-        w.add(p, &mut d.as_slice()).unwrap();
-    }
-    w.finish().unwrap();
+    write_model(&dst, opts(1024), &model);
     let a = Archive::open(&dst).unwrap();
     let keys: Vec<&String> = model.keys().collect();
     std::thread::scope(|s| {

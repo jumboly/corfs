@@ -160,6 +160,15 @@ impl HttpSource {
 }
 
 impl RangeSource for HttpSource {
+    /// Known after the first response (its `Content-Range` total).
+    fn total_len(&self) -> Option<u64> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|v| v.total)
+    }
+
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
         // `bytes=a-(a-1)` is not a valid range; nothing needs fetching anyway.
         if len == 0 {

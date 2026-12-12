@@ -4,16 +4,21 @@
 //! The format itself (`spec/format.md`) lives in `corfs-core`; this crate only adds I/O.
 
 mod extract;
+mod index;
 mod reader;
 pub mod remote;
+mod tree;
 mod writer;
 
 pub use corfs_core::{Error as FormatError, Extent, Header};
 pub use extract::extract;
-pub use reader::{Archive, DirEntry, Entries, File, Metadata};
+pub use index::{DirEntry, Metadata};
+pub use reader::{Archive, Entries, Entry, File};
 pub use writer::{ArchiveWriter, Dedup, Stats, WriteOptions, pack_dir};
 
 use std::fmt;
+use std::io;
+use std::path::Path;
 
 #[derive(Debug)]
 pub enum Error {
@@ -66,57 +71,7 @@ impl From<FormatError> for Error {
     }
 }
 
-/// Detects a path that is a directory prefix of another (spec §6: `a` and `a/b`
-/// cannot coexist) over paths arriving in strictly increasing bytewise order.
-///
-/// Bytewise order does not make the two adjacent (`a` < `a.txt` < `a/b`), so it keeps
-/// the earlier paths that are still string prefixes of the latest one. They form a
-/// chain of prefixes, so the stack is bounded by the path length, not the file count.
-#[derive(Default)]
-struct ConflictCheck {
-    stack: Vec<Vec<u8>>,
-}
-
-impl ConflictCheck {
-    /// The earlier path that `path` would be beneath, if any.
-    fn conflict(&self, path: &[u8]) -> Option<&[u8]> {
-        self.stack
-            .iter()
-            .find(|e| path.starts_with(e) && path.get(e.len()) == Some(&b'/'))
-            .map(Vec::as_slice)
-    }
-
-    fn push(&mut self, path: &[u8]) {
-        while self.stack.last().is_some_and(|e| !path.starts_with(e)) {
-            self.stack.pop();
-        }
-        self.stack.push(path.to_vec());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ConflictCheck;
-
-    #[test]
-    fn conflict_check() {
-        let mut c = ConflictCheck::default();
-        let mut run = |p: &str| {
-            let r = c.conflict(p.as_bytes()).map(<[u8]>::to_vec);
-            c.push(p.as_bytes());
-            r
-        };
-        for p in ["a", "a.txt", "a.txt.x", "a0", "ab/x", "b/c", "b/d"] {
-            assert_eq!(run(p), None, "{p}");
-        }
-        let mut c = ConflictCheck::default();
-        for p in ["a", "a.txt", "a.txt.x"] {
-            c.push(p.as_bytes());
-        }
-        assert_eq!(c.conflict(b"a/b"), Some(&b"a"[..]));
-        let mut c = ConflictCheck::default();
-        c.push(b"x/y");
-        assert_eq!(c.conflict(b"x/y/z"), Some(&b"x/y"[..]));
-        assert_eq!(c.conflict(b"x/yz"), None);
-    }
+/// An I/O error that names the file or directory it is about.
+pub(crate) fn io_at(path: &Path, e: io::Error) -> Error {
+    Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }

@@ -2,7 +2,7 @@
 //!
 //! Every number is printed as `key=value` lines so the shell transcript is the record.
 
-use corfs::{Archive, ArchiveWriter, Dedup, Metadata, WriteOptions};
+use corfs::{Archive, ArchiveWriter, Dedup, Entry, Metadata, WriteOptions};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -104,10 +104,11 @@ fn report_rate(label: &str, n: usize, bytes: u64, d: Duration) {
     );
 }
 
-/// Visits regular files under `root` in the same bytewise path order `pack_dir` uses
-/// (a directory sorts as `name/`), so ZIP and CORFS hold entries in the same order.
+/// Visits regular files under `root` in the order `pack_dir` uses (a directory's files
+/// by name, then its subdirectories by `name/`), so ZIP and CORFS hold entries in the
+/// same order.
 fn walk_sorted(root: &Path, prefix: &mut String, f: &mut dyn FnMut(&str, &Path)) {
-    let mut v: Vec<(String, String, bool)> = fs::read_dir(root)
+    let mut v: Vec<(bool, String, String)> = fs::read_dir(root)
         .unwrap()
         .map(|e| {
             let e = e.unwrap();
@@ -118,11 +119,12 @@ fn walk_sorted(root: &Path, prefix: &mut String, f: &mut dyn FnMut(&str, &Path))
             } else {
                 name.clone()
             };
-            (key, name, dir)
+            (dir, key, name)
         })
         .collect();
+    // Files (`false`) before directories.
     v.sort_unstable();
-    for (_, name, dir) in v {
+    for (dir, _, name) in v {
         let len = prefix.len();
         prefix.push_str(&name);
         let p = root.join(&name);
@@ -357,8 +359,10 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
     let a = Archive::open(corfs_path).unwrap();
     let mut paths = Vec::new();
     let mut e = a.entries();
-    while let Some((p, _, _)) = e.next().unwrap() {
-        paths.push(p.to_owned());
+    while let Some(entry) = e.next().unwrap() {
+        if let Entry::File { path, .. } = entry {
+            paths.push(path.to_owned());
+        }
     }
     let mut rng = Rng(42);
     // HOT=k draws the reads from k random files only: a working set small enough to stay
@@ -408,8 +412,10 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
         let t = Instant::now();
         let mut it = a.entries();
         let mut n = 0usize;
-        while let Some((_, d, _)) = it.next().unwrap() {
-            n += d.len();
+        while let Some(entry) = it.next().unwrap() {
+            if let Entry::File { data, .. } = entry {
+                n += data.len();
+            }
         }
         println!(
             "scan corfs entries index-only: time_s={} (len sum {n})",
@@ -519,7 +525,10 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                 let t = Instant::now();
                 let (mut n, mut bytes, mut sum) = (0, 0u64, 0u64);
                 let mut it = a.entries();
-                while let Some((_, d, _)) = it.next().unwrap() {
+                while let Some(entry) = it.next().unwrap() {
+                    let Entry::File { data: d, .. } = entry else {
+                        continue;
+                    };
                     n += 1;
                     bytes += d.len() as u64;
                     sum += checksum(d);
@@ -867,10 +876,13 @@ fn b_query(path: &Path, lookups: usize) {
     let t = Instant::now();
     let (mut i, mut kb) = (0u64, 0u64);
     let mut it = a.entries();
-    while let Some((p, _, _)) = it.next().unwrap() {
-        kb += p.len() as u64;
+    while let Some(entry) = it.next().unwrap() {
+        let Entry::File { path, .. } = entry else {
+            continue;
+        };
+        kb += path.len() as u64;
         if i % stride == 0 {
-            keys.push(p.to_owned());
+            keys.push(path.to_owned());
         }
         i += 1;
     }

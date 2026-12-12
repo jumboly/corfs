@@ -21,6 +21,24 @@ corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / DirWalk / validate_
 - I/O・キャッシュ・スレッドは `corfs` のドライバー側（mmap、HTTP）にある。同期/非同期でコアを分けない。
 - クレートは 3 つだけ。必要が生じるまで分割しない。
 
+### リポジトリの境界
+
+フォーマットが確定するまでは 1 リポジトリで進める（フォーマット変更が仕様・実装・テストに同時に波及し、1 コミットで一致を保てるため）。
+代わりに、リポジトリ内の依存の向きを固定する。
+
+```text
+spec/                 フォーマット仕様            何にも依存しない
+crates/               基盤（core / corfs / cli）  仕様にのみ従う
+bindings/             他環境への橋渡し（GDAL VSI、C ABI、.NET など）   基盤に依存
+apps/                 アプリケーション（ビューアー、マウント）          基盤に依存
+```
+
+- **基盤は `bindings/` と `apps/` を知らない。** これらのための機能・型・feature を基盤に入れない。必要なものは、基盤の汎用 API として成り立つ形でだけ追加する。
+- 重い依存を持つもの（Tauri、各 OS のドライバー開発キットなど）は workspace の `default-members` から外し、基盤のビルドとテストを重くしない。
+- フォーマット確定後、次のいずれかに当てはまるものは別リポジトリへ切り出す: 公開周期が基盤と大きく違う / ビルドの仕組みや配布先が別（npm、NuGet、PyPI）/
+  Issue や貢献者の層が違う / ライセンス上、切り離した方が安全。候補の順はビューアー、マウント、言語ラッパー。
+  仕様・core・corfs・CLI は同じリポジトリに置き続ける。
+
 ## 3. フォーマットの要点と理由
 
 | 決定 | 理由 |
@@ -96,11 +114,11 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
 ## 9. ファジング
 
 `fuzz/`（cargo-fuzz、ワークスペース外）。nightly と `cargo install cargo-fuzz` が必要。最小化済みコーパスを同梱するが、大きい `archive`・`verify` の分は git 管理外で、`cd fuzz && cargo +nightly run --release --bin gen_seeds`（`ArchiveWriter` で小さなアーカイブを作る）でシードを作る。
-実行例: `cargo +nightly fuzz run --fuzz-dir fuzz archive -- -jobs=4 -workers=4 -max_total_time=600 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10 -max_len=16384`（`-max_len` は header 128、table・table_structured 8192、dirwalk 4096、dirwalk_structured 2048、archive・verify 16384）。
+実行例: `cargo +nightly fuzz run --fuzz-dir fuzz archive -- -jobs=4 -workers=4 -max_total_time=600 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10 -max_len=16384`（`-max_len` は header 128、table・table_structured 8192、prefix_scan 4096、prefix_scan_structured 2048、archive・verify 16384）。
 
 - `header`: `Header::parse` と再符号化の一致。`table`: 任意バイト列のテーブルで全操作が panic しないこと、`validate` を通れば列挙・検索が一致し `TableBuilder` で同一バイト列に戻る（符号化の一意性）。`table_structured`: 生成したキー集合と BTreeMap モデルの一致＋変異。
-- `dirwalk`: 壊れたルート・ブロックで `feed` 回数 ≤ ルート件数（停止性）。`dirwalk_structured`: 任意のブロック分割での列挙と素朴なモデルの一致。
-- `archive`（`RemoteArchive`、メモリ上の `RangeSource`）と `verify`（`Archive` を一時ファイル経由で: `open`・`verify`・`entries`・検索・`File`）。先頭バイトが奇数なら変異後に CRC と `archive_length` を付け直し、CRC の先のパーサーまで届かせる。
+- `prefix_scan`: 壊れたルート・ブロックで `PrefixScan` の `feed` 回数 ≤ ルート件数（停止性）、途中停止後は終了していること。`prefix_scan_structured`: 任意のキー集合・ブロック分割・接頭辞・再開位置・途中停止での列挙と素朴なモデルの一致。
+- `archive`（`RemoteArchive`、メモリ上の `RangeSource`）と `verify`（`Archive` を一時ファイル経由で: `open`・`verify`・`entries`・検索・`File`。`verify` を通ったアーカイブでは `entries` の各エントリーがパスで再び見つかること）。先頭バイトが奇数なら変異後に CRC と `archive_length` を付け直し、CRC の先のパーサーまで届かせる（ビット 1 が立っていれば大文字・小文字を区別しないフラグも反転する）。
 - 対象外: `extract`（ファイルシステムへの書き込み）、ライター・`pack_dir`、`HttpSource`（HTTP 応答の解釈）、`BlockCache` の並行動作、2^32 件級の巨大テーブル（`-max_len` の範囲外）。
 
 ## 10. 現状と次のタスク

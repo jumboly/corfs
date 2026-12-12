@@ -45,7 +45,6 @@ pub fn check_table(bytes: &[u8]) {
             assert!(i < n, "floor out of range");
         }
         let _ = t.get(p);
-        let _ = t.has_prefix(p);
     }
     for i in [0, n.saturating_sub(1), n, usize::MAX / 20, usize::MAX] {
         let _ = t.extent(i);
@@ -90,8 +89,6 @@ pub fn check_model(t: &Table, keys: &[Vec<u8>], exts: &[Extent], probes: &[Vec<u
         assert_eq!(t.floor(p).unwrap(), fl, "floor {p:?}");
         let found = keys.get(lb).filter(|k| *k == p).map(|_| exts[lb]);
         assert_eq!(t.get(p).unwrap(), found, "get {p:?}");
-        let hp = keys.get(lb).is_some_and(|k| k.starts_with(p));
-        assert_eq!(t.has_prefix(p).unwrap(), hp, "has_prefix {p:?}");
     }
     for start in [0, 1, 16, 17, n / 2, n] {
         let mut c = t.cursor(start).unwrap();
@@ -177,10 +174,14 @@ fn extent_range(a: &[u8], at: usize) -> Option<Range<usize>> {
 /// Re-seals a mutated archive bottom-up (file CRCs in blocks → block CRCs in the
 /// root → root CRC and length in the header → header CRC) so that mutations reach
 /// the table parsers instead of dying at a checksum comparison. Best effort:
-/// overlapping extents can still leave a mismatch, which is fine.
-pub fn fix_crcs(a: &mut [u8]) {
+/// overlapping extents can still leave a mismatch, which is fine. `toggle_ci` flips
+/// the case-insensitive header flag (spec §6.4) so both lookup modes are reached.
+pub fn fix_crcs(a: &mut [u8], toggle_ci: bool) {
     if a.len() < HEADER_LEN {
         return;
+    }
+    if toggle_ci {
+        a[12] ^= 1;
     }
     let len = a.len() as u64;
     a[16..24].copy_from_slice(&len.to_le_bytes());

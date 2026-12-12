@@ -4,6 +4,7 @@ pub const HEADER_LEN: usize = 64;
 pub const EXTENT_LEN: usize = 20;
 pub const MAGIC: [u8; 8] = *b"\x89CORFS\r\n";
 const VERSION: u32 = 1;
+const FLAG_CASE_INSENSITIVE: u32 = 1;
 
 /// A byte range of the archive plus the CRC-32C of its contents (spec §1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -56,6 +57,8 @@ pub struct Header {
     pub archive_length: u64,
     pub file_count: u64,
     pub root: Extent,
+    /// Header flag bit 0: paths are looked up ignoring ASCII case (spec §6.4).
+    pub case_insensitive: bool,
 }
 
 impl Header {
@@ -71,14 +74,21 @@ impl Header {
         if h[..8] != MAGIC {
             return Err(Error::BadMagic);
         }
-        if crc32c(&h[..60]) != u32_at(h, 60) {
-            return Err(Error::ChecksumMismatch);
-        }
+        // Version before CRC (spec §3): a future version may lay out the rest differently
+        // and should still be reported as such.
         let version = u32_at(h, 8);
         if version != VERSION {
             return Err(Error::UnsupportedVersion(version));
         }
-        if u32_at(h, 12) != 0 || h[52..60].iter().any(|&b| b != 0) {
+        if crc32c(&h[..60]) != u32_at(h, 60) {
+            return Err(Error::ChecksumMismatch);
+        }
+        let flags = u32_at(h, 12);
+        // Flags change how lookups work, so an unknown one cannot be ignored.
+        if flags & !FLAG_CASE_INSENSITIVE != 0 {
+            return Err(Error::UnsupportedFlags(flags));
+        }
+        if h[52..60].iter().any(|&b| b != 0) {
             return Err(Error::Corrupt("non-zero header padding"));
         }
         let root_bytes: &[u8; EXTENT_LEN] = h[32..52].try_into().map_err(|_| Error::Truncated)?;
@@ -86,6 +96,7 @@ impl Header {
             archive_length: u64_at(h, 16),
             file_count: u64_at(h, 24),
             root: Extent::decode(root_bytes),
+            case_insensitive: flags & FLAG_CASE_INSENSITIVE != 0,
         };
         header.root.check_within(header.archive_length)?;
         Ok(header)
@@ -95,6 +106,12 @@ impl Header {
         let mut h = [0u8; HEADER_LEN];
         h[..8].copy_from_slice(&MAGIC);
         h[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        let flags = if self.case_insensitive {
+            FLAG_CASE_INSENSITIVE
+        } else {
+            0
+        };
+        h[12..16].copy_from_slice(&flags.to_le_bytes());
         h[16..24].copy_from_slice(&self.archive_length.to_le_bytes());
         h[24..32].copy_from_slice(&self.file_count.to_le_bytes());
         h[32..52].copy_from_slice(&self.root.encode());
@@ -130,6 +147,7 @@ mod tests {
                 length: 100,
                 crc32c: 0xDEAD_BEEF,
             },
+            case_insensitive: false,
         }
     }
 
@@ -162,6 +180,13 @@ mod tests {
         assert_eq!(&b[40..48], &100u64.to_le_bytes());
         assert_eq!(&b[48..52], &0xDEAD_BEEFu32.to_le_bytes());
         assert!(b[12..16].iter().chain(&b[52..60]).all(|&x| x == 0));
+        let ci = Header {
+            case_insensitive: true,
+            ..sample()
+        };
+        let b = ci.encode();
+        assert_eq!(&b[12..16], &1u32.to_le_bytes());
+        assert_eq!(Header::parse(&b), Ok(ci));
     }
 
     #[test]
@@ -195,11 +220,26 @@ mod tests {
         let mut b = sample().encode();
         b[8..12].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(Header::parse(&reseal(b)), Err(Error::UnsupportedVersion(2)));
+        // Checked before the CRC, so a future header with a different CRC still says so.
+        b[30] ^= 1;
+        assert_eq!(Header::parse(&b), Err(Error::UnsupportedVersion(2)));
+    }
+
+    #[test]
+    fn unknown_flags() {
+        for flags in [2u32, 3, 0x8000_0000] {
+            let mut b = sample().encode();
+            b[12..16].copy_from_slice(&flags.to_le_bytes());
+            assert_eq!(
+                Header::parse(&reseal(b)),
+                Err(Error::UnsupportedFlags(flags))
+            );
+        }
     }
 
     #[test]
     fn non_zero_padding() {
-        for at in [12, 15, 52, 59] {
+        for at in [52, 55, 59] {
             let mut b = sample().encode();
             b[at] = 1;
             assert!(

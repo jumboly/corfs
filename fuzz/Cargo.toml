@@ -48,15 +48,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "dirwalk"
-path = "fuzz_targets/dirwalk.rs"
+name = "prefix_scan"
+path = "fuzz_targets/prefix_scan.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "dirwalk_structured"
-path = "fuzz_targets/dirwalk_structured.rs"
+name = "prefix_scan_structured"
+path = "fuzz_targets/prefix_scan_structured.rs"
 test = false
 doc = false
 bench = false

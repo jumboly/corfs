@@ -4,17 +4,20 @@
 //! remote (HTTP Range) and wasm drivers share one implementation of the format.
 #![forbid(unsafe_code)]
 
-mod dirwalk;
 mod error;
 mod header;
 mod path;
+mod scan;
 mod table;
 
-pub use dirwalk::DirWalk;
 pub use error::{Error, Result};
 pub use header::{EXTENT_LEN, Extent, HEADER_LEN, Header, MAGIC};
-pub use path::{MAX_PATH_LEN, validate_path};
-pub use table::{Cursor, RESTART_INTERVAL, Table, TableBuilder};
+pub use path::{
+    DecodedKey, Kind, MAX_PATH_LEN, NAME_END, decode_key, entry_key, fold_ascii, key_name,
+    listing_prefix, name_spelling, query_key, validate_path,
+};
+pub use scan::{PrefixScan, find_block, find_in_block};
+pub use table::{Cursor, MAX_KEY_LEN, RESTART_INTERVAL, Table, TableBuilder};
 
 /// Upper bound for an index block (spec §4.5). The root table has none.
 pub const MAX_BLOCK_LEN: u64 = 16 << 20;

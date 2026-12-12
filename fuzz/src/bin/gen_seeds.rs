@@ -1,15 +1,54 @@
 //! Writes seed corpora built by the real `ArchiveWriter`, so the archive targets start
 //! past the CRC checks: `cargo run --release --bin gen_seeds` (from `fuzz/`).
 use corfs::{ArchiveWriter, Dedup, WriteOptions};
+use corfs_core::{Kind, entry_key};
 use std::fs;
 use std::path::Path;
 
-fn archive(files: &[(String, Vec<u8>)], block_size: usize, dedup: Dedup) -> Vec<u8> {
+/// `files` plus empty directories `dirs`, written in the writer's order.
+fn archive(
+    files: &[(String, Vec<u8>)],
+    dirs: &[&str],
+    block_size: usize,
+    dedup: Dedup,
+    case_insensitive: bool,
+) -> Vec<u8> {
     let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp/seed.corfs");
     let _ = fs::remove_file(&tmp);
-    let mut w = ArchiveWriter::create(&tmp, WriteOptions { dedup, block_size }).unwrap();
-    for (p, d) in files {
-        w.add(p, &mut d.as_slice()).unwrap();
+    let opts = WriteOptions {
+        dedup,
+        block_size,
+        case_insensitive,
+    };
+    let fold = |p: &str| {
+        if case_insensitive {
+            p.to_ascii_lowercase()
+        } else {
+            p.to_owned()
+        }
+    };
+    // (order key, path as given, data or `None` for a directory)
+    let mut calls: Vec<_> = files
+        .iter()
+        .map(|(p, d)| {
+            (
+                entry_key(Kind::File, p.as_bytes(), case_insensitive),
+                p.as_str(),
+                Some(&d[..]),
+            )
+        })
+        .collect();
+    calls.extend(
+        dirs.iter()
+            .map(|d| (format!("{}/", fold(d)).into_bytes(), *d, None)),
+    );
+    calls.sort();
+    let mut w = ArchiveWriter::create(&tmp, opts).unwrap();
+    for (_, p, d) in calls {
+        match d {
+            Some(mut d) => w.add(p, &mut d).unwrap(),
+            None => w.add_dir(p).unwrap(),
+        }
     }
     w.finish().unwrap();
     let bytes = fs::read(&tmp).unwrap();
@@ -36,21 +75,26 @@ fn main() {
         }
     }
     tree.push(("top".into(), b"top".to_vec()));
-    tree.sort();
+    tree.push(("Mixed/Case.TXT".into(), b"mixed".to_vec()));
+    let empty = ["dir/empty", "void", "a.txt/sub"];
     let single = vec![("only".to_string(), b"hello".to_vec())];
     let archives = [
-        archive(&[], 64, Dedup::None),
-        archive(&single, 64, Dedup::None),
-        archive(&tree, 64, Dedup::Archive),
-        archive(&tree, 200, Dedup::Directory),
-        archive(&tree, 1, Dedup::None),
+        archive(&[], &[], 64, Dedup::None, false),
+        archive(&single, &[], 64, Dedup::None, false),
+        archive(&tree, &empty, 64, Dedup::Archive, false),
+        archive(&tree, &empty, 200, Dedup::Directory, false),
+        archive(&tree, &empty, 1, Dedup::None, false),
+        archive(&tree, &empty, 128, Dedup::None, true),
+        archive(&[], &["only/empty"], 64, Dedup::None, false),
     ];
     for (i, a) in archives.iter().enumerate() {
         for (target, mode) in [
             ("archive", 0u8),
             ("archive", 1),
+            ("archive", 3),
             ("verify", 0),
             ("verify", 1),
+            ("verify", 3),
         ] {
             let d = dir.join("corpus").join(target);
             fs::create_dir_all(&d).unwrap();
@@ -63,7 +107,7 @@ fn main() {
         let d = dir.join("corpus/header");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join(format!("seed-{i}")), &a[..64]).unwrap();
-        // The tables: root plus each index block, and the same as a dirwalk input.
+        // The tables: root plus each index block, and the same as a prefix_scan input.
         let h = corfs_core::Header::parse(a).unwrap();
         let slice = |e: corfs_core::Extent| &a[e.offset as usize..(e.offset + e.length) as usize];
         let root = slice(h.root);
@@ -80,7 +124,7 @@ fn main() {
                 walk.extend_from_slice(&fit);
             }
         }
-        let d = dir.join("corpus/dirwalk");
+        let d = dir.join("corpus/prefix_scan");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join(format!("seed-{i}")), walk).unwrap();
     }

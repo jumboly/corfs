@@ -37,7 +37,6 @@ fn exercise(bytes: &[u8], probes: &[Vec<u8>]) {
         let _ = t.lower_bound(p);
         let _ = t.get(p);
         let _ = t.floor(p);
-        let _ = t.has_prefix(p);
     }
     // Starts spread over the table plus out-of-range ones; each cursor is bounded by
     // len() because every successful `next` advances the index.
@@ -85,7 +84,6 @@ proptest! {
             prop_assert_eq!(t.get(p).unwrap(), model.get(p.as_slice()).map(|&i| ext(i)));
             let fl = model.range(..=p.as_slice()).next_back().map(|(_, &i)| i);
             prop_assert_eq!(t.floor(p).unwrap(), fl);
-            prop_assert_eq!(t.has_prefix(p).unwrap(), keys.iter().any(|k| k.starts_with(p)));
         }
         for start in 0..=keys.len() {
             let mut c = t.cursor(start).unwrap();

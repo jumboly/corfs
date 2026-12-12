@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
-use corfs::{Archive, Dedup, Error, Metadata, Result, WriteOptions};
+use corfs::{Archive, Dedup, Entry, Error, Metadata, Result, WriteOptions};
 use std::io::{self, BufWriter, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -18,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Pack every regular file under a directory into a new archive
+    /// Pack every regular file and directory under a directory into a new archive
     Pack {
         src_dir: PathBuf,
         archive: PathBuf,
@@ -27,11 +28,14 @@ enum Cmd {
         /// Target size of an index block in bytes
         #[arg(long, default_value_t = WriteOptions::default().block_size)]
         block_size: usize,
+        /// Look paths up ignoring ASCII case (A-Z only); names keep their spelling
+        #[arg(long)]
+        ignore_case: bool,
     },
     /// Show archive summary (ARCHIVE may be an http(s):// URL)
     Info { archive: PathBuf },
-    /// List every path, or the immediate children of DIR (directories end with '/');
-    /// ARCHIVE may be an http(s):// URL
+    /// List every file path, or the immediate children of DIR (files first, then
+    /// directories ending with '/'); ARCHIVE may be an http(s):// URL
     List {
         archive: PathBuf,
         dir: Option<String>,
@@ -72,14 +76,21 @@ fn run(cmd: Cmd) -> Result<()> {
             archive,
             dedup,
             block_size,
+            ignore_case,
         } => {
             let dedup = match dedup {
                 DedupArg::None => Dedup::None,
                 DedupArg::Directory => Dedup::Directory,
                 DedupArg::Archive => Dedup::Archive,
             };
-            let s = corfs::pack_dir(&src_dir, &archive, WriteOptions { dedup, block_size })?;
+            let opts = WriteOptions {
+                dedup,
+                block_size,
+                case_insensitive: ignore_case,
+            };
+            let s = corfs::pack_dir(&src_dir, &archive, opts)?;
             writeln!(out, "files:         {}", s.files)?;
+            writeln!(out, "dirs:          {}", s.dirs)?;
             writeln!(out, "data bytes:    {}", s.data_bytes)?;
             writeln!(out, "deduped files: {}", s.deduped_files)?;
             writeln!(out, "deduped bytes: {}", s.deduped_bytes)?;
@@ -95,12 +106,20 @@ fn run(cmd: Cmd) -> Result<()> {
             writeln!(out, "archive bytes: {}", h.archive_length)?;
             writeln!(out, "root bytes:    {}", h.root.length)?;
             writeln!(out, "index blocks:  {blocks}")?;
+            let case = if h.case_insensitive {
+                "insensitive (ASCII A-Z; names keep their spelling)"
+            } else {
+                "sensitive"
+            };
+            writeln!(out, "case:          {case}")?;
         }
         Cmd::List { archive, dir: None } => match open(&archive)? {
             Opened::Local(a) => {
                 let mut entries = a.entries();
-                while let Some((path, _, _)) = entries.next()? {
-                    writeln!(out, "{path}")?;
+                while let Some(e) = entries.next()? {
+                    if let Entry::File { path, .. } = e {
+                        writeln!(out, "{path}")?;
+                    }
                 }
             }
             Opened::Remote(a) => list_remote(&a, "", &mut out)?,
@@ -119,17 +138,19 @@ fn run(cmd: Cmd) -> Result<()> {
             if kind != Some(Metadata::Dir) {
                 return Err(Error::InvalidInput(format!("{dir}: no such directory")));
             }
-            let mut line = |name: &str, kind| {
+            let line = |name: &str, kind| {
                 let slash = if kind == Metadata::Dir { "/" } else { "" };
-                Ok(writeln!(out, "{name}{slash}")?)
-            };
-            match a {
-                Opened::Local(a) => a.for_each_dir_entry(dir, line)?,
-                Opened::Remote(a) => {
-                    for e in a.read_dir(dir)? {
-                        line(&e.name, e.kind)?;
-                    }
+                match writeln!(out, "{name}{slash}") {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(e) => ControlFlow::Break(e),
                 }
+            };
+            let flow = match a {
+                Opened::Local(a) => a.for_each_dir_entry(dir, None, line)?,
+                Opened::Remote(a) => a.for_each_dir_entry(dir, None, line)?,
+            };
+            if let ControlFlow::Break(e) = flow {
+                return Err(e.into());
             }
         }
         Cmd::Cat { archive, path } => {
@@ -171,20 +192,27 @@ fn open(archive: &Path) -> Result<Opened> {
     }
 }
 
-/// Every path in key order: `read_dir` yields children in key order (a directory sorts
-/// as `name/`), so a depth-first walk reproduces the archive order without an
-/// all-blocks iterator in the remote API.
+/// Every file path in key order, as `list` prints a local archive: a directory's files,
+/// then its subtrees ordered by `name/` (spec §6.2), without an all-blocks iterator in
+/// the remote API.
 fn list_remote(a: &RemoteArchive, dir: &str, out: &mut impl Write) -> Result<()> {
-    for e in a.read_dir(dir)? {
-        let path = if dir.is_empty() {
-            e.name
+    let join = |name: &str| {
+        if dir.is_empty() {
+            name.to_owned()
         } else {
-            format!("{dir}/{}", e.name)
-        };
-        match e.kind {
-            Metadata::Dir => list_remote(a, &path, out)?,
-            Metadata::File { .. } => writeln!(out, "{path}")?,
+            format!("{dir}/{name}")
         }
+    };
+    let mut subdirs = Vec::new();
+    for e in a.read_dir(dir)? {
+        match e.kind {
+            Metadata::File { .. } => writeln!(out, "{}", join(&e.name))?,
+            Metadata::Dir => subdirs.push(e.name),
+        }
+    }
+    subdirs.sort_by_cached_key(|n| format!("{n}/"));
+    for d in subdirs {
+        list_remote(a, &join(&d), out)?;
     }
     Ok(())
 }

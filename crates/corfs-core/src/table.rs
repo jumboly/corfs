@@ -5,10 +5,12 @@
 //! every loop is bounded, so they never panic or hang.
 
 use crate::header::{EXTENT_LEN, Extent};
-use crate::{Error, MAX_PATH_LEN, Result};
+use crate::{Error, Result};
 
 pub const RESTART_INTERVAL: usize = 16;
-const MAX_VARINT: usize = MAX_PATH_LEN;
+/// Longest key (spec §4.3): a 4095-byte path plus its kind byte.
+pub const MAX_KEY_LEN: usize = 4096;
+const MAX_VARINT: usize = MAX_KEY_LEN;
 
 /// Borrowed view of an encoded table.
 #[derive(Debug, Clone, Copy)]
@@ -86,18 +88,6 @@ impl<'a> Table<'a> {
             (i, true) => Some(i),
             (i, false) => i.checked_sub(1),
         })
-    }
-
-    /// Whether any key starts with `prefix`.
-    ///
-    /// Answers "is `d` a directory?" with at most one block fetch: with `q = d + "/"`,
-    /// it is one if `root.has_prefix(q)`; otherwise iff `root.floor(q)` is `Some(b)`
-    /// and `block_b.has_prefix(q)`. (If the first key `>= q` is not in block `b`, it
-    /// is root key `b + 1`, which the first check already saw.)
-    pub fn has_prefix(&self, prefix: &[u8]) -> Result<bool> {
-        let i = self.lower_bound(prefix)?;
-        let mut c = self.cursor(i)?;
-        Ok(matches!(c.next()?, Some((k, _)) if k.starts_with(prefix)))
     }
 
     /// Sequential decoder starting at entry `start` (`start >= len()` yields nothing).
@@ -275,7 +265,7 @@ impl TableBuilder {
 
     /// Appends an entry; keys must be non-empty, at most 4096 bytes and strictly increasing.
     pub fn push(&mut self, key: &[u8], extent: Extent) -> Result<()> {
-        if key.is_empty() || key.len() > MAX_PATH_LEN {
+        if key.is_empty() || key.len() > MAX_KEY_LEN {
             return Err(Error::InvalidPath("key length must be 1..=4096"));
         }
         if self.n > 0 && key <= self.last_key.as_slice() {
@@ -385,7 +375,7 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 }
 
 fn check_key_len(len: usize) -> Result<()> {
-    if (1..=MAX_PATH_LEN).contains(&len) {
+    if (1..=MAX_KEY_LEN).contains(&len) {
         Ok(())
     } else {
         Err(Error::Corrupt("key length outside 1..=4096"))
@@ -487,7 +477,6 @@ mod tests {
         assert_eq!(t.lower_bound(b"a").unwrap(), 0);
         assert_eq!(t.get(b"a").unwrap(), None);
         assert_eq!(t.floor(b"a").unwrap(), None);
-        assert!(!t.has_prefix(b"").unwrap());
         assert!(t.cursor(0).unwrap().next().unwrap().is_none());
     }
 
@@ -510,20 +499,6 @@ mod tests {
             .collect();
         check_model(&keys);
         check_model(&[vec![b'z'; 4096]]);
-    }
-
-    #[test]
-    fn has_prefix() {
-        let keys: Vec<Vec<u8>> = ["a.txt", "a/b", "ab"]
-            .iter()
-            .map(|s| s.as_bytes().to_vec())
-            .collect();
-        let bytes = build(&keys);
-        let t = Table::parse(&bytes).unwrap();
-        assert!(t.has_prefix(b"a/").unwrap());
-        assert!(t.has_prefix(b"a").unwrap());
-        assert!(!t.has_prefix(b"ab/").unwrap());
-        assert!(!t.has_prefix(b"b").unwrap());
     }
 
     #[test]
@@ -604,6 +579,28 @@ mod tests {
         // Empty table with a non-empty key region.
         let bytes = [0, 0, 0, 0, 1, 0, 0, 0, 0];
         assert!(Table::parse(&bytes).unwrap().validate().is_err());
+    }
+
+    /// A key longer than 4096 bytes cannot be written in one entry (the varint stops at
+    /// 4096) but can be assembled from a shared prefix: every read path refuses it.
+    #[test]
+    fn rejects_keys_over_4096_from_shared_prefix() {
+        let mut keys = vec![0, 0x80, 0x20]; // shared 0, unshared 4096
+        keys.extend_from_slice(&[b'k'; 4096]);
+        keys.extend_from_slice(&[0x80, 0x20, 0x01, b'x']); // shared 4096 + 1 = 4097
+        let mut t = vec![2, 0, 0, 0];
+        t.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        t.extend_from_slice(&[0; 40]);
+        t.extend_from_slice(&[0; 4]);
+        t.extend_from_slice(&keys);
+        let table = Table::parse(&t).unwrap();
+        assert!(matches!(table.validate(), Err(Error::Corrupt(_))));
+        let mut c = table.cursor(0).unwrap();
+        assert!(c.next().unwrap().is_some());
+        assert!(c.next().is_err());
+        assert!(table.cursor(1).unwrap().next().is_err());
+        let _ = table.lower_bound(&[b'k'; 4097]);
+        let _ = table.get(b"k");
     }
 
     /// Found by `fuzz/fuzz_targets/table.rs`: restart[0] = 1 skipped a junk byte before

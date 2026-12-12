@@ -5,8 +5,8 @@
 //! they bypass every check of `ArchiveWriter` but still carry correct CRCs.
 
 use corfs::{Archive, ArchiveWriter, Dedup, Error, FormatError, Metadata, extract, pack_dir};
-use corfs::{File, WriteOptions};
-use corfs_core::{Extent, Header, Table, TableBuilder, crc32c};
+use corfs::{Entry, File, WriteOptions};
+use corfs_core::{Extent, Header, Kind, Table, TableBuilder, crc32c, entry_key};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -53,7 +53,10 @@ impl Rng {
 
 fn write_model(dst: &Path, o: WriteOptions, model: &Model) {
     let mut w = ArchiveWriter::create(dst, o).unwrap();
-    for (p, d) in model {
+    // The writer's order is entry-key order (spec §6.2), not plain path order.
+    let mut files: Vec<_> = model.iter().collect();
+    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
+    for (p, d) in files {
         w.add(p, &mut d.as_slice()).unwrap();
     }
     w.finish().unwrap();
@@ -88,32 +91,34 @@ fn listing(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Immediate children of `dir` according to the model, as (name, kind) in key order.
+/// Immediate children of `dir` according to the model: files by name, then
+/// directories by name.
 fn model_dir(model: &Model, dir: &str) -> Vec<(String, Metadata)> {
     let prefix = if dir.is_empty() {
         String::new()
     } else {
         format!("{dir}/")
     };
-    let mut by_key = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    let mut dirs = std::collections::BTreeSet::new();
     for (p, d) in model.range(prefix.clone()..) {
         let Some(rest) = p.strip_prefix(&prefix) else {
             break;
         };
         match rest.split_once('/') {
-            Some((name, _)) => by_key.insert(format!("{name}/"), (name.to_owned(), Metadata::Dir)),
-            None => by_key.insert(
-                rest.to_owned(),
-                (
-                    rest.to_owned(),
-                    Metadata::File {
-                        len: d.len() as u64,
-                    },
-                ),
-            ),
-        };
+            Some((name, _)) => {
+                dirs.insert(name.to_owned());
+            }
+            None => {
+                files.insert(rest.to_owned(), d.len() as u64);
+            }
+        }
     }
-    by_key.into_values().collect()
+    files
+        .into_iter()
+        .map(|(n, len)| (n, Metadata::File { len }))
+        .chain(dirs.into_iter().map(|n| (n, Metadata::Dir)))
+        .collect()
 }
 
 fn read_dir_pairs(a: &Archive, dir: &str) -> Vec<(String, Metadata)> {
@@ -135,7 +140,7 @@ fn model_dirs(model: &Model) -> Vec<String> {
     d.into_iter().collect()
 }
 
-/// Root-table keys (first path of every index block) of an archive file.
+/// Root-table keys (first entry key of every index block) of an archive file.
 fn root_keys(bytes: &[u8]) -> Vec<Vec<u8>> {
     let h = Header::parse(bytes).unwrap();
     let r = &bytes[h.root.offset as usize..(h.root.offset + h.root.length) as usize];
@@ -156,21 +161,28 @@ fn block_extents(bytes: &[u8]) -> Vec<Extent> {
     (0..root.len()).map(|i| root.extent(i).unwrap()).collect()
 }
 
-/// A CRC-correct archive whose index holds exactly `blocks` (raw keys, any bytes),
-/// bypassing every check the writer makes. Keys within a block must be increasing
-/// (the only thing `TableBuilder` insists on).
-fn raw_archive(blocks: &[&[(&[u8], &[u8])]]) -> Vec<u8> {
+/// One raw index entry: a key (any bytes) and file data, or `None` for an all-zero
+/// extent (a directory entry).
+type Raw<'a> = (&'a [u8], Option<&'a [u8]>);
+
+/// A CRC-correct archive whose index holds exactly `blocks`, bypassing every check the
+/// writer makes. Keys within a block must be increasing (the only thing `TableBuilder`
+/// insists on); `file_count` counts the entries with data.
+fn raw_archive(blocks: &[&[Raw]]) -> Vec<u8> {
     let mut out = vec![0u8; 64];
     let mut file_extents = Vec::new();
     for block in blocks {
         let mut exts = Vec::new();
         for (_, data) in *block {
-            exts.push(Extent {
-                offset: out.len() as u64,
-                length: data.len() as u64,
-                crc32c: crc32c(data),
-            });
-            out.extend_from_slice(data);
+            exts.push(data.map(|data| {
+                let e = Extent {
+                    offset: out.len() as u64,
+                    length: data.len() as u64,
+                    crc32c: crc32c(data),
+                };
+                out.extend_from_slice(data);
+                e
+            }));
         }
         file_extents.push(exts);
     }
@@ -179,8 +191,8 @@ fn raw_archive(blocks: &[&[(&[u8], &[u8])]]) -> Vec<u8> {
     for (block, exts) in blocks.iter().zip(file_extents) {
         let mut t = TableBuilder::new();
         for ((key, _), e) in block.iter().zip(exts) {
-            t.push(key, e).unwrap();
-            count += 1;
+            t.push(key, e.unwrap_or_default()).unwrap();
+            count += u64::from(e.is_some());
         }
         let bytes = t.finish();
         root.push(
@@ -205,6 +217,7 @@ fn raw_archive(blocks: &[&[(&[u8], &[u8])]]) -> Vec<u8> {
         archive_length: out.len() as u64,
         file_count: count,
         root: root_ext,
+        case_insensitive: false,
     };
     out[..64].copy_from_slice(&header.encode());
     out
@@ -217,7 +230,7 @@ fn raw_archive(blocks: &[&[(&[u8], &[u8])]]) -> Vec<u8> {
 fn future_version_is_rejected_as_unsupported() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("v.corfs");
-    let mut bytes = raw_archive(&[&[(b"a", b"x")]]);
+    let mut bytes = raw_archive(&[&[(b"\0a", Some(b"x"))]]);
     bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
     // Re-seal the header so that only the version is wrong.
     let crc = crc32c(&bytes[..60]);
@@ -239,7 +252,7 @@ fn foreign_files() -> Vec<(&'static str, Vec<u8>, FormatError)> {
     zip.resize(100, 0);
     let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
     png.resize(100, 0);
-    let valid = raw_archive(&[&[(b"a", b"x")]]);
+    let valid = raw_archive(&[&[(b"\0a", Some(b"x"))]]);
     vec![
         ("zip", zip, FormatError::BadMagic),
         ("png", png, FormatError::BadMagic),
@@ -300,6 +313,7 @@ fn extract_case_collision_fails_without_overwriting() {
         // The message names the archive path that could not be written and says why.
         assert!(msg.contains(second), "{msg}");
         assert!(msg.to_lowercase().contains("exists"), "{msg}");
+        assert!(msg.contains("map to the same name"), "{msg}");
         // The first file was written intact; the second did not replace it.
         assert_eq!(fs::read(out.join(first)).unwrap(), b"upper", "{msg}");
         assert_eq!(listing(&out).len(), first.split('/').count(), "{msg}");
@@ -308,53 +322,119 @@ fn extract_case_collision_fails_without_overwriting() {
 
 #[test]
 fn hostile_index_paths_never_escape_out_dir() {
-    let x: &[u8] = b"pwned";
-    let ok: (&[u8], &[u8]) = (b"-ok", b"fine");
-    // (name, blocks, whether extract must fail). Unsorted keys break only the global
-    // order, which `extract` does not check (spec §7 leaves that to `verify`); every
-    // extracted path is still valid, so it is only required not to escape.
-    type Case<'a> = (&'a str, Vec<Vec<(&'a [u8], &'a [u8])>>, bool);
+    let x: Option<&[u8]> = Some(b"pwned");
+    let ok: Raw = (b"\0-ok", Some(b"fine"));
+    // (name, blocks, whether extract must fail, what verify must say). Unsorted keys
+    // break only the global order, which `extract` does not check (spec §7 leaves that
+    // to `verify`); every extracted path is still valid, so it is only required not to
+    // escape. The same holds for the directory rules of §6.3.
+    type Case<'a> = (&'a str, Vec<Vec<Raw<'a>>>, bool, &'a str);
     let cases: Vec<Case> = vec![
-        ("parent", vec![vec![ok, (b"../evil", x)]], true),
-        ("absolute", vec![vec![ok, (b"/abs", x)]], true),
-        ("dotdot inside", vec![vec![ok, (b"a/../../evil", x)]], true),
-        ("dotdot middle", vec![vec![ok, (b"a/../b", x)]], true),
-        ("empty component", vec![vec![ok, (b"a//b", x)]], true),
-        ("dot", vec![vec![ok, (b"a/./b", x)]], true),
-        ("nul", vec![vec![ok, (b"a\0b", x)]], true),
-        ("trailing slash", vec![vec![ok, (b"a/", x)]], true),
-        ("not utf-8", vec![vec![ok, (b"\xff", x)]], true),
+        ("parent", vec![vec![ok, (b"../\0evil", x)]], true, "'..'"),
+        ("absolute", vec![vec![ok, (b"/\0abs", x)]], true, "empty"),
         (
-            "file/dir conflict",
-            vec![vec![ok, (b"a", x), (b"a/b", x)]],
+            "dotdot inside",
+            vec![vec![ok, (b"a/../../\0evil", x)]],
             true,
+            "'..'",
         ),
         (
-            "dir/file conflict",
-            vec![vec![ok, (b"a/b", x)], vec![(b"a/b/c", x)]],
+            "dotdot middle",
+            vec![vec![ok, (b"a/../\0b", x)]],
             true,
+            "'..'",
+        ),
+        (
+            "empty component",
+            vec![vec![ok, (b"a//\0b", x)]],
+            true,
+            "trailing '/'",
+        ),
+        ("dot", vec![vec![ok, (b"a/./\0b", x)]], true, "'.'"),
+        ("nul in name", vec![vec![ok, (b"\0a\0b", x)]], true, "NUL"),
+        ("empty name", vec![vec![ok, (b"a/\0", x)]], true, "empty"),
+        (
+            "0xFF inside a name",
+            vec![vec![ok, (b"\0a\xffb", x)]],
+            true,
+            "UTF-8",
+        ),
+        (
+            "no kind byte",
+            vec![vec![ok, (b"abc", x)]],
+            true,
+            "no kind byte",
+        ),
+        (
+            "two kind bytes",
+            vec![vec![(b"\0\0abc", x), ok]],
+            true,
+            "NUL",
+        ),
+        (
+            "kind byte in the wrong place",
+            vec![vec![ok, (b"x\0y", x)]],
+            true,
+            "no kind byte",
+        ),
+        (
+            "kind byte in the parent",
+            vec![vec![ok, (b"a\xff/\0b", x)]],
+            true,
+            "UTF-8",
+        ),
+        (
+            "missing directory entry",
+            vec![vec![ok, (b"a/\0f", x)]],
+            false,
+            "no directory entry",
+        ),
+        (
+            "directory entry with an extent",
+            vec![vec![ok, (b"\xffa", x)]],
+            false,
+            "non-zero extent",
+        ),
+        (
+            "file and directory entry",
+            vec![vec![ok, (b"\0a", x), (b"\xffa", None)]],
+            true,
+            "both a file and a directory",
+        ),
+        (
+            "entries beneath a file",
+            vec![vec![ok, (b"\0a", x), (b"a/\0b", x), (b"\xffa", None)]],
+            true,
+            "both a file and a directory",
         ),
         (
             "duplicate across blocks",
-            vec![vec![ok, (b"z", x)], vec![(b"z", x)]],
+            vec![vec![ok, (b"\0z", x)], vec![(b"\0z", x)]],
             true,
+            "strictly increasing",
         ),
         (
             "unsorted across blocks",
-            vec![vec![ok, (b"z", x)], vec![(b"y", x)]],
+            vec![vec![ok, (b"\0z", x)], vec![(b"\0y", x)]],
             false,
+            "strictly increasing",
         ),
     ];
-    for (name, blocks, must_fail) in cases {
+    for (name, blocks, must_fail, why) in cases {
         let tmp = tempfile::tempdir().unwrap();
         let sandbox = tmp.path().join("sandbox");
         fs::create_dir(&sandbox).unwrap();
         let path = tmp.path().join("h.corfs");
-        let blocks: Vec<&[(&[u8], &[u8])]> = blocks.iter().map(Vec::as_slice).collect();
+        let blocks: Vec<&[Raw]> = blocks.iter().map(Vec::as_slice).collect();
         fs::write(&path, raw_archive(&blocks)).unwrap();
         let a = Archive::open(&path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
         let err = a.verify().expect_err(name);
         assert!(matches!(err, Error::Corrupt { .. }), "{name}: {err:?}");
+        assert!(err.to_string().contains(why), "{name}: {err}");
+        for d in ["", "a", "a/b"] {
+            let _ = a.read_dir(d);
+            let _ = a.metadata(d);
+        }
 
         let out = sandbox.join("out");
         let r = extract(&a, &out);
@@ -376,10 +456,10 @@ fn hostile_index_paths_never_escape_out_dir() {
         assert_eq!(top, ["h.corfs", "sandbox"], "{name}");
         assert!(!Path::new("/abs").exists());
         // Whatever was written inside is only the benign file and the hostile ones'
-        // legitimate prefixes, never data at a rewritten location.
+        // legitimate paths, never data at a rewritten location.
         for p in listing(&out) {
             assert!(
-                ["-ok", "a", "a/", "a/b", "y", "z"].contains(&p.as_str()),
+                ["-ok", "a", "a/", "a/f", "y", "z"].contains(&p.as_str()),
                 "{name}: {p}"
             );
         }
@@ -409,6 +489,7 @@ fn extract_and_symlinked_output_paths() {
     symlink(&real, &link).unwrap();
     let err = extract(&a, &link).expect_err("symlinked out_dir");
     assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    assert!(err.to_string().contains("symbolic link"), "{err}");
     assert!(listing(&real).is_empty());
     assert!(
         fs::symlink_metadata(&link)
@@ -457,7 +538,6 @@ fn with_mode<T>(path: &Path, mode: u32, f: impl FnOnce() -> T) -> Option<T> {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "library bug: pack_dir's File::open/read_dir errors do not name the path (see report)"]
 fn pack_dir_unreadable_source_is_named() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
@@ -725,8 +805,10 @@ fn racing_writers_never_clobber() {
         a.verify().unwrap();
         let mut e = a.entries();
         let mut got = Model::new();
-        while let Some((p, d, _)) = e.next().unwrap() {
-            got.insert(p.to_owned(), d.to_vec());
+        while let Some(entry) = e.next().unwrap() {
+            if let Entry::File { path, data, .. } = entry {
+                got.insert(path.to_owned(), data.to_vec());
+            }
         }
         assert_eq!(got, models[winners[0]], "round {round}");
         assert!(leftovers(tmp.path()).is_empty());
@@ -785,8 +867,10 @@ fn over_4gib_file_uses_64_bit_offsets() {
     assert_eq!(a.get("b/small").unwrap(), Some(&b"after the big one"[..]));
     let mut e = a.entries();
     let mut offsets = Vec::new();
-    while let Some((_, _, ext)) = e.next().unwrap() {
-        offsets.push(ext.offset);
+    while let Some(entry) = e.next().unwrap() {
+        if let Entry::File { extent, .. } = entry {
+            offsets.push(extent.offset);
+        }
     }
     assert!(offsets[1] > u64::from(u32::MAX), "{offsets:?}");
     assert_eq!(
@@ -825,16 +909,16 @@ fn over_4gib_file_uses_64_bit_offsets() {
 }
 
 #[test]
-fn path_of_4096_bytes_end_to_end_and_4097_rejected() {
+fn path_of_4095_bytes_end_to_end_and_4096_rejected() {
     // Components of 200 bytes stay under common NAME_MAX limits (255).
     let mut parent = String::from("top");
-    while parent.len() + 201 < 4096 - 50 {
+    while parent.len() + 201 < 4095 - 50 {
         parent.push('/');
         parent.push_str(&"c".repeat(200));
     }
-    let name = "f".repeat(4096 - parent.len() - 1);
+    let name = "f".repeat(4095 - parent.len() - 1);
     let long = format!("{parent}/{name}");
-    assert_eq!(long.len(), 4096);
+    assert_eq!(long.len(), 4095);
     let sibling = format!("{parent}/a");
 
     let tmp = tempfile::tempdir().unwrap();
@@ -884,7 +968,11 @@ fn directories_on_exact_block_boundaries() {
         // closes it exactly after the directory's last entry (extents are fixed-size).
         let mut t = TableBuilder::new();
         for k in &d_keys {
-            t.push(k.as_bytes(), Extent::default()).unwrap();
+            t.push(
+                &entry_key(Kind::File, k.as_bytes(), false),
+                Extent::default(),
+            )
+            .unwrap();
         }
         let block_size = t.encoded_len();
         // A single preceding entry long enough to fill a block on its own.
@@ -904,13 +992,18 @@ fn directories_on_exact_block_boundaries() {
             let bytes = fs::read(&dst).unwrap();
             let keys = root_keys(&bytes);
             if bs == block_size {
+                // The directory entries `a`, `d`, `e` follow in the last block.
                 assert_eq!(
                     keys,
-                    [pre.as_bytes(), b"d/f00", b"e/y"],
+                    [
+                        entry_key(Kind::File, pre.as_bytes(), false),
+                        b"d/\0f00".to_vec(),
+                        b"e/\0y".to_vec()
+                    ],
                     "n={n}: block boundaries not on the directory"
                 );
             } else {
-                assert_eq!(keys.len(), model.len());
+                assert_eq!(keys.len(), model.len() + 3);
             }
             let a = Archive::open(&dst).unwrap();
             a.verify().unwrap();
@@ -949,9 +1042,9 @@ fn largest_block_size_is_readable_and_one_more_is_rejected() {
     }
     assert!(leftovers(tmp.path()).is_empty());
 
-    // 4096-byte keys that differ in their first bytes defeat front coding, so the
-    // first block grows right up to the limit.
-    let key = |i: u32| format!("{i:05}{}", "x".repeat(4091));
+    // 4095-byte paths (4096-byte keys) that differ in their first bytes defeat front
+    // coding, so the first block grows right up to the limit.
+    let key = |i: u32| format!("{i:05}{}", "x".repeat(4090));
     let n = 4200;
     let mut w = ArchiveWriter::create(&dst, opts(MAX_BS)).unwrap();
     for i in 0..n {

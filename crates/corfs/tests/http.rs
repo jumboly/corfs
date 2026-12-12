@@ -205,7 +205,9 @@ fn remote_err(r: corfs::Result<Vec<u8>>) -> String {
 fn serves_exact_ranges_and_sends_if_match() {
     let srv = Server::start(data(1000), Some("\"v1\""));
     let s = srv.source();
+    assert_eq!(s.total_len(), None, "unknown before the first response");
     assert_eq!(s.read_range(0, 64).unwrap(), data(1000)[..64]);
+    assert_eq!(s.total_len(), Some(1000), "from Content-Range");
     assert_eq!(s.read_range(990, 10).unwrap(), data(1000)[990..]);
     assert_eq!(s.read_range(5, 0).unwrap(), Vec::<u8>::new());
     let log = srv.take_log();
@@ -347,6 +349,14 @@ fn remote_archive_over_http() {
         assert_eq!(a.get(p).unwrap().as_ref(), Some(d), "{p}");
     }
     assert_eq!(a.read_dir("d1").unwrap().len(), 10);
+    // An object whose length disagrees with its header is refused at open.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(0);
+    let longer = Server::start(bytes, None);
+    let err = RemoteArchive::open(longer.source(), RemoteOptions::default())
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("archive length"), "{err}");
     // Replacing the object mid-session is reported, not mixed in.
     srv.set(|st| st.etag = Some("\"b\"".into()));
     assert!(matches!(a.get("d2/f29"), Err(Error::Remote(_))));

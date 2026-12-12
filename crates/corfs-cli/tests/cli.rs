@@ -35,6 +35,7 @@ fn tree(root: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, d).unwrap();
     }
+    fs::create_dir(root.join("empty")).unwrap();
 }
 
 #[test]
@@ -53,6 +54,7 @@ fn pack_info_list_cat_verify_extract() {
         &"64",
     ]));
     assert!(s.contains("files:         5"), "{s}");
+    assert!(s.contains("dirs:          4"), "{s}");
     assert!(s.contains("deduped files: 1"), "{s}");
 
     let s = ok(corfs(&[&"info", &ar]));
@@ -62,12 +64,17 @@ fn pack_info_list_cat_verify_extract() {
         fs::metadata(&ar).unwrap().len()
     )));
 
+    // Key order: a directory's files, then its subtrees.
     assert_eq!(
         ok(corfs(&[&"list", &ar])),
-        "a.txt\nd/sub/z\nd/x\nd/y\n日本/語\n"
+        "a.txt\nd/x\nd/y\nd/sub/z\n日本/語\n"
     );
-    assert_eq!(ok(corfs(&[&"list", &ar, &"d"])), "sub/\nx\ny\n");
-    assert_eq!(ok(corfs(&[&"list", &ar, &""])), "a.txt\nd/\n日本/\n");
+    assert_eq!(ok(corfs(&[&"list", &ar, &"d"])), "x\ny\nsub/\n");
+    assert_eq!(ok(corfs(&[&"list", &ar, &"empty"])), "");
+    assert_eq!(
+        ok(corfs(&[&"list", &ar, &""])),
+        "a.txt\nd/\nempty/\n日本/\n"
+    );
     fail(corfs(&[&"list", &ar, &"nope"]));
 
     assert_eq!(ok(corfs(&[&"cat", &ar, &"a.txt"])), "hello\n");
@@ -79,6 +86,7 @@ fn pack_info_list_cat_verify_extract() {
     ok(corfs(&[&"extract", &ar, &out]));
     assert_eq!(fs::read_to_string(out.join("d/sub/z")).unwrap(), "zzz");
     assert_eq!(fs::read_to_string(out.join("日本/語")).unwrap(), "jp");
+    assert!(out.join("empty").is_dir());
     fail(corfs(&[&"extract", &ar, &out])); // now non-empty
 
     fail(corfs(&[&"pack", &src, &ar])); // destination exists
@@ -178,12 +186,12 @@ fn info_list_cat_over_http() {
     let url = serve(fs::read(&ar).unwrap());
 
     assert_eq!(ok(corfs(&[&"info", &url])), ok(corfs(&[&"info", &ar])));
+    assert_eq!(ok(corfs(&[&"list", &url])), ok(corfs(&[&"list", &ar])));
+    assert_eq!(ok(corfs(&[&"list", &url, &"d"])), "x\ny\nsub/\n");
     assert_eq!(
-        ok(corfs(&[&"list", &url])),
-        "a.txt\nd/sub/z\nd/x\nd/y\n日本/語\n"
+        ok(corfs(&[&"list", &url, &""])),
+        "a.txt\nd/\nempty/\n日本/\n"
     );
-    assert_eq!(ok(corfs(&[&"list", &url, &"d"])), "sub/\nx\ny\n");
-    assert_eq!(ok(corfs(&[&"list", &url, &""])), "a.txt\nd/\n日本/\n");
     fail(corfs(&[&"list", &url, &"nope"]));
     assert_eq!(ok(corfs(&[&"cat", &url, &"a.txt"])), "hello\n");
     assert!(fail(corfs(&[&"cat", &url, &"missing"])).contains("missing"));
@@ -328,7 +336,6 @@ fn user_errors_are_one_line_messages() {
 /// An I/O error should say which path it is about; a bare "No such file or directory"
 /// leaves the user guessing between the archive, the source and the destination.
 #[test]
-#[ignore = "bug: Archive::open/pack_dir/ArchiveWriter::create return bare io::Errors without the path (see report)"]
 fn io_errors_name_the_path() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
@@ -350,4 +357,36 @@ fn io_errors_name_the_path() {
         "pack into missing directory",
     );
     assert!(err.contains("nodir"), "{err}");
+}
+
+#[test]
+fn ignore_case_pack_and_info() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("Map/Osaka")).unwrap();
+    fs::write(src.join("Map/Osaka/ROADS.SHP"), "shp").unwrap();
+    let ar = tmp.path().join("f.corfs");
+    ok(corfs(&[&"pack", &src, &ar, &"--ignore-case"]));
+    assert!(ok(corfs(&[&"info", &ar])).contains("case:          insensitive"));
+    assert_eq!(ok(corfs(&[&"cat", &ar, &"MAP/osaka/roads.shp"])), "shp");
+    // Names keep their spelling.
+    assert_eq!(ok(corfs(&[&"list", &ar, &"MAP"])), "Osaka/\n");
+    assert_eq!(ok(corfs(&[&"list", &ar])), "Map/Osaka/ROADS.SHP\n");
+    let url = serve(fs::read(&ar).unwrap());
+    assert_eq!(ok(corfs(&[&"list", &url])), "Map/Osaka/ROADS.SHP\n");
+    assert_eq!(ok(corfs(&[&"cat", &url, &"map/OSAKA/roads.shp"])), "shp");
+    let out = tmp.path().join("out");
+    ok(corfs(&[&"extract", &ar, &out]));
+    let names: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["Map"]);
+    let plain = tmp.path().join("p.corfs");
+    ok(corfs(&[&"pack", &src, &plain]));
+    assert!(ok(corfs(&[&"info", &plain])).contains("case:          sensitive"));
+    fails_cleanly(
+        corfs(&[&"cat", &plain, &"map/osaka/roads.shp"]),
+        "cat folded",
+    );
 }

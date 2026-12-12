@@ -2,7 +2,7 @@
 
 use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Error, Metadata, Result, WriteOptions};
-use corfs_core::{Header, Table};
+use corfs_core::{Header, Kind, Table, decode_key, entry_key};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +18,8 @@ struct Mem {
     delay: Duration,
     /// Breaks the `RangeSource` contract by returning one byte too many.
     overlong: bool,
+    /// What `total_len` reports.
+    total: Option<u64>,
     /// When set, about one request in four fails (pseudo-randomly) and requests
     /// yield the CPU first, so that loads and evictions interleave.
     flaky: AtomicBool,
@@ -49,6 +51,10 @@ impl RangeSource for Src {
             .get(r)
             .map(<[u8]>::to_vec)
             .ok_or_else(|| Error::Remote("out of range".into()))
+    }
+
+    fn total_len(&self) -> Option<u64> {
+        self.0.total
     }
 }
 
@@ -90,22 +96,29 @@ struct Fixture {
     model: Model,
     header: Header,
     /// `(first key, offset, length)` of every index block.
-    blocks: Vec<(String, u64, u64)>,
+    blocks: Vec<(Vec<u8>, u64, u64)>,
+}
+
+/// Writes `model` in the writer's order (entry-key order, spec §6.2).
+fn write(path: &std::path::Path, block_size: usize, model: &Model) {
+    let opts = WriteOptions {
+        block_size,
+        ..Default::default()
+    };
+    let mut w = ArchiveWriter::create(path, opts).unwrap();
+    let mut files: Vec<_> = model.iter().collect();
+    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
+    for (p, d) in files {
+        w.add(p, &mut d.as_slice()).unwrap();
+    }
+    w.finish().unwrap();
 }
 
 fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.corfs");
     let model = model();
-    let opts = WriteOptions {
-        block_size: 64,
-        ..Default::default()
-    };
-    let mut w = ArchiveWriter::create(&path, opts).unwrap();
-    for (p, d) in &model {
-        w.add(p, &mut d.as_slice()).unwrap();
-    }
-    w.finish().unwrap();
+    write(&path, 64, &model);
     let bytes = std::fs::read(&path).unwrap();
     let header = Header::parse(&bytes).unwrap();
     let r = &header.root;
@@ -113,7 +126,7 @@ fn fixture() -> Fixture {
     let mut blocks = Vec::new();
     let mut c = root.cursor(0).unwrap();
     while let Some((k, e)) = c.next().unwrap() {
-        blocks.push((String::from_utf8(k.to_vec()).unwrap(), e.offset, e.length));
+        blocks.push((k.to_vec(), e.offset, e.length));
     }
     assert!(blocks.len() >= 10, "want many small blocks");
     Fixture {
@@ -127,11 +140,10 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// The block holding file `path`.
     fn block_of(&self, path: &str) -> usize {
-        self.blocks
-            .iter()
-            .rposition(|(k, ..)| k.as_str() <= path)
-            .unwrap()
+        let key = entry_key(Kind::File, path.as_bytes(), false);
+        self.blocks.iter().rposition(|(k, ..)| *k <= key).unwrap()
     }
 
     fn block_requests(&self, log: &[(u64, u64)], b: usize) -> usize {
@@ -277,6 +289,20 @@ fn request_counts() {
     );
 }
 
+/// Looks up block `b`'s first key, which touches just that block (no data request):
+/// `metadata` for a directory entry, `open_file` for a file. Returns its fetch count.
+fn touch_with(a: &RemoteArchive, src: &Src, f: &Fixture, b: usize) -> usize {
+    src.take_log();
+    let d = decode_key(&f.blocks[b].0, false).unwrap();
+    let kind = d.kind;
+    let path = String::from_utf8([d.parent, d.name].concat()).unwrap();
+    match kind {
+        Kind::Dir => assert_eq!(a.metadata(&path).unwrap(), Some(Metadata::Dir)),
+        Kind::File => assert!(a.open_file(&path).unwrap().is_some()),
+    }
+    f.block_requests(&src.take_log(), b)
+}
+
 #[test]
 fn cache_is_bounded_lru() {
     let f = fixture();
@@ -294,12 +320,7 @@ fn cache_is_bounded_lru() {
         },
     )
     .unwrap();
-    // `metadata` of a block's first key touches just that block (no data request).
-    let touch = |b: usize| {
-        src.take_log();
-        a.metadata(&f.blocks[b].0).unwrap().unwrap();
-        f.block_requests(&src.take_log(), b)
-    };
+    let touch = |b: usize| touch_with(&a, &src, &f, b);
     assert_eq!(touch(x), 1);
     assert_eq!(touch(y), 1);
     assert_eq!(touch(x), 0);
@@ -320,9 +341,7 @@ fn cache_is_bounded_lru() {
     )
     .unwrap();
     for _ in 0..3 {
-        src.take_log();
-        a.metadata(&f.blocks[x].0).unwrap().unwrap();
-        assert_eq!(f.block_requests(&src.take_log(), x), 1);
+        assert_eq!(touch_with(&a, &src, &f, x), 1);
     }
 }
 
@@ -596,4 +615,82 @@ fn stress_tiny_cache_with_random_failures() {
     }
     // Both outcomes must actually have happened for the test to mean anything.
     assert!(ok > 1000 && err > 100, "ok {ok}, err {err}");
+}
+
+/// Listing a directory reads only the blocks that hold its listing: its subdirectories'
+/// subtrees lie between its files and its directory entries and are never fetched.
+#[test]
+fn read_dir_fetches_only_the_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.corfs");
+    let subdirs = 300;
+    let mut model = Model::new();
+    for i in 0..subdirs {
+        for j in 0..50 {
+            model.insert(format!("p/s{i:03}/f{j:02}"), vec![]);
+        }
+    }
+    model.insert("p/top".into(), b"t".to_vec());
+    // ~25 bytes per entry: one subdirectory's 50 files span more than a block, while
+    // a block holds ~35 directory entries.
+    write(&path, 1024, &model);
+    let bytes = std::fs::read(&path).unwrap();
+    let src = Src::new(bytes);
+    let a = open(&src);
+    src.take_log();
+    let list = a.read_dir("p").unwrap();
+    assert_eq!(list.len(), subdirs + 1);
+    assert_eq!(list[0].name, "top");
+    let fetched = src.take_log().len();
+    // The 301 entries need ~10 blocks; one extra each for the two scans' start blocks.
+    assert!(
+        fetched <= 14,
+        "read_dir fetched {fetched} blocks for {subdirs} subdirectories"
+    );
+    assert!(a.block_count() > subdirs, "{} blocks", a.block_count());
+    eprintln!(
+        "read_dir of {subdirs} subdirectories: {fetched} of {} blocks",
+        a.block_count()
+    );
+    // Paging with `after` continues from the given entry.
+    let mut names = Vec::new();
+    let flow = a.for_each_dir_entry("p", Some(("s149", Metadata::Dir)), |n, _| {
+        names.push(n.to_owned());
+        if names.len() == 2 {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    assert!(flow.unwrap().is_break());
+    assert_eq!(names, ["s150", "s151"]);
+    // After a file, the rest of the files come first, then every directory.
+    let mut n = 0;
+    let flow = a.for_each_dir_entry("p", Some(("top", Metadata::File { len: 0 })), |_, m| {
+        assert_eq!(m, Metadata::Dir);
+        n += 1;
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    assert!(flow.unwrap().is_continue());
+    assert_eq!(n, subdirs);
+}
+
+#[test]
+fn open_rejects_a_length_mismatch_with_the_source() {
+    let f = fixture();
+    let n = f.bytes.len() as u64;
+    for (total, ok) in [
+        (None, true),
+        (Some(n), true),
+        (Some(n + 1), false),
+        (Some(n - 1), false),
+    ] {
+        let src = Src(Arc::new(Mem {
+            data: f.bytes.clone(),
+            total,
+            ..Default::default()
+        }));
+        let r = RemoteArchive::open(src, RemoteOptions::default());
+        assert_eq!(r.is_ok(), ok, "{total:?}");
+    }
 }
