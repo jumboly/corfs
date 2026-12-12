@@ -1,28 +1,42 @@
-//! CORFS viewer, stages 1 and 2a (read-only browsing). The logic lives in plain modules that are
-//! tested without a window; this file and `commands` are the thin Tauri glue.
+//! CORFS viewer, stages 1, 2a (browsing) and 2b (pack / verify / extract and search as
+//! background tasks). The logic lives in plain modules that are tested without a window;
+//! this file and `commands` are the thin Tauri glue.
 
 mod commands;
 mod error;
+mod extracting;
 mod gdal;
+mod jobs;
 mod listing;
 mod natural;
+mod picks;
 mod preview;
 mod protocol;
 mod recent;
 mod registry;
+mod search;
 mod selftest;
 mod settings;
 mod sorted;
+mod tasks;
 #[cfg(test)]
 mod testutil;
 
 use registry::Registry;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::Manager;
+
+/// How long quitting waits for running tasks to stop and clean up (a pack removes its
+/// temporary files, an extract the folder it created). Cancellation is checked at every
+/// entry and MiB, so this is only reached when the disk itself hangs.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 pub struct Shared {
     registry: Registry,
+    tasks: tasks::Tasks,
+    picks: picks::Picks,
     /// The archive named on the command line, handed to the UI once.
     startup: Mutex<Option<String>>,
 }
@@ -42,6 +56,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Shared {
             registry: Registry::default(),
+            tasks: tasks::Tasks::default(),
+            picks: picks::Picks::default(),
             startup: Mutex::new(startup.clone()),
         })
         .register_asynchronous_uri_scheme_protocol(protocol::SCHEME, move |ctx, req, responder| {
@@ -63,6 +79,13 @@ pub fn run() {
                 responder.respond(res);
             });
         })
+        // Dropped paths are recorded here, on the Rust side, so that a dropped folder can
+        // become a pack source without the WebView naming an arbitrary path.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                window.state::<Shared>().picks.note_dropped(paths.clone());
+            }
+        })
         .on_page_load(move |webview, payload| {
             if self_test && payload.event() == tauri::webview::PageLoadEvent::Finished {
                 selftest::start(webview, startup.as_deref());
@@ -82,8 +105,25 @@ pub fn run() {
             commands::startup_path,
             commands::settings_load,
             commands::settings_save,
+            commands::pick_folder,
+            commands::pick_pack_dest,
+            commands::claim_dropped_folder,
+            commands::start_pack,
+            commands::start_verify,
+            commands::start_extract,
+            commands::start_search,
+            commands::cancel_task,
             selftest::self_test_report,
+            selftest::self_test_pick,
+            selftest::self_test_slow_verify,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the CORFS viewer");
+        .build(tauri::generate_context!())
+        .expect("error while building the CORFS viewer")
+        .run(|app, event| {
+            // Quitting (or closing the only window) with a task running: cancel it and
+            // wait, so that nothing half-written stays behind.
+            if let tauri::RunEvent::Exit = event {
+                app.state::<Shared>().tasks.shutdown(EXIT_WAIT);
+            }
+        });
 }

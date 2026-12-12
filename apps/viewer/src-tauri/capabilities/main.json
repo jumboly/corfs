@@ -19,6 +19,16 @@
     "allow-startup-path",
     "allow-settings-load",
     "allow-settings-save",
-    "allow-self-test-report"
+    "allow-pick-folder",
+    "allow-pick-pack-dest",
+    "allow-claim-dropped-folder",
+    "allow-start-pack",
+    "allow-start-verify",
+    "allow-start-extract",
+    "allow-start-search",
+    "allow-cancel-task",
+    "allow-self-test-report",
+    "allow-self-test-pick",
+    "allow-self-test-slow-verify"
   ]
 }

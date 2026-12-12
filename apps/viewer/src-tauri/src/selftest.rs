@@ -281,6 +281,51 @@ pub fn self_test_report(app: AppHandle, report: String) -> AppResult<()> {
     Ok(())
 }
 
+fn only_in_self_test() -> AppResult<()> {
+    if requested() {
+        Ok(())
+    } else {
+        Err(AppError::new(ErrorKind::NotFound, "not in self-test mode"))
+    }
+}
+
+/// Test-only stand-in for a native dialog: issues a token for `path` as if the user had
+/// chosen it, so the real task commands can be driven without a person. Refused unless
+/// the process runs in self-test mode (an environment variable the WebView cannot set).
+#[tauri::command]
+pub async fn self_test_pick(
+    shared: tauri::State<'_, Shared>,
+    role: crate::picks::Role,
+    path: String,
+) -> AppResult<crate::picks::Picked> {
+    only_in_self_test()?;
+    Ok(shared.picks.issue(role, std::path::PathBuf::from(path)))
+}
+
+/// Test-only: a verify that sleeps between progress reports, so that the self-test can
+/// cancel a real library operation part way, however fast the machine is.
+#[tauri::command]
+pub async fn self_test_slow_verify(
+    app: AppHandle,
+    shared: tauri::State<'_, Shared>,
+    id: crate::registry::ArchiveId,
+) -> AppResult<crate::tasks::TaskId> {
+    only_in_self_test()?;
+    let a = shared.registry.get(id)?.archive.clone();
+    shared.tasks.start(
+        crate::tasks::TaskKind::Verify,
+        Some(id),
+        crate::commands::sink(&app),
+        Box::new(move |ctx| {
+            a.verify_with_progress(|p| {
+                std::thread::sleep(Duration::from_millis(20));
+                ctx.progress(p)
+            })?;
+            Ok(serde_json::json!({ "files": a.file_count() }))
+        }),
+    )
+}
+
 /// What the WebView actually sends, for the record.
 pub fn log_request(req: &Request<Vec<u8>>, res: &Response<Vec<u8>>) {
     let h = |n: &str| {

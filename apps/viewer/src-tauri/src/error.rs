@@ -16,8 +16,12 @@ pub enum ErrorKind {
     Changed,
     UnknownArchive,
     /// A long operation was stopped by the user (`corfs::Error::is_cancelled`). Not a
-    /// failure to report as one; the stage 2b tools use it.
+    /// failure to report as one.
     Cancelled,
+    /// A task of the same kind is already running (`tasks` module: one at a time).
+    Busy,
+    /// The destination already exists; nothing is overwritten.
+    Exists,
     Io,
     /// A bug (e.g. a caught panic). Reported instead of taking the app down.
     Internal,
