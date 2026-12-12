@@ -2,6 +2,7 @@
 //!
 //! Every number is printed as `key=value` lines so the shell transcript is the record.
 
+use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Dedup, Entry, Metadata, WriteOptions};
 use std::fs;
 use std::io::{Read, Write};
@@ -156,6 +157,18 @@ fn blank_variant(z: u32, x: u64, y: u64) -> Option<usize> {
     (h % 100 < 25).then_some(((h >> 32) % 3) as usize)
 }
 
+/// MIXED=1 spells every name with upper case (`Tiles/Z{z}/X{x}/{y}.PNG`, same contents):
+/// the default tree is all lower case, so in a case-insensitive archive no spelling is
+/// stored and its cost would stay invisible.
+fn mixed() -> bool {
+    std::env::var("MIXED").is_ok_and(|v| v == "1")
+}
+
+/// CI=1 builds case-insensitive archives (spec §6.4).
+fn case_insensitive() -> bool {
+    std::env::var("CI").is_ok_and(|v| v == "1")
+}
+
 fn generate(out: &Path) {
     let blanks: Vec<Vec<u8>> = [(1, 120usize), (2, 340), (3, 910)]
         .iter()
@@ -172,7 +185,11 @@ fn generate(out: &Path) {
     for z in 0..=zmax() {
         let n = 1u64 << z;
         for x in 0..n {
-            let dir = out.join(format!("tiles/{z}/{x}"));
+            let dir = out.join(if mixed() {
+                format!("Tiles/Z{z}/X{x}")
+            } else {
+                format!("tiles/{z}/{x}")
+            });
             fs::create_dir_all(&dir).unwrap();
             for y in 0..n {
                 let g = Instant::now();
@@ -191,7 +208,8 @@ fn generate(out: &Path) {
                     }
                 };
                 gen_time += g.elapsed();
-                fs::write(dir.join(format!("{y}.png")), data).unwrap();
+                let ext = if mixed() { "PNG" } else { "png" };
+                fs::write(dir.join(format!("{y}.{ext}")), data).unwrap();
                 files += 1;
                 bytes += data.len() as u64;
             }
@@ -219,15 +237,18 @@ fn pack(src: &Path, dst: &Path, dedup: &str) {
         dst,
         WriteOptions {
             dedup,
+            case_insensitive: case_insensitive(),
             ..Default::default()
         },
     )
     .unwrap();
     let d = t.elapsed();
     println!(
-        "pack {dedup:?}: time_s={} files={} data_bytes={} deduped_files={} deduped_bytes={} index_bytes={} archive_bytes={} index_bytes_per_file={:.2} maxrss_MB={:.1}",
+        "pack {dedup:?} ci={}: time_s={} files={} dirs={} data_bytes={} deduped_files={} deduped_bytes={} index_bytes={} archive_bytes={} index_bytes_per_file={:.2} maxrss_MB={:.1}",
+        case_insensitive(),
         secs(d),
         s.files,
+        s.dirs,
         s.data_bytes,
         s.deduped_files,
         s.deduped_bytes,
@@ -386,10 +407,9 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
     }
     let scan_rounds = if hot.is_some() { 0 } else { 3 };
     let full: Vec<PathBuf> = paths.iter().map(|p| tree.join(p)).collect();
-    let missing: Vec<String> = seq
-        .iter()
-        .map(|&i| paths[i].replace(".png", ".webp"))
-        .collect();
+    let missing: Vec<String> = seq.iter().map(|&i| missing_path(&paths[i])).collect();
+    // Every ASCII letter's case flipped: a hit only in a case-insensitive archive.
+    let swapped: Vec<String> = seq.iter().map(|&i| swap_case(&paths[i])).collect();
     let dirs: Vec<String> = seq
         .iter()
         .map(|&i| paths[i].rsplit_once('/').unwrap().0.to_owned())
@@ -456,7 +476,13 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                 report_faults("faults", f0);
             }
             // 4. Thread scaling; every thread count does the same total number of reads.
-            for threads in [1usize, 2, 4, 6] {
+            // MT=0 skips it when the plain tree is only a same-session reference.
+            let mt: &[usize] = if std::env::var("MT").is_ok_and(|v| v == "0") {
+                &[]
+            } else {
+                &[1, 2, 4, 6]
+            };
+            for &threads in mt {
                 let t = Instant::now();
                 let bytes: u64 = std::thread::scope(|s| {
                     let hs: Vec<_> = seq
@@ -610,6 +636,30 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                     t.elapsed(),
                 );
                 let t = Instant::now();
+                let mut hits = 0usize;
+                for p in &swapped {
+                    hits += a.get(p).unwrap().is_some() as usize;
+                }
+                report_rate(
+                    &format!("lookup corfs get swapped-case (hits={hits}) round{round}"),
+                    reads,
+                    0,
+                    t.elapsed(),
+                );
+                let t = Instant::now();
+                for &i in &seq {
+                    assert!(matches!(
+                        a.metadata(&paths[i]).unwrap(),
+                        Some(Metadata::File { .. })
+                    ));
+                }
+                report_rate(
+                    &format!("lookup corfs metadata file round{round}"),
+                    reads,
+                    0,
+                    t.elapsed(),
+                );
+                let t = Instant::now();
                 for p in &dirs {
                     assert_eq!(a.metadata(p).unwrap(), Some(Metadata::Dir));
                 }
@@ -666,13 +716,24 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
         }
         "dirs" => {
             // 7. Listings touch only the CORFS index and the plain tree's directories.
+            // Names come from the archive so the mixed-case tree works too.
             let zm = zmax();
-            let x = 1u64 << (zm - 1);
-            for (dir, reps) in [
-                ("tiles".to_string(), 20),
-                (format!("tiles/{zm}"), 200),
-                (format!("tiles/{zm}/{x}"), 200),
-            ] {
+            let top = a.read_dir("").unwrap()[0].name.clone();
+            let pick = |dir: &str, want: u64| {
+                let name = a
+                    .read_dir(dir)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.name)
+                    .find(|n| {
+                        n.trim_start_matches(|c: char| !c.is_ascii_digit()) == want.to_string()
+                    })
+                    .unwrap();
+                format!("{dir}/{name}")
+            };
+            let zdir = pick(&top, zm as u64);
+            let xdir = pick(&zdir, 1u64 << (zm - 1));
+            for (dir, reps) in [(top.clone(), 20), (zdir, 200), (xdir, 200)] {
                 let full = tree.join(&dir);
                 for round in 1..=2 {
                     let t = Instant::now();
@@ -714,6 +775,49 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
         _ => panic!("only: plain|corfs|zip|dirs"),
     }
     println!("read_bench {only} maxrss_MB={:.1}", maxrss() as f64 / 1e6);
+}
+
+/// The path with its extension replaced by `.webp`: absent, and in the same directory.
+fn missing_path(p: &str) -> String {
+    let dot = p.rfind('.').unwrap();
+    format!("{}.webp", &p[..dot])
+}
+
+fn swap_case(p: &str) -> String {
+    p.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// `verify` twice in one process: the first pass also pulls the archive into the page
+/// cache, the second is the warm number.
+fn verify_bench(path: &Path) {
+    let a = Archive::open(path).unwrap();
+    for round in 1..=2 {
+        let f0 = faults();
+        let t = Instant::now();
+        a.verify().unwrap();
+        println!("verify round{round}: time_s={}", secs(t.elapsed()));
+        report_faults("faults", f0);
+    }
+    println!("verify maxrss_MB={:.1}", maxrss() as f64 / 1e6);
+}
+
+fn extract_bench(path: &Path, out: &Path) {
+    let a = Archive::open(path).unwrap();
+    let t = Instant::now();
+    let n = corfs::extract(&a, out).unwrap();
+    println!(
+        "extract: files={n} time_s={} maxrss_MB={:.1}",
+        secs(t.elapsed()),
+        maxrss() as f64 / 1e6
+    );
 }
 
 // ---------- Part B: index at scale ----------
@@ -828,17 +932,36 @@ fn b_gen(n: u64) {
 
 fn b_build(n: u64, dst: &Path) {
     let t = Instant::now();
-    let mut w = ArchiveWriter::create(dst, WriteOptions::default()).unwrap();
-    gen_paths(n, &mut |p| w.add(p, &mut std::io::empty()).unwrap());
+    let opts = WriteOptions {
+        case_insensitive: case_insensitive(),
+        ..Default::default()
+    };
+    let mut w = ArchiveWriter::create(dst, opts).unwrap();
+    // FLAT=1 puts all n files in one directory: the writer keeps the names of the open
+    // directories' files, so this isolates how builder memory grows with one listing.
+    let flat = std::env::var("FLAT").is_ok_and(|v| v == "1");
+    if flat {
+        let mut buf = String::with_capacity(32);
+        for i in 0..n {
+            use std::fmt::Write;
+            buf.clear();
+            write!(buf, "flat/{i:010}.png").unwrap();
+            w.add(&buf, &mut std::io::empty()).unwrap();
+        }
+    } else {
+        gen_paths(n, &mut |p| w.add(p, &mut std::io::empty()).unwrap());
+    }
     let s = w.finish().unwrap();
     let d = t.elapsed();
     println!(
-        "b-build: n={n} time_s={} paths_per_s={:.0} archive_bytes={} index_bytes={} index_bytes_per_file={:.2} maxrss_MB={:.1}",
+        "b-build: n={n} flat={flat} ci={} time_s={} paths_per_s={:.0} archive_bytes={} index_bytes={} index_bytes_per_file={:.2} dirs={} maxrss_MB={:.1}",
+        case_insensitive(),
         secs(d),
         n as f64 / d.as_secs_f64(),
         s.archive_bytes,
         s.index_bytes,
         s.index_bytes as f64 / n as f64,
+        s.dirs,
         maxrss() as f64 / 1e6
     );
 }
@@ -874,10 +997,11 @@ fn b_query(path: &Path, lookups: usize) {
     let stride = (n / lookups as u64).max(1);
     let mut keys = Vec::with_capacity(lookups + 1);
     let t = Instant::now();
-    let (mut i, mut kb) = (0u64, 0u64);
+    let (mut i, mut kb, mut ndirs) = (0u64, 0u64, 0u64);
     let mut it = a.entries();
     while let Some(entry) = it.next().unwrap() {
         let Entry::File { path, .. } = entry else {
+            ndirs += 1;
             continue;
         };
         kb += path.len() as u64;
@@ -888,9 +1012,9 @@ fn b_query(path: &Path, lookups: usize) {
     }
     let d = t.elapsed();
     println!(
-        "b-scan entries: n={i} key_bytes={kb} time_s={} ns_per_entry={:.1}",
+        "b-scan entries: files={i} dirs={ndirs} key_bytes={kb} time_s={} ns_per_entry={:.1}",
         secs(d),
-        d.as_secs_f64() * 1e9 / i as f64
+        d.as_secs_f64() * 1e9 / (i + ndirs) as f64
     );
     let mut rng = Rng(7);
     rng.shuffle(&mut keys);
@@ -907,7 +1031,9 @@ fn b_query(path: &Path, lookups: usize) {
             .collect();
         println!("hot keys: distinct={k} (scan above already ran)");
     }
-    let missing: Vec<String> = keys.iter().map(|k| k.replace(".png", ".webp")).collect();
+    let missing: Vec<String> = keys.iter().map(|k| missing_path(k)).collect();
+    let upper: Vec<String> = keys.iter().map(|k| k.to_ascii_uppercase()).collect();
+    let parents: Vec<&str> = keys.iter().map(|k| k.rsplit_once('/').unwrap().0).collect();
     let m = keys.len();
 
     for round in 1..=2 {
@@ -927,6 +1053,27 @@ fn b_query(path: &Path, lookups: usize) {
         }
         report_rate(
             &format!("b-get miss threads=1 round{round}"),
+            m,
+            0,
+            t.elapsed(),
+        );
+        let t = Instant::now();
+        let mut hits = 0usize;
+        for k in &upper {
+            hits += a.get(k).unwrap().is_some() as usize;
+        }
+        report_rate(
+            &format!("b-get upper-case (hits={hits}) threads=1 round{round}"),
+            m,
+            0,
+            t.elapsed(),
+        );
+        let t = Instant::now();
+        for p in &parents {
+            assert_eq!(a.metadata(p).unwrap(), Some(Metadata::Dir));
+        }
+        report_rate(
+            &format!("b-metadata dir threads=1 round{round}"),
             m,
             0,
             t.elapsed(),
@@ -968,18 +1115,205 @@ fn b_query(path: &Path, lookups: usize) {
         let t = Instant::now();
         let e = a.read_dir(&dir).unwrap().len();
         let d1 = t.elapsed();
-        let t = Instant::now();
-        a.read_dir(&dir).unwrap();
+        let mut v: Vec<f64> = (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                std::hint::black_box(a.read_dir(&dir).unwrap());
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        let second = v[0];
+        v.sort_by(f64::total_cmp);
         println!(
-            "b-read_dir {dir:?}: entries={e} first_ms={:.3} second_ms={:.3}",
+            "b-read_dir {dir:?}: entries={e} first_ms={:.3} second_ms={second:.3} repeat5_min_ms={:.3} repeat5_median_ms={:.3}",
             d1.as_secs_f64() * 1e3,
-            t.elapsed().as_secs_f64() * 1e3
+            v[0],
+            v[2]
         );
     }
     let t = Instant::now();
     a.verify().unwrap();
     println!("b-verify: time_s={}", secs(t.elapsed()));
     println!("b-query maxrss_MB={:.1}", maxrss() as f64 / 1e6);
+}
+
+/// A local file as a [`RangeSource`] that counts requests and bytes, so the requests a
+/// remote reader would send are measured rather than estimated.
+struct CountingFile {
+    file: fs::File,
+    len: u64,
+    reqs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl RangeSource for CountingFile {
+    fn read_range(&self, offset: u64, len: u64) -> corfs::Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::Ordering::Relaxed;
+        self.reqs.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(len, Relaxed);
+        let mut buf = vec![0; len as usize];
+        self.file.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+
+    fn total_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
+/// Requests and bytes for `open`, then for each operation on a freshly opened (cold
+/// cache, default options) `RemoteArchive`. Ops: `get:<path>`, `read_dir:<dir>`,
+/// `metadata:<path>`.
+fn b_remote(path: &Path, ops: &[&str]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let reqs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let open = || {
+        let file = fs::File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        RemoteArchive::open(
+            CountingFile {
+                file,
+                len,
+                reqs: reqs.clone(),
+                bytes: bytes.clone(),
+            },
+            RemoteOptions::default(),
+        )
+        .unwrap()
+    };
+    let take = || (reqs.swap(0, Relaxed), bytes.swap(0, Relaxed));
+    let t = Instant::now();
+    let r = open();
+    let d = t.elapsed();
+    let (n, b) = take();
+    println!(
+        "b-remote open: requests={n} bytes={b} time_ms={:.3} blocks={}",
+        d.as_secs_f64() * 1e3,
+        r.block_count()
+    );
+    for op in ops {
+        let r = open();
+        take();
+        let (kind, arg) = op.split_once(':').unwrap();
+        let t = Instant::now();
+        let what = match kind {
+            "get" => format!("len={:?}", r.get(arg).unwrap().map(|v| v.len())),
+            "metadata" => format!("{:?}", r.metadata(arg).unwrap()),
+            "read_dir" => {
+                let v = r.read_dir(arg).unwrap();
+                format!("entries={} first={:?}", v.len(), v.first().map(|e| &e.name))
+            }
+            _ => panic!("op: get|metadata|read_dir"),
+        };
+        let d = t.elapsed();
+        let (n, b) = take();
+        // The same call again on the now warm cache.
+        let t = Instant::now();
+        match kind {
+            "get" => drop(r.get(arg).unwrap()),
+            "metadata" => drop(r.metadata(arg).unwrap()),
+            _ => drop(r.read_dir(arg).unwrap()),
+        }
+        let d2 = t.elapsed();
+        let (n2, b2) = take();
+        println!(
+            "b-remote {kind} {arg:?}: {what} cold_requests={n} cold_bytes={b} cold_ms={:.3} warm_requests={n2} warm_bytes={b2} warm_ms={:.3}",
+            d.as_secs_f64() * 1e3,
+            d2.as_secs_f64() * 1e3
+        );
+    }
+}
+
+/// Splits one local file lookup into its pieces on the same random paths as `read`:
+/// building the search key, the root search, and the block search done two ways
+/// (`find_in_block` = `lower_bound` + a cursor re-decoding the restart interval, as
+/// `Archive::get` does; `Table::get` = one search, as before the entry-key revision).
+fn lookup_anatomy(path: &Path, reads: usize) {
+    use corfs_core::{Kind, Table, find_block, find_in_block, query_key};
+    let a = Archive::open(path).unwrap();
+    let mut paths = Vec::new();
+    let mut it = a.entries();
+    while let Some(entry) = it.next().unwrap() {
+        if let Entry::File { path, .. } = entry {
+            paths.push(path.to_owned());
+        }
+    }
+    let mut rng = Rng(42);
+    let seq: Vec<&str> = (0..reads)
+        .map(|_| paths[rng.below(paths.len() as u64) as usize].as_str())
+        .collect();
+    let ci = a.header().case_insensitive;
+    // The index alone (blocks + root) read into memory: it is all a lookup touches.
+    let bytes = fs::read(path).unwrap();
+    let root = Table::parse(&bytes[a.header().root.offset as usize..]).unwrap();
+    let block = |i: usize| {
+        let e = root.extent(i).unwrap();
+        Table::parse(&bytes[e.offset as usize..(e.offset + e.length) as usize]).unwrap()
+    };
+    let keys: Vec<Vec<u8>> = seq
+        .iter()
+        .map(|p| query_key(Kind::File, p.as_bytes(), ci))
+        .collect();
+    for round in 1..=2 {
+        let t = Instant::now();
+        for p in &seq {
+            std::hint::black_box(query_key(Kind::File, p.as_bytes(), ci));
+        }
+        report_rate(
+            &format!("anatomy query_key round{round}"),
+            reads,
+            0,
+            t.elapsed(),
+        );
+        let t = Instant::now();
+        for q in &keys {
+            std::hint::black_box(find_block(&root, q, ci).unwrap());
+        }
+        report_rate(
+            &format!("anatomy find_block round{round}"),
+            reads,
+            0,
+            t.elapsed(),
+        );
+        let t = Instant::now();
+        let mut hits = 0;
+        for q in &keys {
+            let b = find_block(&root, q, ci).unwrap().unwrap();
+            hits += find_in_block(&block(b), q, ci).unwrap().is_some() as usize;
+        }
+        report_rate(
+            &format!("anatomy find_block+find_in_block (hits={hits}) round{round}"),
+            reads,
+            0,
+            t.elapsed(),
+        );
+        if !ci {
+            let t = Instant::now();
+            let mut hits = 0;
+            for q in &keys {
+                let b = root.floor(q).unwrap().unwrap();
+                hits += block(b).get(q).unwrap().is_some() as usize;
+            }
+            report_rate(
+                &format!("anatomy floor+Table::get (hits={hits}) round{round}"),
+                reads,
+                0,
+                t.elapsed(),
+            );
+        }
+        let t = Instant::now();
+        for p in &seq {
+            std::hint::black_box(a.get(p).unwrap().unwrap().len());
+        }
+        report_rate(
+            &format!("anatomy Archive::get round{round}"),
+            reads,
+            0,
+            t.elapsed(),
+        );
+    }
 }
 
 fn main() {
@@ -995,11 +1329,17 @@ fn main() {
         Some("b-gen") => b_gen(a[2].parse().unwrap()),
         Some("b-build") => b_build(a[2].parse().unwrap(), p(3)),
         Some("b-query") => b_query(p(2), a[3].parse().unwrap()),
+        Some("b-remote") => b_remote(p(2), &a[3..]),
+        Some("verify") => verify_bench(p(2)),
+        Some("lookup-anatomy") => lookup_anatomy(p(2), a[3].parse().unwrap()),
+        Some("extract") => extract_bench(p(2), p(3)),
         _ => {
             eprintln!(
                 "usage: corfs-benchmarks gen <dir> | pack <src> <dst> <none|directory|archive> | zip <src> <dst>\n\
                  | open <corfs|zip|zip-buf> <file> | read <tree> <corfs> <zip> <reads> <plain|corfs|zip|dirs>\n\
-                 | b-gen <n> | b-build <n> <dst> | b-query <file> <lookups>"
+                 | verify <corfs> | extract <corfs> <out> | lookup-anatomy <corfs> <reads>\n\
+                 | b-gen <n> | b-build <n> <dst> | b-query <file> <lookups> | b-remote <file> <op>...\n\
+                 env: ZMAX MIXED=1 CI=1 HOT=k MT=0 HOTKEYS=k FLAT=1"
             );
             std::process::exit(2);
         }
