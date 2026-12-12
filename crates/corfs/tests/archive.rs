@@ -237,6 +237,18 @@ fn round_trip() {
 
     let a = Archive::open(&dst).unwrap();
     assert!(a.block_count() > 100, "{} blocks", a.block_count());
+    // `pack_dir` reserved room for the root after the header, the root went there,
+    // and file data starts after the reservation, which is zeros up to there.
+    let root = a.header().root;
+    assert_eq!(root.offset, 64);
+    let data_start = first_data(&a);
+    assert!(data_start > 64 + root.length, "{data_start}");
+    let bytes = fs::read(&dst).unwrap();
+    assert!(
+        bytes[(64 + root.length) as usize..data_start as usize]
+            .iter()
+            .all(|&b| b == 0)
+    );
     check_archive(&a, &model);
     check_dirs(
         &a,
@@ -292,6 +304,18 @@ fn round_trip() {
     let out = tmp.path().join("extracted");
     assert_eq!(extract(&a, &out).unwrap(), model.len() as u64);
     assert_eq!(read_tree_and_dirs(&out), (model, src_dirs));
+}
+
+/// Where file data starts: the lowest offset of any file.
+fn first_data(a: &Archive) -> u64 {
+    let mut e = a.entries();
+    let mut start = u64::MAX;
+    while let Some(entry) = e.next().unwrap() {
+        if let Entry::File { extent, .. } = entry {
+            start = start.min(extent.offset);
+        }
+    }
+    start
 }
 
 fn read_dir_pairs(a: &Archive, dir: &str) -> Vec<(String, Metadata)> {
@@ -444,25 +468,31 @@ fn dedup_scopes() {
 
 #[test]
 fn dedup_of_last_file_truncates() {
-    // The final file is a duplicate: its bytes are written, then given back.
-    let tmp = tempfile::tempdir().unwrap();
-    let dst = tmp.path().join("x.corfs");
+    // The final file is a duplicate: its bytes are written, then given back. With a
+    // front root the index ends the archive, so it must not keep those bytes either.
     let data = rand_bytes(3, 100_000);
-    let mut w = ArchiveWriter::create(
-        &dst,
-        WriteOptions {
-            dedup: Dedup::Archive,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    w.add("a", &mut data.as_slice()).unwrap();
-    w.add("b", &mut data.as_slice()).unwrap();
-    let s = w.finish().unwrap();
-    assert_eq!(s.archive_bytes, fs::metadata(&dst).unwrap().len());
-    assert!(s.archive_bytes < 101_000);
-    let model: Model = [("a".into(), data.clone()), ("b".into(), data)].into();
-    check_archive(&Archive::open(&dst).unwrap(), &model);
+    for root_reserve in [0, 100] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("x.corfs");
+        let mut w = ArchiveWriter::create(
+            &dst,
+            WriteOptions {
+                dedup: Dedup::Archive,
+                root_reserve,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        w.add("a", &mut data.as_slice()).unwrap();
+        w.add("b", &mut data.as_slice()).unwrap();
+        let s = w.finish().unwrap();
+        assert_eq!(s.archive_bytes, fs::metadata(&dst).unwrap().len());
+        assert!(s.archive_bytes < 101_000);
+        let model: Model = [("a".into(), data.clone()), ("b".into(), data.clone())].into();
+        let a = Archive::open(&dst).unwrap();
+        assert_eq!(a.header().root.offset == 64, root_reserve > 0);
+        check_archive(&a, &model);
+    }
 }
 
 /// Adds `paths` (a trailing `/` means `add_dir`); all but the last must be accepted.
@@ -645,53 +675,73 @@ fn poke(a: &Archive) {
     let _ = a.verify();
 }
 
+/// Every byte flip is caught by `open` or `verify`, except in the unused part of a
+/// root reservation: nothing references those bytes, so they are not checked by design.
 #[test]
 fn corruption_is_detected_without_panics() {
     let tmp = tempfile::tempdir().unwrap();
-    let dst = tmp.path().join("x.corfs");
-    let mut w = ArchiveWriter::create(&dst, opts(40)).unwrap();
-    for (p, d) in [
-        ("a", &b"alpha"[..]),
-        ("e", b""),
-        ("f", b"foxtrot"),
-        ("b/c", b"charlie"),
-        ("b/d", b"delta!"),
-    ] {
-        w.add(p, &mut &*d).unwrap();
-    }
-    // Directory entries (zero extents) are covered by the block CRCs too.
-    w.add_dir("b/z").unwrap();
-    w.finish().unwrap();
-    let good = fs::read(&dst).unwrap();
-    let a = Archive::open(&dst).unwrap();
-    a.verify().unwrap();
-    assert!(a.block_count() >= 2);
-    drop(a);
+    for root_reserve in [0, 200] {
+        let dst = tmp.path().join(format!("x{root_reserve}.corfs"));
+        let o = WriteOptions {
+            root_reserve,
+            ..opts(40)
+        };
+        let mut w = ArchiveWriter::create(&dst, o).unwrap();
+        for (p, d) in [
+            ("a", &b"alpha"[..]),
+            ("e", b""),
+            ("f", b"foxtrot"),
+            ("b/c", b"charlie"),
+            ("b/d", b"delta!"),
+        ] {
+            w.add(p, &mut &*d).unwrap();
+        }
+        // Directory entries (zero extents) are covered by the block CRCs too.
+        w.add_dir("b/z").unwrap();
+        w.finish().unwrap();
+        let good = fs::read(&dst).unwrap();
+        let a = Archive::open(&dst).unwrap();
+        a.verify().unwrap();
+        assert!(a.block_count() >= 2);
+        let root = a.header().root;
+        let unreferenced = if root_reserve > 0 {
+            assert_eq!(root.offset, 64, "the root fits the reservation");
+            assert_eq!(first_data(&a), 64 + root_reserve);
+            64 + root.length as usize..64 + root_reserve as usize
+        } else {
+            0..0
+        };
+        drop(a);
 
-    let bad = tmp.path().join("bad.corfs");
-    for i in 0..good.len() {
-        for mask in [0x01u8, 0x80, 0xff] {
-            let mut bytes = good.clone();
-            bytes[i] ^= mask;
-            fs::write(&bad, &bytes).unwrap();
-            // The standard layout has no unreferenced bytes, so every flip must be caught.
-            match Archive::open(&bad) {
-                Err(_) => {}
-                Ok(a) => {
-                    poke(&a);
-                    assert!(a.verify().is_err(), "byte {i} ^ {mask:#x} not detected");
-                }
+        let bad = tmp.path().join("bad.corfs");
+        for i in 0..good.len() {
+            for mask in [0x01u8, 0x80, 0xff] {
+                let mut bytes = good.clone();
+                bytes[i] ^= mask;
+                fs::write(&bad, &bytes).unwrap();
+                let detected = match Archive::open(&bad) {
+                    Err(_) => true,
+                    Ok(a) => {
+                        poke(&a);
+                        a.verify().is_err()
+                    }
+                };
+                assert_eq!(
+                    detected,
+                    !unreferenced.contains(&i),
+                    "reserve {root_reserve}: byte {i} ^ {mask:#x} (unreferenced {unreferenced:?})"
+                );
             }
         }
+        for len in 0..good.len() {
+            fs::write(&bad, &good[..len]).unwrap();
+            assert!(Archive::open(&bad).is_err(), "truncated to {len}");
+        }
+        let mut longer = good.clone();
+        longer.push(0);
+        fs::write(&bad, &longer).unwrap();
+        assert!(Archive::open(&bad).is_err());
     }
-    for len in 0..good.len() {
-        fs::write(&bad, &good[..len]).unwrap();
-        assert!(Archive::open(&bad).is_err(), "truncated to {len}");
-    }
-    let mut longer = good.clone();
-    longer.push(0);
-    fs::write(&bad, &longer).unwrap();
-    assert!(Archive::open(&bad).is_err());
 }
 
 #[test]

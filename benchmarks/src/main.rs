@@ -1161,6 +1161,10 @@ impl RangeSource for CountingFile {
         Ok(buf)
     }
 
+    fn read_prefix(&self, max_len: u64) -> corfs::Result<Vec<u8>> {
+        self.read_range(0, max_len.min(self.len))
+    }
+
     fn total_len(&self) -> Option<u64> {
         Some(self.len)
     }

@@ -87,6 +87,8 @@ fn run(cmd: Cmd) -> Result<()> {
                 dedup,
                 block_size,
                 case_insensitive: ignore_case,
+                // `pack_dir` sizes the root reservation itself.
+                ..WriteOptions::default()
             };
             let s = corfs::pack_dir(&src_dir, &archive, opts)?;
             writeln!(out, "files:         {}", s.files)?;
@@ -105,6 +107,18 @@ fn run(cmd: Cmd) -> Result<()> {
             writeln!(out, "files:         {}", h.file_count)?;
             writeln!(out, "archive bytes: {}", h.archive_length)?;
             writeln!(out, "root bytes:    {}", h.root.length)?;
+            // Where the root is, from the header alone. How much of a front reservation
+            // went unused is not shown: the format does not record the reservation, and
+            // finding where file data starts would mean reading the index.
+            // 64: the header length (spec §3).
+            let at = if h.root.offset == 64 {
+                " (front: right after the header)"
+            } else if h.root.end() == Some(h.archive_length) {
+                " (end)"
+            } else {
+                ""
+            };
+            writeln!(out, "root offset:   {}{at}", h.root.offset)?;
             writeln!(out, "index blocks:  {blocks}")?;
             let case = if h.case_insensitive {
                 "insensitive (ASCII A-Z; names keep their spelling)"

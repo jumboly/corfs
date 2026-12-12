@@ -59,6 +59,10 @@ fn pack_info_list_cat_verify_extract() {
 
     let s = ok(corfs(&[&"info", &ar]));
     assert!(s.contains("files:         5"), "{s}");
+    assert!(
+        s.contains("root offset:   64 (front: right after the header)\n"),
+        "{s}"
+    );
     assert!(s.contains(&format!(
         "archive bytes: {}",
         fs::metadata(&ar).unwrap().len()
@@ -92,6 +96,11 @@ fn pack_info_list_cat_verify_extract() {
     fail(corfs(&[&"pack", &src, &ar])); // destination exists
 }
 
+/// Where `tree`'s `a.txt` (the first file `pack` writes) has its data.
+fn data_of_a_txt(archive: &[u8]) -> usize {
+    archive.windows(6).position(|w| w == b"hello\n").unwrap()
+}
+
 #[test]
 fn errors_exit_non_zero() {
     let tmp = tempfile::tempdir().unwrap();
@@ -105,7 +114,8 @@ fn errors_exit_non_zero() {
     ok(corfs(&[&"pack", &src, &ar]));
     // Corrupt one byte of file data: open succeeds (no data CRC there), verify must fail.
     let mut bytes = fs::read(&ar).unwrap();
-    bytes[64] ^= 1;
+    let at = data_of_a_txt(&bytes);
+    bytes[at] ^= 1;
     fs::write(&ar, &bytes).unwrap();
     ok(corfs(&[&"info", &ar]));
     assert!(fail(corfs(&[&"verify", &ar])).contains("CRC"));
@@ -161,7 +171,10 @@ fn serve(data: Vec<u8>) -> String {
                 }
                 line.clear();
             }
+            // Clamped to the object like a real server, so `open`'s 64 KiB prefix
+            // request works on a small archive.
             let (a, b) = range.unwrap();
+            let b = b.min(data.len() - 1);
             let body = &data[a..=b];
             let head = format!(
                 "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"1\"\r\n\
@@ -174,6 +187,24 @@ fn serve(data: Vec<u8>) -> String {
         }
     });
     format!("http://{addr}/x.corfs")
+}
+
+/// An archive from the raw writer without a root reservation has its root at the end.
+#[test]
+fn info_shows_an_end_root() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../corfs/tests/fixtures/v1.corfs");
+    let len = fs::metadata(&fixture).unwrap().len();
+    let s = ok(corfs(&[&"info", &fixture]));
+    let root: u64 = s
+        .lines()
+        .find_map(|l| l.strip_prefix("root bytes:    "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        s.contains(&format!("root offset:   {} (end)\n", len - root)),
+        "{s}"
+    );
 }
 
 #[test]
@@ -319,14 +350,15 @@ fn user_errors_are_one_line_messages() {
 
     // Corrupt file data (first data byte): verify names the file and the CRC.
     let mut bad = packed.clone();
-    bad[64] ^= 1;
+    bad[data_of_a_txt(&packed)] ^= 1;
     let bad_ar = tmp.path().join("bad.corfs");
     fs::write(&bad_ar, &bad).unwrap();
     let err = fails_cleanly(corfs(&[&"verify", &bad_ar]), "verify corrupt");
     assert!(err.contains("CRC") && err.contains("a.txt"), "{err}");
-    // Corrupt the last byte (root table): every command fails at open.
+    // Corrupt the root table (right after the header, where `pack` puts it): every
+    // command fails at open.
     let mut bad = packed.clone();
-    *bad.last_mut().unwrap() ^= 1;
+    bad[64] ^= 1;
     fs::write(&bad_ar, &bad).unwrap();
     for cmd in ["info", "verify", "list"] {
         fails_cleanly(corfs(&[&cmd, &bad_ar]), cmd);

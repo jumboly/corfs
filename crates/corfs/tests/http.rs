@@ -30,6 +30,8 @@ enum Fault {
     Stall,
     /// Serve the current object even if `If-Match` does not match it.
     IgnoreIfMatch,
+    /// One byte less than asked for (and than the object has), labelled consistently.
+    CutRange,
 }
 
 struct State {
@@ -165,10 +167,20 @@ fn respond(st: &mut State, range: Option<String>, if_match: Option<String>) -> R
         let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
         Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
     });
-    let Some((a, b)) = parsed.filter(|&(a, b)| a <= b && b < total) else {
+    // As RFC 9110: a range running past the end is cut there; one starting past the
+    // end (any range of an empty object) is unsatisfiable.
+    let Some((a, b)) = parsed
+        .filter(|&(a, b)| a <= b && a < total)
+        .map(|(a, b)| (a, b.min(total - 1)))
+    else {
         headers.push(("Content-Range", format!("bytes */{total}")));
         headers.push(("Content-Length", "0".into()));
         return (416, headers, vec![]);
+    };
+    let b = if fault == Fault::CutRange && b > a {
+        b - 1
+    } else {
+        b
     };
     let mut body = st.data[a..=b].to_vec();
     let shown_a = if fault == Fault::WrongContentRange {
@@ -217,8 +229,11 @@ fn serves_exact_ranges_and_sends_if_match() {
         log[1],
         (Some("bytes=990-999".into()), Some("\"v1\"".into()))
     );
-    // Past the end: 416 is a client error, not retried.
-    assert!(remote_err(s.read_range(995, 10)).contains("416"));
+    // Running past the end: the server cuts the range, which `read_range` refuses.
+    assert!(remote_err(s.read_range(995, 10)).contains("Content-Range"));
+    assert_eq!(srv.take_log().len(), 1);
+    // Starting past the end: 416 is a client error, not retried.
+    assert!(remote_err(s.read_range(1000, 10)).contains("416"));
     assert_eq!(srv.take_log().len(), 1);
 }
 
@@ -343,7 +358,8 @@ fn remote_archive_over_http() {
     w.finish().unwrap();
     let srv = Server::start(std::fs::read(&path).unwrap(), Some("\"a\""));
     let a = RemoteArchive::open(srv.source(), RemoteOptions::default()).unwrap();
-    assert_eq!(srv.take_log().len(), 2);
+    // Smaller than the first request, so that one request has the root too.
+    assert_eq!(srv.take_log(), [(Some("bytes=0-65535".into()), None)]);
     assert_eq!(a.file_count(), 30);
     for (p, d) in &files {
         assert_eq!(a.get(p).unwrap().as_ref(), Some(d), "{p}");
@@ -360,4 +376,89 @@ fn remote_archive_over_http() {
     // Replacing the object mid-session is reported, not mixed in.
     srv.set(|st| st.etag = Some("\"b\"".into()));
     assert!(matches!(a.get("d2/f29"), Err(Error::Remote(_))));
+}
+
+const PREFIX: u64 = 64 << 10;
+
+#[test]
+fn prefix_of_long_short_and_empty_objects() {
+    // Longer than the prefix: exactly the prefix.
+    let srv = Server::start(data(100_000), Some("\"v1\""));
+    let s = srv.source();
+    assert_eq!(
+        s.read_prefix(PREFIX).unwrap(),
+        data(100_000)[..PREFIX as usize]
+    );
+    assert_eq!(s.total_len(), Some(100_000));
+    assert_eq!(srv.take_log(), [(Some("bytes=0-65535".into()), None)]);
+    // The ETag of that first response is sent and enforced afterwards.
+    assert_eq!(s.read_range(99_990, 10).unwrap(), data(100_000)[99_990..]);
+    assert_eq!(srv.take_log()[0].1.as_deref(), Some("\"v1\""));
+    srv.set(|st| st.etag = Some("\"v2\"".into()));
+    assert!(remote_err(s.read_range(0, 10)).contains("412"));
+
+    // Shorter than the prefix: the whole object, in one request.
+    let srv = Server::start(data(1000), None);
+    let s = srv.source();
+    assert_eq!(s.read_prefix(PREFIX).unwrap(), data(1000));
+    assert_eq!(s.total_len(), Some(1000));
+    assert_eq!(srv.take_log().len(), 1);
+    // Exactly the prefix length.
+    let srv = Server::start(data(PREFIX as usize), None);
+    assert_eq!(
+        srv.source().read_prefix(PREFIX).unwrap().len(),
+        PREFIX as usize
+    );
+
+    // Empty: the server answers 416, which is an empty prefix, not a retry; opening
+    // it fails cleanly as a truncated archive.
+    let srv = Server::start(Vec::new(), None);
+    assert_eq!(srv.source().read_prefix(PREFIX).unwrap(), Vec::<u8>::new());
+    assert_eq!(srv.take_log().len(), 1);
+    let err = RemoteArchive::open(srv.source(), RemoteOptions::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, Error::Format(corfs::FormatError::Truncated)),
+        "{err:?}"
+    );
+    assert_eq!(srv.take_log().len(), 1);
+    // A 416 for a non-empty object (here: past the end) is still an error.
+    let srv = Server::start(data(10), None);
+    assert!(remote_err(srv.source().read_range(10, 1)).contains("416"));
+}
+
+#[test]
+fn bad_prefix_responses_fail_without_retry() {
+    for len in [1000, 100_000] {
+        for fault in [
+            Fault::IgnoreRange,
+            Fault::WrongContentRange,
+            Fault::CutRange,
+            Fault::ShortBody,
+            Fault::LongBody,
+            Fault::LongBodyNoLength,
+            Fault::Status {
+                status: 404,
+                times: u32::MAX,
+            },
+        ] {
+            let srv = Server::start(data(len), None);
+            srv.set(|st| st.fault = fault);
+            let why = remote_err(srv.source().read_prefix(PREFIX));
+            assert_eq!(srv.take_log().len(), 1, "{len} {fault:?}: {why}");
+        }
+    }
+}
+
+#[test]
+fn transient_prefix_errors_are_retried() {
+    for (status, times, ok) in [(503, 2, true), (429, 1, true), (500, u32::MAX, false)] {
+        let srv = Server::start(data(1000), None);
+        srv.set(|st| st.fault = Fault::Status { status, times });
+        let r = srv.source().read_prefix(PREFIX);
+        assert_eq!(r.is_ok(), ok, "{status} x{times}: {r:?}");
+        let expected = if ok { times as usize + 1 } else { 3 };
+        assert_eq!(srv.take_log().len(), expected, "{status} x{times}");
+    }
 }

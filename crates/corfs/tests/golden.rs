@@ -2,7 +2,7 @@
 //! alone is enough to write a reader.
 //!
 //! The fixtures `tests/fixtures/*.corfs` are the models below written by
-//! `ArchiveWriter` (see `FIXTURES`). Regenerate them only for an intentional format
+//! `ArchiveWriter` (see `FIXTURES`), with the root at the end and at the front. Regenerate them only for an intentional format
 //! change (and update the spec first):
 //!
 //! ```text
@@ -24,6 +24,15 @@ const GOLDEN_OPTS: WriteOptions = WriteOptions {
     dedup: Dedup::Archive,
     block_size: 500,
     case_insensitive: false,
+    root_reserve: 0,
+};
+
+/// As `GOLDEN_OPTS`, with room for the root right after the header (spec §2): the root
+/// is put there and part of the reservation stays unused, so a reader must locate the
+/// root through the header's extent alone.
+const FRONT_OPTS: WriteOptions = WriteOptions {
+    root_reserve: 256,
+    ..GOLDEN_OPTS
 };
 
 /// Small blocks, so that mixed-case keys land on block boundaries.
@@ -31,6 +40,7 @@ const CI_OPTS: WriteOptions = WriteOptions {
     dedup: Dedup::None,
     block_size: 160,
     case_insensitive: true,
+    root_reserve: 0,
 };
 
 /// The documented input set: an empty file, a Japanese path, nested directories, two
@@ -129,9 +139,10 @@ fn write(dst: &Path, opts: WriteOptions, (files, dirs): &Tree) {
 /// (file name, writer options, model) of each pinned fixture.
 type Fixture = (&'static str, WriteOptions, fn() -> Tree);
 
-const FIXTURES: [Fixture; 2] = [
+const FIXTURES: [Fixture; 3] = [
     ("v1.corfs", GOLDEN_OPTS, golden_model),
     ("v1-case-insensitive.corfs", CI_OPTS, ci_model),
+    ("v1-front-root.corfs", FRONT_OPTS, golden_model),
 ];
 
 #[test]
@@ -226,6 +237,16 @@ fn fixture_reads_back_through_the_library() {
         ["a.txt", "empty", "a", "dup", "n", "void", "日本語"]
     );
     assert_eq!(names(&a, "a/b"), ["note", "c", "empty"]);
+
+    // The front-root variant reads the same through the library.
+    let path = tmp.path().join("v1-front-root.corfs");
+    fs::write(&path, fixture("v1-front-root.corfs")).unwrap();
+    let front = Archive::open(&path).unwrap();
+    front.verify().unwrap();
+    assert_eq!(front.header().root.offset, 64);
+    for (p, d) in &model.0 {
+        assert_eq!(front.get(p).unwrap(), Some(d.as_slice()), "{p}");
+    }
 
     let path = tmp.path().join("v1-case-insensitive.corfs");
     fs::write(&path, fixture("v1-case-insensitive.corfs")).unwrap();
@@ -367,6 +388,38 @@ fn independent_decoder_reads_fixture() {
             "case-insensitive: flip at {i} accepted"
         );
     }
+    // The same model with the root at the front (spec §2: placement is free). The
+    // decoder finds it through the header extent alone; the unused rest of the
+    // reservation is referenced by nothing, so flips there, and only there, pass.
+    let bytes = fixture("v1-front-root.corfs");
+    let model = golden_model();
+    let archive = spec::read_all(&bytes).unwrap_or_else(|e| panic!("spec reader: {e}"));
+    assert_eq!(archive.files, model.0);
+    assert_eq!(archive.dirs, all_dirs(&model));
+    assert!(archive.block_sizes.len() >= 3, "{:?}", archive.block_sizes);
+    for (p, d) in &model.0 {
+        assert_eq!(
+            spec::get(&bytes, p).unwrap().as_deref(),
+            Some(d.as_slice()),
+            "{p}"
+        );
+    }
+    assert_eq!(names("a/b").len(), 3);
+    let root_offset = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let root_len = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+    assert_eq!(root_offset, 64);
+    let unused = (64 + root_len) as usize..(64 + FRONT_OPTS.root_reserve) as usize;
+    assert!(unused.len() > 16, "want unused reservation: {unused:?}");
+    for i in 0..bytes.len() {
+        let mut bad = bytes.clone();
+        bad[i] ^= 0x10;
+        assert_eq!(
+            spec::read_all(&bad).is_err(),
+            !unused.contains(&i),
+            "front root: flip at {i} (unused {unused:?})"
+        );
+    }
+
     // The CRC implementation itself, against the RFC 3720 check value.
     assert_eq!(spec::crc32c(b"123456789"), 0xE306_9283);
     assert_eq!(spec::crc32c(b""), 0);

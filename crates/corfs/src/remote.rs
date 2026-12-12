@@ -13,7 +13,7 @@ pub use http::HttpSource;
 
 use crate::index::{self, Index};
 use crate::{DirEntry, Error, Metadata, Result};
-use corfs_core::{HEADER_LEN, Header, MAX_BLOCK_LEN, Table, crc32c};
+use corfs_core::{Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
@@ -24,12 +24,23 @@ pub trait RangeSource: Send + Sync {
     /// Must return exactly `len` bytes starting at `offset`, or an error. Must never return more or fewer.
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>>;
 
+    /// Must return the first `min(max_len, object length)` bytes, never more than
+    /// `max_len`; an object shorter than `max_len` is returned whole. Opening uses this
+    /// so that one request yields the header and, usually, the root table (spec §2).
+    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>>;
+
     /// The object's total length, if known (e.g. from an earlier response). Used to
     /// detect a truncated or replaced object at open (spec §3, check 5).
     fn total_len(&self) -> Option<u64> {
         None
     }
 }
+
+/// What `open` fetches first. The standard writer puts the root right after the header
+/// when it fits its reservation, so roots up to about this size (archives up to a few
+/// million entries with 64 KiB blocks) need no second request. A larger prefix would
+/// spare the second request for bigger roots but costs transfer on every open.
+const OPEN_PREFIX: u64 = 64 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteOptions {
@@ -51,8 +62,9 @@ impl Default for RemoteOptions {
 /// An archive read through a [`RangeSource`].
 ///
 /// `Clone` is cheap (an `Arc`), and the value is `Send + Sync`. Only the header and
-/// the root table are fetched at open; index blocks are fetched on demand and kept
-/// in a bounded LRU cache, so a lookup costs at most two range requests.
+/// the root table are fetched at open (one request, at most two); index blocks are
+/// fetched on demand and kept in a bounded LRU cache, so a lookup costs at most two
+/// range requests.
 #[derive(Clone)]
 pub struct RemoteArchive {
     inner: Arc<Inner>,
@@ -66,13 +78,26 @@ struct Inner {
 }
 
 impl RemoteArchive {
-    /// Two requests: the header, then the root table (CRC-checked against the header).
+    /// One request for the start of the object (header and, with the standard
+    /// writer's front root, the root table), plus one more only for the part of the
+    /// root that it did not cover. The root is CRC-checked against the header.
     pub fn open(source: impl RangeSource + 'static, opts: RemoteOptions) -> Result<RemoteArchive> {
         let source: Box<dyn RangeSource> = Box::new(source);
-        let header = Header::parse(&read_exact(&*source, 0, HEADER_LEN as u64)?)?;
+        let prefix = source.read_prefix(OPEN_PREFIX)?;
+        let got = prefix.len() as u64;
+        if got > OPEN_PREFIX {
+            return Err(Error::Remote(format!(
+                "range source returned {got} bytes for a prefix of at most {OPEN_PREFIX}"
+            )));
+        }
+        let header = Header::parse(&prefix)?;
+        // A short prefix is the whole object, which gives its length for free.
+        let whole = (got < OPEN_PREFIX).then_some(got);
         if source
             .total_len()
+            .or(whole)
             .is_some_and(|t| t != header.archive_length)
+            || got > header.archive_length
         {
             return Err(corfs_core::Error::Corrupt(
                 "archive length does not match the object size",
@@ -87,7 +112,7 @@ impl RemoteArchive {
                 header.root.length, opts.max_root_bytes
             )));
         }
-        let root = read_exact(&*source, header.root.offset, header.root.length)?;
+        let root = root_bytes(&*source, &prefix, &header)?;
         if crc32c(&root) != header.root.crc32c {
             return Err(Error::Corrupt {
                 at: "root table".into(),
@@ -215,6 +240,29 @@ impl Index for RemoteArchive {
     fn block(&self, i: usize) -> Result<Arc<[u8]>> {
         self.fetch_block(i)
     }
+}
+
+/// The root table, from the prefix where it lies there and with at most one request
+/// for the rest: only the missing tail if it starts inside the prefix.
+fn root_bytes(source: &dyn RangeSource, prefix: &[u8], header: &Header) -> Result<Vec<u8>> {
+    let r = header.root;
+    let end = r
+        .end()
+        .ok_or(corfs_core::Error::Corrupt("root extent overflows"))?;
+    let have = prefix.len() as u64;
+    if r.offset >= have {
+        return read_exact(source, r.offset, r.length);
+    }
+    // In range of the prefix, so these fit in usize.
+    let (start, inside) = (r.offset as usize, end.min(have) as usize);
+    let mut root = prefix
+        .get(start..inside)
+        .ok_or(corfs_core::Error::Truncated)?
+        .to_vec();
+    if end > have {
+        root.extend_from_slice(&read_exact(source, have, end - have)?);
+    }
+    Ok(root)
 }
 
 /// One range request that enforces the [`RangeSource`] contract, so a misbehaving

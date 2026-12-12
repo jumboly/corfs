@@ -12,6 +12,7 @@ fn archive(
     block_size: usize,
     dedup: Dedup,
     case_insensitive: bool,
+    root_reserve: u64,
 ) -> Vec<u8> {
     let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp/seed.corfs");
     let _ = fs::remove_file(&tmp);
@@ -19,6 +20,7 @@ fn archive(
         dedup,
         block_size,
         case_insensitive,
+        root_reserve,
     };
     let fold = |p: &str| {
         if case_insensitive {
@@ -78,14 +80,19 @@ fn main() {
     tree.push(("Mixed/Case.TXT".into(), b"mixed".to_vec()));
     let empty = ["dir/empty", "void", "a.txt/sub"];
     let single = vec![("only".to_string(), b"hello".to_vec())];
+    // The last three put the root right after the header (spec §2), one of them with
+    // a reservation too small for it, so the root is at the end behind unused zeros.
     let archives = [
-        archive(&[], &[], 64, Dedup::None, false),
-        archive(&single, &[], 64, Dedup::None, false),
-        archive(&tree, &empty, 64, Dedup::Archive, false),
-        archive(&tree, &empty, 200, Dedup::Directory, false),
-        archive(&tree, &empty, 1, Dedup::None, false),
-        archive(&tree, &empty, 128, Dedup::None, true),
-        archive(&[], &["only/empty"], 64, Dedup::None, false),
+        archive(&[], &[], 64, Dedup::None, false, 0),
+        archive(&single, &[], 64, Dedup::None, false, 0),
+        archive(&tree, &empty, 64, Dedup::Archive, false, 0),
+        archive(&tree, &empty, 200, Dedup::Directory, false, 0),
+        archive(&tree, &empty, 1, Dedup::None, false, 0),
+        archive(&tree, &empty, 128, Dedup::None, true, 0),
+        archive(&[], &["only/empty"], 64, Dedup::None, false, 0),
+        archive(&single, &[], 64, Dedup::None, false, 64),
+        archive(&tree, &empty, 64, Dedup::Archive, false, 512),
+        archive(&tree, &empty, 64, Dedup::None, true, 32),
     ];
     for (i, a) in archives.iter().enumerate() {
         for (target, mode) in [

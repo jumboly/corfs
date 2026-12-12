@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+/// What `RemoteArchive::open` asks for first.
+const PREFIX: u64 = 64 << 10;
+
 #[derive(Default)]
 struct Mem {
     data: Vec<u8>,
@@ -32,7 +35,23 @@ struct Src(Arc<Mem>);
 impl RangeSource for Src {
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
         assert!(len > 0, "zero-length range requested");
-        self.0.log.lock().unwrap().push((offset, len));
+        self.serve(offset, len, len)
+    }
+
+    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
+        // Logged as requested, so that tests see how much `open` asked for.
+        self.serve(0, max_len.min(self.0.data.len() as u64), max_len)
+    }
+
+    fn total_len(&self) -> Option<u64> {
+        self.0.total
+    }
+}
+
+impl Src {
+    /// `len` bytes at `offset`, logged as `(offset, logged)`, with the faults applied.
+    fn serve(&self, offset: u64, len: u64, logged: u64) -> Result<Vec<u8>> {
+        self.0.log.lock().unwrap().push((offset, logged));
         std::thread::sleep(self.0.delay);
         if self.0.flaky.load(Ordering::Relaxed) {
             std::thread::yield_now();
@@ -53,12 +72,6 @@ impl RangeSource for Src {
             .ok_or_else(|| Error::Remote("out of range".into()))
     }
 
-    fn total_len(&self) -> Option<u64> {
-        self.0.total
-    }
-}
-
-impl Src {
     fn new(data: Vec<u8>) -> Src {
         Src(Arc::new(Mem {
             data,
@@ -101,10 +114,17 @@ struct Fixture {
 
 /// Writes `model` in the writer's order (entry-key order, spec §6.2).
 fn write(path: &std::path::Path, block_size: usize, model: &Model) {
-    let opts = WriteOptions {
-        block_size,
-        ..Default::default()
-    };
+    write_opts(
+        path,
+        WriteOptions {
+            block_size,
+            ..Default::default()
+        },
+        model,
+    );
+}
+
+fn write_opts(path: &std::path::Path, opts: WriteOptions, model: &Model) {
     let mut w = ArchiveWriter::create(path, opts).unwrap();
     let mut files: Vec<_> = model.iter().collect();
     files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
@@ -115,10 +135,19 @@ fn write(path: &std::path::Path, block_size: usize, model: &Model) {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(0)
+}
+
+fn fixture_with(root_reserve: u64) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.corfs");
     let model = model();
-    write(&path, 64, &model);
+    let opts = WriteOptions {
+        block_size: 64,
+        root_reserve,
+        ..Default::default()
+    };
+    write_opts(&path, opts, &model);
     let bytes = std::fs::read(&path).unwrap();
     let header = Header::parse(&bytes).unwrap();
     let r = &header.root;
@@ -237,8 +266,9 @@ fn request_counts() {
     let f = fixture();
     let src = Src::new(f.bytes.clone());
     let a = open(&src);
-    let r = f.header.root;
-    assert_eq!(src.take_log(), vec![(0, 64), (r.offset, r.length)]);
+    // The fixture is smaller than the first request, so the root is in it wherever it is.
+    assert!(f.bytes.len() < PREFIX as usize);
+    assert_eq!(src.take_log(), vec![(0, PREFIX)]);
 
     // Pick a non-empty file and an empty file in different blocks.
     let (file, _) = f.model.iter().find(|(_, d)| !d.is_empty()).unwrap();
@@ -462,7 +492,11 @@ fn root_size_limit_and_contract_violations() {
         RemoteArchive::open(src.clone(), opts),
         Err(Error::Remote(_))
     ));
-    assert_eq!(src.take_log(), vec![(0, 64)], "the root is not fetched");
+    assert_eq!(
+        src.take_log(),
+        vec![(0, PREFIX)],
+        "nothing after the prefix"
+    );
 
     let liar = Src(Arc::new(Mem {
         data: f.bytes.clone(),
@@ -482,39 +516,53 @@ fn root_size_limit_and_contract_violations() {
 
 /// Flips every single byte of the served archive in turn: each operation must
 /// return an error or the correct answer, never panic, and `get` never wrong data.
+/// With the root at the front, the unused rest of its reservation is referenced by
+/// nothing, so flips there (and only there) go unnoticed by design.
 #[test]
 fn single_byte_corruption_is_never_silent() {
-    let f = fixture();
-    let dirs = f.dirs();
-    let expected_dirs: BTreeMap<&String, _> = dirs
-        .iter()
-        .map(|d| (d, f.local.read_dir(d).unwrap()))
-        .collect();
-    let mut detected = 0;
-    for i in 0..f.bytes.len() {
-        let mut bytes = f.bytes.clone();
-        bytes[i] ^= 0xA5;
-        let Ok(a) = RemoteArchive::open(Src::new(bytes), RemoteOptions::default()) else {
-            detected += 1;
-            continue;
+    for reserve in [0, 1024] {
+        let f = fixture_with(reserve);
+        let r = f.header.root;
+        let unreferenced = if reserve > 0 {
+            assert_eq!(r.offset, 64, "the root fits the reservation");
+            64 + r.length as usize..64 + reserve as usize
+        } else {
+            assert_eq!(r.offset + r.length, f.bytes.len() as u64, "root at the end");
+            0..0
         };
-        let mut seen = false;
-        for (p, d) in &f.model {
-            match a.get(p) {
-                Ok(got) => assert_eq!(got.as_ref(), Some(d), "byte {i}, {p}"),
+        let dirs = f.dirs();
+        let expected_dirs: BTreeMap<&String, _> = dirs
+            .iter()
+            .map(|d| (d, f.local.read_dir(d).unwrap()))
+            .collect();
+        for i in 0..f.bytes.len() {
+            let mut bytes = f.bytes.clone();
+            bytes[i] ^= 0xA5;
+            let mut seen = false;
+            match RemoteArchive::open(Src::new(bytes), RemoteOptions::default()) {
                 Err(_) => seen = true,
+                Ok(a) => {
+                    for (p, d) in &f.model {
+                        match a.get(p) {
+                            Ok(got) => assert_eq!(got.as_ref(), Some(d), "byte {i}, {p}"),
+                            Err(_) => seen = true,
+                        }
+                    }
+                    for (d, want) in &expected_dirs {
+                        match a.read_dir(d) {
+                            Ok(got) => assert_eq!(&got, want, "byte {i}, dir {d}"),
+                            Err(_) => seen = true,
+                        }
+                    }
+                }
             }
+            assert_eq!(
+                seen,
+                !unreferenced.contains(&i),
+                "reserve {reserve}, byte {i} (unreferenced: {unreferenced:?})"
+            );
         }
-        for (d, want) in &expected_dirs {
-            match a.read_dir(d) {
-                Ok(got) => assert_eq!(&got, want, "byte {i}, dir {d}"),
-                Err(_) => seen = true,
-            }
-        }
-        detected += usize::from(seen);
     }
-    // The standard layout has no unreferenced bytes, so every flip is noticed.
-    assert_eq!(detected, f.bytes.len());
 }
 
 /// Many threads, a cache that holds only about two blocks, and random fetch failures:
@@ -708,4 +756,146 @@ fn open_rejects_a_length_mismatch_with_the_source() {
         let r = RemoteArchive::open(src, RemoteOptions::default());
         assert_eq!(r.is_ok(), ok, "{total:?}");
     }
+}
+
+/// The archive at `path`, its header, and where its first file's data starts.
+fn layout(path: &std::path::Path) -> (Vec<u8>, Header, u64) {
+    let bytes = std::fs::read(path).unwrap();
+    let header = Header::parse(&bytes).unwrap();
+    let local = Archive::open(path).unwrap();
+    local.verify().unwrap();
+    let mut e = local.entries();
+    let mut data_start = u64::MAX;
+    while let Some(entry) = e.next().unwrap() {
+        if let corfs::Entry::File { extent, .. } = entry {
+            data_start = data_start.min(extent.offset);
+        }
+    }
+    (bytes, header, data_start)
+}
+
+/// Opens `bytes` remotely, checks every file of `model` and returns the open's requests.
+fn open_log(bytes: &[u8], model: &Model) -> Vec<(u64, u64)> {
+    let src = Src::new(bytes.to_vec());
+    let a = open(&src);
+    let log = src.take_log();
+    for (p, d) in model {
+        assert_eq!(a.get(p).unwrap().as_ref(), Some(d), "{p}");
+    }
+    log
+}
+
+fn write_tree(root: &std::path::Path, model: &Model) {
+    for (p, d) in model {
+        let path = root.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, d).unwrap();
+    }
+}
+
+/// `open` costs one request when the root is at the front and inside the first 64 KiB,
+/// two otherwise, and the second one asks only for what the first did not cover.
+#[test]
+fn open_requests_by_root_position() {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = |name: &str| tmp.path().join(name);
+    // Larger than the prefix, so a root at the end is outside it.
+    let mut big = model();
+    big.insert("big.bin".into(), (0..200_000u32).map(|i| i as u8).collect());
+
+    // `pack_dir` reserves room for the root: front, one request of at most 64 KiB.
+    write_tree(&at("big"), &big);
+    corfs::pack_dir(&at("big"), &at("packed.corfs"), WriteOptions::default()).unwrap();
+    let (bytes, h, data_start) = layout(&at("packed.corfs"));
+    assert!(bytes.len() as u64 > PREFIX);
+    assert_eq!(h.root.offset, 64, "root right after the header");
+    assert!(
+        data_start > 64 + h.root.length,
+        "data after the reservation"
+    );
+    assert!(
+        bytes[(64 + h.root.length) as usize..data_start as usize]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert_eq!(open_log(&bytes, &big), vec![(0, PREFIX)]);
+
+    // The raw writer's default: no reservation, root at the end, two requests.
+    write_opts(&at("end.corfs"), WriteOptions::default(), &big);
+    let (bytes, h, data_start) = layout(&at("end.corfs"));
+    assert_eq!(data_start, 64);
+    assert_eq!(h.root.offset + h.root.length, bytes.len() as u64);
+    assert_eq!(
+        open_log(&bytes, &big),
+        vec![(0, PREFIX), (h.root.offset, h.root.length)]
+    );
+
+    // Long, unshared names and one entry per block: the root outgrows `pack_dir`'s
+    // estimate, falls back to the end, and the reservation stays unused zeros.
+    let mut long = Model::new();
+    for i in 0..200u32 {
+        long.insert(format!("{i:03}{}", "n".repeat(200)), vec![i as u8; 500]);
+    }
+    write_tree(&at("long"), &long);
+    let tiny = WriteOptions {
+        block_size: 1,
+        ..Default::default()
+    };
+    corfs::pack_dir(&at("long"), &at("fallback.corfs"), tiny).unwrap();
+    let (bytes, h, data_start) = layout(&at("fallback.corfs"));
+    assert_eq!(
+        h.root.offset + h.root.length,
+        bytes.len() as u64,
+        "at the end"
+    );
+    assert!(data_start > 64, "a reservation was made");
+    assert!(bytes[64..data_start as usize].iter().all(|&b| b == 0));
+    assert!(bytes.len() as u64 > PREFIX);
+    assert_eq!(
+        open_log(&bytes, &long),
+        vec![(0, PREFIX), (h.root.offset, h.root.length)]
+    );
+
+    // A front root larger than the prefix: the second request is only its tail.
+    let mut many = Model::new();
+    for i in 0..3000u32 {
+        many.insert(format!("d{}/f{i:05}", i % 10), i.to_le_bytes().to_vec());
+    }
+    let opts = WriteOptions {
+        block_size: 1,
+        root_reserve: 1 << 20,
+        ..Default::default()
+    };
+    write_opts(&at("bigroot.corfs"), opts, &many);
+    let (bytes, h, _) = layout(&at("bigroot.corfs"));
+    assert_eq!(h.root.offset, 64);
+    let root_end = 64 + h.root.length;
+    assert!(root_end > PREFIX, "root of {} bytes", h.root.length);
+    assert_eq!(
+        open_log(&bytes, &many),
+        vec![(0, PREFIX), (PREFIX, root_end - PREFIX)]
+    );
+
+    // Smaller than the prefix: one request, root at the front or not, no over-read.
+    let small = model();
+    write_tree(&at("small"), &small);
+    corfs::pack_dir(&at("small"), &at("small.corfs"), WriteOptions::default()).unwrap();
+    write_opts(&at("small-end.corfs"), WriteOptions::default(), &small);
+    for name in ["small.corfs", "small-end.corfs"] {
+        let (bytes, ..) = layout(&at(name));
+        assert!((bytes.len() as u64) < PREFIX);
+        assert_eq!(open_log(&bytes, &small), vec![(0, PREFIX)], "{name}");
+    }
+
+    // A source that returns more than the prefix asked for breaks the contract.
+    let (bytes, ..) = layout(&at("packed.corfs"));
+    let liar = Src(Arc::new(Mem {
+        data: bytes,
+        overlong: true,
+        ..Default::default()
+    }));
+    assert!(matches!(
+        RemoteArchive::open(liar, RemoteOptions::default()),
+        Err(Error::Remote(_))
+    ));
 }

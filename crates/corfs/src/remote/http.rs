@@ -14,7 +14,9 @@ const BACKOFF: Duration = Duration::from_millis(200);
 /// A [`RangeSource`] over one HTTP(S) URL using `Range: bytes=a-b` requests.
 ///
 /// Every response must be `206 Partial Content` with a `Content-Range` that matches
-/// the request exactly and a body of exactly the requested length.
+/// the request exactly (for [`read_prefix`](RangeSource::read_prefix): up to the end of
+/// a shorter object) and a body of exactly that length. An empty object answers a
+/// prefix request with 416, which yields an empty prefix.
 ///
 /// **Version identity:** the `ETag` (if any) and total length of the first response
 /// are remembered; every later response must repeat them, and later requests send
@@ -79,7 +81,14 @@ impl HttpSource {
         })
     }
 
-    fn attempt(&self, offset: u64, len: u64, last: u64) -> std::result::Result<Vec<u8>, Failure> {
+    /// One request for `bytes=offset-last`. With `prefix` (only at offset 0) the server
+    /// may answer a shorter range ending at the object's end, as RFC 9110 prescribes.
+    fn attempt(
+        &self,
+        offset: u64,
+        last: u64,
+        prefix: bool,
+    ) -> std::result::Result<Vec<u8>, Failure> {
         use Failure::{Fatal, Transient};
         let known = self
             .seen
@@ -101,23 +110,39 @@ impl HttpSource {
         }
         let resp = req.call().map_err(|e| Transient(e.to_string()))?;
         let status = resp.status().as_u16();
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
         match status {
             206 => {}
+            // Even `bytes=0-` is unsatisfiable for an empty object; its prefix is empty
+            // (and the caller then finds no header). Any other 416 is a plain failure.
+            416 if prefix && header("content-range").and_then(unsatisfied_total) == Some(0) => {
+                return Ok(Vec::new());
+            }
             412 => return Err(Fatal("archive changed on the server (412)".into())),
             429 | 500..=599 => return Err(Transient(format!("HTTP {status}"))),
             200 => return Err(Fatal("server ignored the Range request (HTTP 200)".into())),
             _ => return Err(Fatal(format!("HTTP {status}"))),
         }
-        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
         let content_range = header("content-range");
-        let total = match content_range.and_then(parse_content_range) {
-            Some((a, b, total)) if a == offset && b == last => total,
+        // A prefix ends at `last` or, for a shorter object, at its last byte.
+        let expected_end = |total: u64| {
+            if prefix {
+                last.min(total.saturating_sub(1))
+            } else {
+                last
+            }
+        };
+        let (end, total) = match content_range.and_then(parse_content_range) {
+            Some((a, b, total)) if a == offset && b == expected_end(total) && b < total => {
+                (b, total)
+            }
             _ => {
                 return Err(Fatal(format!(
                     "Content-Range {content_range:?} does not match bytes={offset}-{last}"
                 )));
             }
         };
+        let len = end - offset + 1;
         if let Some(cl) = header("content-length") {
             if cl.parse::<u64>().ok() != Some(len) {
                 return Err(Fatal(format!("Content-Length {cl} for a {len}-byte range")));
@@ -177,9 +202,22 @@ impl RangeSource for HttpSource {
         let last = offset
             .checked_add(len - 1)
             .ok_or_else(|| Error::Remote(format!("range overflows: {offset}+{len}")))?;
+        self.fetch(offset, last, false)
+    }
+
+    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        self.fetch(0, max_len - 1, true)
+    }
+}
+
+impl HttpSource {
+    fn fetch(&self, offset: u64, last: u64, prefix: bool) -> Result<Vec<u8>> {
         let mut retries = 0;
         loop {
-            match self.attempt(offset, len, last) {
+            match self.attempt(offset, last, prefix) {
                 Ok(body) => return Ok(body),
                 Err(Failure::Transient(_)) if retries < RETRIES => {
                     retries += 1;
@@ -202,9 +240,14 @@ fn parse_content_range(v: &str) -> Option<(u64, u64, u64)> {
     Some((a.parse().ok()?, b.parse().ok()?, total.parse().ok()?))
 }
 
+/// The total of an unsatisfied-range `Content-Range: bytes */total` (sent with 416).
+fn unsatisfied_total(v: &str) -> Option<u64> {
+    v.trim().strip_prefix("bytes */")?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_content_range;
+    use super::{parse_content_range, unsatisfied_total};
 
     #[test]
     fn content_range() {
@@ -213,5 +256,8 @@ mod tests {
         assert_eq!(parse_content_range("bytes */1000"), None);
         assert_eq!(parse_content_range("items 0-63/1000"), None);
         assert_eq!(parse_content_range("bytes 0-x/1000"), None);
+        assert_eq!(unsatisfied_total("bytes */0"), Some(0));
+        assert_eq!(unsatisfied_total("bytes */1000"), Some(1000));
+        assert_eq!(unsatisfied_total("bytes 0-1/2"), None);
     }
 }

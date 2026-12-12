@@ -139,6 +139,11 @@ impl RangeSource for MemSource {
             .ok_or_else(|| corfs::Error::Remote("range out of bounds".into()))?;
         Ok(self.0[r].to_vec())
     }
+
+    fn read_prefix(&self, max_len: u64) -> corfs::Result<Vec<u8>> {
+        let n = usize::try_from(max_len).map_or(self.0.len(), |m| m.min(self.0.len()));
+        Ok(self.0[..n].to_vec())
+    }
 }
 
 fn byte_range(offset: u64, len: u64, total: u64) -> Option<Range<usize>> {

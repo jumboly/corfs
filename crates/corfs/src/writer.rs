@@ -30,6 +30,12 @@ pub struct WriteOptions {
     /// Make paths look up ignoring ASCII case while keeping their spelling (spec §6.4;
     /// `A`-`Z` only, nothing Unicode). Two paths equal ignoring case cannot coexist.
     pub case_insensitive: bool,
+    /// Bytes reserved right after the header for the root table (spec §2). If the root
+    /// fits when the archive is finished it is written there, so a remote reader gets
+    /// header and root with one request for the start of the object; otherwise it goes
+    /// at the end and the reservation stays unreferenced zeros. File data starts at
+    /// `64 + root_reserve`. [`pack_dir`] sets this itself from a count of the source tree.
+    pub root_reserve: u64,
 }
 
 impl Default for WriteOptions {
@@ -38,6 +44,8 @@ impl Default for WriteOptions {
             dedup: Dedup::None,
             block_size: 64 << 10,
             case_insensitive: false,
+            // No reservation: a raw writer's output stays as before unless asked.
+            root_reserve: 0,
         }
     }
 }
@@ -181,9 +189,13 @@ impl ArchiveWriter {
                 return Err(e.into());
             }
         };
+        let data_start = (HEADER_LEN as u64)
+            .checked_add(opts.root_reserve)
+            .ok_or_else(|| Error::InvalidInput("root reservation too large".into()))?;
         let mut out = BufWriter::with_capacity(BUF_LEN, out);
-        // Zeros until `finish`: an interrupted build never carries a valid header.
-        out.write_all(&[0; HEADER_LEN])?;
+        // Zeros until `finish`: an interrupted build never carries a valid header. The
+        // reservation is written as zeros too, so that unused bytes are deterministic.
+        io::copy(&mut io::repeat(0).take(data_start), &mut out)?;
         let idx = BufWriter::with_capacity(BUF_LEN, idx);
         Ok(ArchiveWriter {
             dst: dst.to_path_buf(),
@@ -193,7 +205,7 @@ impl ArchiveWriter {
             out_tmp,
             _idx_tmp: idx_tmp,
             idx_len: 0,
-            pos: HEADER_LEN as u64,
+            pos: data_start,
             block: TableBuilder::new(),
             roots: Vec::new(),
             last: Vec::new(),
@@ -477,16 +489,29 @@ impl ArchiveWriter {
             )?;
         }
         let root = root.finish();
-        self.out.write_all(&root)?;
+        // The root's length does not depend on where it goes (extents are fixed-size),
+        // so the choice can be made now.
+        let front = root.len() as u64 <= self.opts.root_reserve;
+        let index_end = data_end + self.idx_len;
+        let (root_offset, archive_length) = if front {
+            // Written after the spool is closed: the buffered stream is past it.
+            (HEADER_LEN as u64, index_end)
+        } else {
+            self.out.write_all(&root)?;
+            (index_end, index_end + root.len() as u64)
+        };
         let root_extent = Extent {
-            offset: data_end + self.idx_len,
+            offset: root_offset,
             length: root.len() as u64,
             crc32c: crc32c(&root),
         };
-        let archive_length = root_extent.offset + root_extent.length;
         let mut out = self.out.into_inner().map_err(|e| e.into_error())?;
         // A deduplicated file at the very end was written and then given back; drop its bytes.
         out.set_len(archive_length)?;
+        if front {
+            out.seek(SeekFrom::Start(root_offset))?;
+            out.write_all(&root)?;
+        }
         out.seek(SeekFrom::Start(0))?;
         out.write_all(
             &Header {
@@ -567,6 +592,9 @@ fn same_bytes(f: &mut fs::File, a: u64, b: u64, len: u64, buf: &mut [u8]) -> io:
 /// directory listing per depth level. Every directory is declared, so empty ones are
 /// kept. Symlinks, special files and non-UTF-8 names are errors rather than silent
 /// omissions, as are two names that become the same path under `case_insensitive`.
+///
+/// `opts.root_reserve` is replaced by an estimate from a count of the tree (an extra
+/// pass over the directory listings only), so that the root usually lands at the front.
 pub fn pack_dir(src: &Path, dst: &Path, opts: WriteOptions) -> Result<Stats> {
     // The temp file is created next to `dst`; inside `src` the walk would read the
     // archive into itself.
@@ -581,10 +609,69 @@ pub fn pack_dir(src: &Path, dst: &Path, opts: WriteOptions) -> Result<Stats> {
             dst.display()
         )));
     }
+    let opts = WriteOptions {
+        root_reserve: root_reserve(count_entries(src)?, opts.block_size),
+        ..opts
+    };
     let mut w = ArchiveWriter::create(dst, opts)?;
     let mut prefix = String::new();
     walk(&mut w, src, &mut prefix)?;
     w.finish()
+}
+
+/// Files and directories below `dir` (each is one index entry), counted from the
+/// listings alone, without `stat` or opening files, so that sizing the reservation
+/// costs little next to packing. Names and entry types are not checked: the real walk
+/// rejects them. A tree that changes in between only makes the estimate off.
+fn count_entries(dir: &Path) -> Result<u64> {
+    let mut n = 0;
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).map_err(|e| io_at(&d, e))? {
+            let e = e.map_err(|e| io_at(&d, e))?;
+            if e.file_type().map_err(|err| io_at(&e.path(), err))?.is_dir() {
+                todo.push(e.path());
+            }
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Encoded bytes per index entry: 20 (extent) + 2 (varints) + 0.25 (restart slot) +
+/// unshared key bytes. Measured on synthetic tile paths: 10M files took 4,357 blocks of
+/// 64 KiB, i.e. 28.5 bytes per entry.
+const EST_ENTRY_BYTES: u64 = 29;
+/// Root bytes per index block: 20 (extent) + 2 (varints) + 0.25 (restart slot) + the
+/// unshared part of the block's first key. Measured on the same paths: 148 KB for 4,357
+/// blocks and 1.44 MB for 43,677 blocks, i.e. 33-34 bytes per block.
+const EST_ROOT_ENTRY_BYTES: u64 = 34;
+/// Covers a one-block root (34 bytes + its first key) with keys up to ~220 bytes, so
+/// small archives get a front root too, while costing a tiny archive only this much.
+const MIN_ROOT_RESERVE: u64 = 256;
+
+/// Bytes to reserve for the root of an archive with `entries` index entries.
+///
+/// The root has one entry per index block (8-byte table header + one root entry per
+/// block), and blocks ≈ entries × bytes per entry / `block_size` (never more blocks than
+/// entries: a block holds at least one). The per-entry and per-block sizes depend on
+/// path lengths, which are unknown here, so the estimate is doubled; a root that still
+/// does not fit merely goes at the end. At scale this reserves about
+/// 2 × 34 / 65,536 ≈ 0.1% of the index size (64 KiB blocks).
+fn root_reserve(entries: u64, block_size: usize) -> u64 {
+    // No entries: the root is 8 bytes right after the header anyway.
+    if entries == 0 {
+        return 0;
+    }
+    let bs = (block_size as u64).max(1);
+    let blocks = entries
+        .saturating_mul(EST_ENTRY_BYTES)
+        .div_ceil(bs)
+        .min(entries);
+    let root = blocks
+        .saturating_mul(EST_ROOT_ENTRY_BYTES)
+        .saturating_add(8);
+    root.saturating_mul(2).max(MIN_ROOT_RESERVE)
 }
 
 fn walk(w: &mut ArchiveWriter, dir: &Path, prefix: &mut String) -> Result<()> {
@@ -717,6 +804,23 @@ mod tests {
             fold_collision(&named(&["É", "é", "Ａ", "ａ", "a"]), &none),
             None
         );
+    }
+
+    #[test]
+    fn root_reserve_estimate() {
+        let k = 64 << 10;
+        assert_eq!(root_reserve(0, k), 0);
+        assert_eq!(root_reserve(1, k), MIN_ROOT_RESERVE);
+        assert_eq!(root_reserve(1_000, k), MIN_ROOT_RESERVE);
+        // 443 blocks: 2 × (8 + 443 × 34).
+        assert_eq!(root_reserve(1_000_000, k), 30_140);
+        // 44,251 blocks (43,677 measured); about twice the measured 1.44 MB root.
+        assert_eq!(root_reserve(100_000_000, k), 3_009_084);
+        // One entry per block at most, and no overflow.
+        assert_eq!(root_reserve(1_000, 1), 2 * (8 + 1_000 * 34));
+        assert_eq!(root_reserve(1_000, 0), 2 * (8 + 1_000 * 34));
+        assert_eq!(root_reserve(u64::MAX, 1), u64::MAX);
+        assert!(root_reserve(u64::MAX, k) > 0);
     }
 
     #[test]

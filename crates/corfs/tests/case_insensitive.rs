@@ -18,6 +18,7 @@ fn ci(block_size: usize) -> WriteOptions {
         dedup: Dedup::None,
         block_size,
         case_insensitive: true,
+        root_reserve: 0,
     }
 }
 
@@ -42,6 +43,12 @@ impl RangeSource for Mem {
     fn read_range(&self, offset: u64, len: u64) -> corfs::Result<Vec<u8>> {
         self.0.1.lock().unwrap().push((offset, len));
         Ok(self.0.0[offset as usize..(offset + len) as usize].to_vec())
+    }
+
+    fn read_prefix(&self, max_len: u64) -> corfs::Result<Vec<u8>> {
+        let n = (max_len as usize).min(self.0.0.len());
+        self.0.1.lock().unwrap().push((0, n as u64));
+        Ok(self.0.0[..n].to_vec())
     }
 }
 
@@ -351,10 +358,11 @@ fn block_first_keys_are_found_in_any_case() {
                 }
             }
         }
-        // Request counts as in a case-sensitive archive: open 2, cold file 2, warm 1.
+        // Request counts as in a case-sensitive archive: open 1 (the archive is smaller
+        // than the first request), cold file 2, warm 1.
         for (p, _) in paths.iter().filter(|(_, f)| *f) {
             let fresh = RemoteArchive::open(src.clone(), RemoteOptions::default()).unwrap();
-            assert_eq!(src.take().len(), 2, "open");
+            assert_eq!(src.take().len(), 1, "open");
             fresh.get(&p.to_ascii_uppercase()).unwrap().unwrap();
             assert_eq!(src.take().len(), 2, "{bs} cold get {p}");
             fresh.get(&p.to_ascii_lowercase()).unwrap().unwrap();
@@ -391,9 +399,23 @@ fn writer_order_and_pack_dir_agree() {
     }
     let packed = tmp.path().join("p.corfs");
     pack_dir(&src, &packed, ci(64)).unwrap();
+    // `pack_dir` reserves room for the root (data starts after it); match it by hand.
+    let a = Archive::open(&packed).unwrap();
+    assert_eq!(a.header().root.offset, 64, "front root");
+    let mut e = a.entries();
+    let mut data_start = u64::MAX;
+    while let Some(entry) = e.next().unwrap() {
+        if let Entry::File { extent, .. } = entry {
+            data_start = data_start.min(extent.offset);
+        }
+    }
     let by_hand = tmp.path().join("h.corfs");
     let items: Vec<Item> = files.iter().map(|p| file(p, p)).collect();
-    write(&by_hand, ci(64), &items);
+    let opts = WriteOptions {
+        root_reserve: data_start - 64,
+        ..ci(64)
+    };
+    write(&by_hand, opts, &items);
     assert_eq!(fs::read(&packed).unwrap(), fs::read(&by_hand).unwrap());
     // Plain name order is not the key order: `a` before `aB` is rejected.
     let mut w = ArchiveWriter::create(&tmp.path().join("o.corfs"), ci(64)).unwrap();
