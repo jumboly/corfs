@@ -15,6 +15,7 @@ CORFS (Cloud Optimized Read-Only File System) は、大量の不変ファイル�
 - KISS / YAGNI。頼まれていない機能・抽象化・依存・設定項目・ドキュメントを足さない。削除は歓迎。
 - 複雑さは生成側 (`corfs-builder`) に寄せ、読み出し側を単純に保つ。
 - `corfs-core` は Sans-I/O・`#![forbid(unsafe_code)]`・依存は `crc32c` のみ。I/O、スレッド、キャッシュ、非同期を持ち込まない。
+- 依存の向きは `spec/` ← `crates/`（基盤）← `bindings/`・`apps/`。基盤は `bindings/` と `apps/` を知らない（`docs/design.md` 2 節）。
 - 不正なアーカイブで panic しない（`[]` 添字や `unwrap` ではなく検査付きアクセス。算術は checked）。
 - フォーマットを変えるときは `spec/format.md` を先に直す。実装・仕様・テストを矛盾させない。
 - コードコメントは「なぜ」を書く。
