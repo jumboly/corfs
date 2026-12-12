@@ -12,7 +12,9 @@
 
 - 基盤（`crates/`）: フォーマット（ドラフト）、作成・読み出し（ローカル / リモート）・検証・取り出し・差分・CLI。CI は Linux / macOS / Windows と Rust 1.85 で成功。
 - GDAL VSI プラグイン（`bindings/gdal/`）: 段階 1〜3 完了。CI は Linux（GDAL 3.4 / 3.13）・macOS（arm64 / x86_64）・Windows で成功。
-- C ABI（`bindings/c/`、順位 6 の最初の段階）: 読み出しの同期 API と手書きのヘッダー `corfs.h`。開発機（macOS）でテストが通過。Linux / Windows（MSVC）は CI で未確認。
+- 言語ラッパー（順位 6）: C ABI（`bindings/c/`、手書きのヘッダー `corfs.h`）、C++17 のヘッダーのみのラッパー（`bindings/cpp/`）、
+  .NET（`bindings/dotnet/`、`netstandard2.0` + `net8.0`）を実装済み。読み出しの同期 API のみ。
+  確認したのは開発機（macOS arm64）だけ。Linux・Windows（MSVC）・.NET Framework（`net48`）・.NET 8 ランタイムは CI（`ci.yml`、`dotnet.yml`）で未確認。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
   CI は無い（ローカルでのテストと実アプリの自己診断のみ）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
@@ -56,7 +58,7 @@
 | 3 | GDAL VSI プラグイン（段階 1・2 済: ローカルと、`/vsicurl/` 等を経由したリモートのアーカイブ。残り: 配布物、実クラウド・Linux・Windows・QGIS での検証） | L | なし | `docs/gdal-vsi-plan.md`、`bindings/gdal/README.md` |
 | 4 | アーカイブ同士の差分表示（済） | S | なし | 下記 |
 | 5 | ビューアー兼ユーティリティ（Tauri）（段階 1・2・3a 済。残り: 段階 3b = 地図プレビュー、段階 4 = 配布） | L | なし | `docs/viewer-plan.md`、`apps/viewer/README.md` |
-| 6 | C ABI・C++・.NET ラッパー（C ABI 済。残り: C++、.NET） | L | なし | 下記、`bindings/c/README.md` |
+| 6 | C ABI・C++・.NET ラッパー（済。残り: 複数 OS のネイティブライブラリを集めた NuGet パッケージと公開、非同期 API、他言語） | L | なし | 下記、`bindings/c/README.md`、`bindings/cpp/README.md`、`bindings/dotnet/README.md` |
 | 7 | WASM バインディングとエッジ関数での URL 変換 | L | なし | 下記 |
 | 8 | Python（fsspec） | M | なし | 下記 |
 | 9 | 他形式からの取り込み | M | なし | 下記 |
@@ -92,23 +94,31 @@
 - 制約: 大文字小文字のモードが異なるアーカイブ同士は比較できない。ローカルのアーカイブのみ。
 - 未測定: 完了条件としていた「1 億エントリー同士の差分が、インデックスの全走査 2 回分程度で終わること」。
 
-## 6. C ABI・C++・.NET ラッパー
+## 6. C ABI・C++・.NET ラッパー（済）
 
-当初構想の優先項目。GDAL VSI（順位 3）は C ABI を必要としないので後ろに置いた。
+当初構想の優先項目。GDAL VSI（順位 3）は C ABI を必要としないので後ろに置いた。いずれも読み出しの同期 API のみ。
 
-- C ABI（済、`bindings/c/`）: 不透明ハンドル、エラーコード、64 bit オフセット、所有権とスレッド安全性の明文化、panic を境界で止める。同期 API のみ、読み出しだけ。
-  文字列はポインタと長さで受ける（C++ の `string_view` と .NET のバイト列をそのまま渡せる）。一覧は反復ハンドル（`IEnumerable` と C++ の反復子に載せやすい）。
-  ファイルと一覧のハンドルはアーカイブを保持するので、`SafeHandle` の解放順序に依存しない。
-- C++: ヘッダーのみの薄いラッパー。**最低 C++17**（決定: 2026-12-12。GDAL・QGIS が C++17 を要求しており、利用者の環境と揃う）。
-  `std::streambuf` / `std::istream`、`std::string_view`、`std::optional` を使う。ゼロコピー参照はポインタと長さの組で提供し、
-  `std::span<const std::byte>` 版は `__cpp_lib_span` が定義されている場合（C++20 以降）にだけ有効にする。C++14 以前は C ABI を直接使う。
-- .NET: `System.IO.Stream` として公開。`SafeHandle` による寿命管理。ネイティブライブラリの各 OS 向け配布方法は着手時に決める。
-  **ターゲットは `netstandard2.0` と `net8.0` のマルチターゲット**（決定: 2026-12-12。業務で .NET Framework 4.x から使うため）。
-  - `netstandard2.0`: .NET Framework 4.6.2 以降向け。`Stream`（`Read` / `Seek` / `ReadAsync`）と `byte[]` での読み出し。ネイティブ呼び出しは `DllImport`。
-  - `net8.0`: .NET 8 以降向け。上記に加えて `Span<byte>` / `Memory<byte>` 版と、ゼロコピーの `ReadOnlySpan<byte>` 参照。
-  - 公開 API の形は両ターゲットで揃え、`net8.0` 側は追加のオーバーロードだけにする（条件付きコンパイルを最小にする）。
-  - **検証の制約**: 開発機（macOS、.NET SDK 10）ではビルドと `net8.0` 以降での実行まで。.NET Framework 上での実行は Windows が必要で、ここでは検証できない。CI の Windows ジョブで実行する。
-- 非同期 API は、必要性が具体的に確認できた言語から追加する。
+- 作ったもの:
+  - C ABI（`bindings/c/`、`libcorfs_c`）: 不透明ハンドル、エラーコード、64 bit オフセット、所有権とスレッド安全性の明文化、panic を境界で止める。
+    文字列はポインタと長さで受ける（C++ の `string_view` と .NET のバイト列をそのまま渡せる）。一覧は反復ハンドル（1,024 件ずつ取り出し、メモリは一定）。
+    ファイルと一覧のハンドルはアーカイブを保持するので、閉じる順序（`SafeHandle` の解放順序を含む）に依存しない。
+    ABI の版（`corfs_abi_version()`）は互換でない変更のときだけ上げる。
+  - C++（`bindings/cpp/include/corfs.hpp`）: ヘッダーのみの薄い RAII ラッパー。`std::optional`、`std::string_view`、`std::istream`（ローカルは mmap 領域を
+    そのまま get 領域にする。リモートは 64 KiB のバッファ）、一覧の入力範囲。失敗は `corfs::error` の 1 種類（見つからないは空の `optional`）。
+  - .NET（`bindings/dotnet/`）: `CorfsArchive` と `System.IO.Stream` の `CorfsFileStream`。ハンドルごとの `SafeHandle`、リモートだけ 64 KiB の先読み。
+    ネイティブのエラーは .NET の標準の例外型に写す（`FileNotFoundException`、`InvalidDataException` など）。
+- 決めたこと:
+  - C++ は**最低 C++17**（2026-12-12。GDAL・QGIS が C++17 を要求しており、利用者の環境と揃う）。`std::span<const std::byte>` 版は `__cpp_lib_span` が
+    定義されている場合（C++20 以降）だけ。C++14 以前は C ABI を直接使う。
+  - .NET は **`netstandard2.0` と `net8.0` のマルチターゲット**（2026-12-12。業務で .NET Framework 4.x から使うため）。公開 API の形は揃え、
+    `net8.0` は `Span<byte>` / `Memory<byte>` のオーバーロードとゼロコピー参照（`UseData`、コールバックの間だけ有効なスパン）を足すだけ。
+    ゼロコピー参照を `ReadOnlySpan<byte>` で返さないのは、`Dispose` 後に読まれると解放済みのメモリになるため。
+  - テスト用のアーカイブはリポジトリに置かず、テストの中で実際のライター（Rust のテストは `pack_dir`、.NET は `corfs pack`）で作る（フォーマットが凍結前のため）。
+  - C / C++ のテストは `cargo test -p corfs-c` からシステムのコンパイラーで実際にコンパイル・リンク・実行する（ヘッダーと実装の食い違いを捕らえる）。
+- 確認状況: 開発機（macOS arm64、Apple clang と Homebrew GCC 15、.NET SDK 10）のみ。Linux・Windows（MSVC）・.NET Framework（`net48`）・
+  .NET 8 ランタイムは CI のジョブがあるが未確認。.NET Framework の `packages.config` 形式からのネイティブライブラリの解決、実際の HTTPS は未検証。
+- 残り: 複数 OS のネイティブライブラリを集めた NuGet パッケージ（いまの `dotnet pack` はその機械のライブラリ 1 つだけを入れる）と、その公開。
+  非同期 API（必要性が具体的に確認できた言語から追加する）。他の言語（Python は順位 8、WASM は順位 7 で別に扱う）。
 
 ## 7. WASM バインディングとエッジ関数での URL 変換
 

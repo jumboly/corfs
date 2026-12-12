@@ -1,7 +1,7 @@
 # corfs-c — CORFS を読むための C ABI
 
 CORFS アーカイブを C（および C ABI を呼べる言語）から読むための共有ライブラリ・静的ライブラリと、手書きのヘッダー
-[`include/corfs.h`](include/corfs.h)。C++ と .NET のラッパー（ロードマップ順位 6 の残り）はこの上に作る。
+[`include/corfs.h`](include/corfs.h)。C++ のラッパー（[`../cpp`](../cpp/README.md)）と .NET のラッパー（[`../dotnet`](../dotnet/README.md)）はこの上にある。
 規則の正はヘッダーの冒頭のコメントで、この文書はその要約である。
 
 ## 状態
@@ -95,9 +95,12 @@ int main(void) {
 ## テスト
 
 ```shell
-cargo test -p corfs-c                        # Rust から全関数を呼ぶテスト、C99 / C++17 のプログラムのコンパイルと実行
+cargo test -p corfs-c                        # 下の 3 つすべて
 cargo test -p corfs-c --no-default-features  # URL 対応なしのビルド
 ```
 
-`tests/header.rs` は `tests/c/smoke.c` をシステムのコンパイラー（`cc` クレートで探す。Windows では MSVC）で C99 と C++17 として
-コンパイルし、このテストのために cargo が作った共有ライブラリにリンクして、実際のアーカイブで実行する。ヘッダーと実装の食い違いはここで分かる。
+- `tests/api.rs`: Rust から全関数を呼ぶ（NULL、UTF-8 でない文字列、範囲外の読み出し、壊れたアーカイブ、スレッド、巨大なディレクトリ、URL のアーカイブなど）。
+- `tests/header.rs`: `tests/c/smoke.c` をシステムのコンパイラー（`cc` クレートで探す。Windows では MSVC）で C99 と C++17 としてコンパイルし、
+  このテストのために cargo が作った共有ライブラリにリンクして、実際のアーカイブで実行する。ヘッダーと実装の食い違いはここで分かる。
+- `tests/cpp.rs`: C++ ラッパーのテスト（[`../cpp/tests/wrapper.cpp`](../cpp/tests/wrapper.cpp)）を C++17 と C++20 で同様にコンパイル・実行する。
+- `tests/common/`: 上の 3 つが共有する、テスト用アーカイブの作成、小さな HTTP サーバー、コンパイルとリンクの手順。
