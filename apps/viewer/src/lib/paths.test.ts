@@ -1,8 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { ancestors, basename, foldAscii, join, normalizeInput, parent, sameName } from './paths';
+import { ancestors, archiveName, basename, foldAscii, isUrl, join, normalizeInput, parent, sameName } from './paths';
 import { hexDump, size } from './format';
 
 describe('paths', () => {
+  it('names archives by file or URL', () => {
+    expect(archiveName('/data/a.corfs')).toBe('a.corfs');
+    expect(archiveName('C:\\data\\a.corfs')).toBe('a.corfs');
+    expect(archiveName('https://h.example/d/a.corfs')).toBe('a.corfs');
+    expect(archiveName('https://h.example/d/a.corfs?X-Amz-Signature=x/y')).toBe('a.corfs');
+    expect(archiveName('https://h.example/d/%E5%9C%B0%E5%9B%B3.corfs')).toBe('地図.corfs');
+    expect(archiveName('https://h.example/d/bad%E5.corfs')).toBe('bad%E5.corfs');
+    expect(archiveName('https://h.example')).toBe('h.example');
+    expect(archiveName('https://h.example/?q=1')).toBe('h.example');
+    expect(isUrl('HTTPS://h/a')).toBe(true);
+    expect(isUrl('s3://b/k')).toBe(true);
+    expect(isUrl('/data/a.corfs')).toBe(false);
+    expect(isUrl('C:\\a.corfs')).toBe(false);
+  });
+
   it('normalizes typed input', () => {
     expect(normalizeInput('  /a/b/  ')).toBe('a/b');
     expect(normalizeInput('/')).toBe('');

@@ -43,3 +43,23 @@ export function extensionOf(name: string): string | null {
   const i = name.lastIndexOf('.');
   return i > 0 && i < name.length - 1 ? name.slice(i + 1) : null;
 }
+
+/** `scheme://…`: a URL rather than a local path (as src-tauri/src/remote.rs `is_url`). */
+export function isUrl(s: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(s.trimStart());
+}
+
+/** The name people recognise an archive by: the file name of a local path (either
+ *  separator), or the last segment of a URL's path, decoded, without the query (the
+ *  host when the path has none). */
+export function archiveName(path: string): string {
+  if (!isUrl(path)) return basename(path.replaceAll('\\', '/'));
+  const [, host = '', rest = ''] = /^[^:]+:\/\/([^/?#]*)([^?#]*)/.exec(path) ?? [];
+  const last = basename(rest);
+  if (last === '') return host;
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last;
+  }
+}

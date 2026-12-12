@@ -6,7 +6,10 @@ import { backend } from '$backend';
 export type ArchiveId = number;
 
 export interface ArchiveInfo {
+  /** The file path, or the URL of a remote archive (without a fragment). */
   path: string;
+  /** Opened by URL: browsing works; verify, extract and search do not. */
+  remote: boolean;
   fileCount: number;
   archiveLength: number;
   blockCount: number;
@@ -122,8 +125,22 @@ export type ErrorKind =
   | 'cancelled'
   | 'busy'
   | 'exists'
+  | 'invalid_url'
+  | 'not_for_remote'
+  | 'http_not_found'
+  | 'http_denied'
+  | 'http_no_range'
+  | 'http_timeout'
+  | 'http_unreachable'
+  | 'http'
   | 'io'
   | 'internal';
+
+/** Requests made and bytes received for a remote archive since it was opened. */
+export interface RemoteStats {
+  requests: number;
+  bytes: number;
+}
 
 // ---- Stage 2b: background tasks (src-tauri/src/tasks.rs). ----
 
@@ -222,6 +239,10 @@ export interface Api {
   openArchive(path: string, expect?: string): Promise<OpenedArchive>;
   /** Native open dialog; null when cancelled. */
   pickArchive(): Promise<OpenedArchive | null>;
+  /** An http:// or https:// URL; anything else rejects with 'invalid_url'. */
+  openUrl(url: string): Promise<OpenedArchive>;
+  /** Counters of a remote archive; null for a local one. */
+  remoteStats(id: ArchiveId): Promise<RemoteStats | null>;
   closeArchive(id: ArchiveId): Promise<void>;
   /** Rejects with kind 'changed' once the file on disk changed (and closes it). */
   checkArchive(id: ArchiveId): Promise<void>;

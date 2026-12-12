@@ -1,6 +1,14 @@
 <script lang="ts" module>
   export type MenuItem =
-    | { label: string; shortcut?: string; disabled?: boolean; testid?: string; action: () => void }
+    | {
+        label: string;
+        shortcut?: string;
+        disabled?: boolean;
+        /** Why the item is disabled, shown next to it (and as its tooltip). */
+        hint?: string;
+        testid?: string;
+        action: () => void;
+      }
     | 'separator';
 </script>
 
@@ -96,11 +104,13 @@
       <button
         role="menuitem"
         disabled={item.disabled}
+        title={item.hint}
         data-testid={item.testid}
         onclick={() => run(item.action)}
       >
         <span class="label">{item.label}</span>
-        {#if item.shortcut}<span class="key">{item.shortcut}</span>{/if}
+        {#if item.hint}<span class="key">{item.hint}</span>
+        {:else if item.shortcut}<span class="key">{item.shortcut}</span>{/if}
       </button>
     {/if}
   {/each}

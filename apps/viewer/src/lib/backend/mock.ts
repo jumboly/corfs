@@ -20,6 +20,7 @@ import type {
   OpenedArchive,
   Page,
   PreviewKind,
+  RemoteStats,
   Settings,
   Sort,
   SortedPage,
@@ -27,10 +28,14 @@ import type {
 } from '../api';
 import { MAX_PAGE, SEARCH_CAP, SORT_LIMIT } from '../api';
 import { DEFAULT_LAYOUT } from '../layout';
-import { basename, extensionOf, foldAscii, join, parent } from '../paths';
+import { basename, extensionOf, foldAscii, isUrl, join, parent } from '../paths';
 
 const SAMPLE = '/Users/you/data/sample.corfs';
 const BROKEN = '/Users/you/data/broken.corfs';
+/** The remote archive (stage 3a): the sample's contents, opened by URL, as id 2. Other
+ *  URLs fail the ways a real server can (see `openUrl`). */
+const REMOTE = 'https://example.com/data/remote.corfs';
+const REMOTE_ID = 2;
 
 interface Dir {
   path: string;
@@ -296,6 +301,17 @@ function listPage(d: Dir, cursor: Cursor | null, limit: number, dirsOnly: boolea
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Requests "made" for the remote archive: one per read, plus the open. */
+let remoteCounters: RemoteStats = { requests: 0, bytes: 0 };
+const recentUrls: string[] = [];
+function fetched(id: ArchiveId, bytes: number) {
+  if (id !== REMOTE_ID) return;
+  remoteCounters = { requests: remoteCounters.requests + 1, bytes: remoteCounters.bytes + bytes };
+}
+function notForRemote(id: ArchiveId) {
+  if (id === REMOTE_ID) throw err('not_for_remote', 'not available for a remote archive (it would read the whole archive)');
+}
 const previewOf = (name: string): PreviewKind =>
   /\.(png|jpe?g|gif|webp|bmp)$/i.test(name) ? 'image' : /\.(txt|md|json|html|svg)$/i.test(name) ? 'text' : 'binary';
 
@@ -342,10 +358,12 @@ function opened(path = SAMPLE): OpenedArchive {
   let files = 0;
   for (const d of dirsOf().values()) files += d.files.length;
   changed = false;
+  const remote = isUrl(path);
   return {
-    id: 1,
+    id: remote ? REMOTE_ID : 1,
     info: {
       path,
+      remote,
       fileCount: files,
       archiveLength: 1_234_567_890,
       blockCount: 3127,
@@ -353,8 +371,8 @@ function opened(path = SAMPLE): OpenedArchive {
       rootOffset: 64,
       rootLength: 41_234,
       indexBytes: 98_765_432,
-      fingerprint: fingerprint(),
-      gdalPrefix: `/vsicorfs/${path}`,
+      fingerprint: remote ? 'remote:1234567890:0badc0de' : fingerprint(),
+      gdalPrefix: remote ? `/vsicorfs/${path.includes('?') ? `{/vsicurl/${path}}` : `/vsicurl/${path}`}` : `/vsicorfs/${path}`,
     },
   };
 }
@@ -552,11 +570,17 @@ export const backend: Api = {
   },
   async recentList() {
     return [
+      ...recentUrls.map((path) => ({ path, exists: true })),
       { path: SAMPLE, exists: !removed() },
       { path: '/Volumes/old-disk/tiles-2019.corfs', exists: false },
     ];
   },
   async openArchive(path, expect) {
+    if (isUrl(path)) {
+      const o = await backend.openUrl(path);
+      if (expect !== undefined && expect !== o.info.fingerprint) throw err('changed', 'the archive at the URL is not the same');
+      return o;
+    }
     await wait(30);
     if (path === SAMPLE && !removed()) {
       if (expect !== undefined && expect !== fingerprint()) throw err('changed', path);
@@ -571,22 +595,44 @@ export const backend: Api = {
     await wait(30);
     return opened();
   },
+  // As src-tauri/src/remote.rs: http(s) only, no credentials, fragment dropped.
+  async openUrl(input) {
+    await wait(60);
+    const url = input.trim().split('#')[0];
+    if (!isUrl(url)) throw err('invalid_url', 'not a URL (it must start with http:// or https://)');
+    if (!/^https?:\/\//i.test(url)) throw err('invalid_url', 'only http:// and https:// URLs are supported');
+    const host = /^[^:]+:\/\/([^/?]*)/.exec(url)?.[1] ?? '';
+    if (host.includes('@')) throw err('invalid_url', 'URLs with a user name or password are not supported');
+    if (host === 'unreachable.example') throw err('http_unreachable', 'bytes 0-65535: host not found');
+    if (host === 'norange.example') throw err('http_no_range', 'bytes 0-65535: server ignored the Range request (HTTP 200)');
+    if (url !== REMOTE && !url.startsWith(`${REMOTE}?`)) throw err('http_not_found', 'bytes 0-65535: HTTP 404');
+    remoteCounters = { requests: 1, bytes: 65_536 };
+    if (!url.includes('?')) {
+      recentUrls.splice(0, recentUrls.length, ...[url, ...recentUrls.filter((u) => u !== url)]);
+    }
+    return opened(url);
+  },
+  async remoteStats(id) {
+    return id === REMOTE_ID ? { ...remoteCounters } : null;
+  },
   async closeArchive() {},
   async checkArchive() {
     if (changed) throw err('changed', SAMPLE);
   },
-  async listDir(_id, dir, cursor, limit, dirsOnly): Promise<Page> {
+  async listDir(id, dir, cursor, limit, dirsOnly): Promise<Page> {
     await wait(15);
     const d = dirOf(dir);
     const page = listPage(d, cursor, limit, dirsOnly);
+    fetched(id, 40_000);
     // As the backend: a tree listing that fits in one page is shown in natural order.
     if (dirsOnly && !cursor && !page.next) page.entries.sort((a, b) => natural(a.name, b.name));
     return page;
   },
-  async listSorted(_id, dir, sort, offset, limit): Promise<SortedPage | null> {
+  async listSorted(id, dir, sort, offset, limit): Promise<SortedPage | null> {
     await wait(15);
     const d = dirOf(dir);
     const s = snapshot(d, sort);
+    if (offset === 0) fetched(id, 40_000);
     if (!s) return null;
     limit = Math.min(Math.max(limit, 1), MAX_PAGE);
     return { entries: s.slice(offset, offset + limit), total: s.length, dirs: d.dirs.length };
@@ -603,9 +649,10 @@ export const backend: Api = {
     }
     return locateKey(d, query, exact, Math.min(Math.max(limit, 1), MAX_PAGE));
   },
-  async stat(_id, path): Promise<FileInfo> {
+  async stat(id, path): Promise<FileInfo> {
     await wait(5);
     checkPath(path);
+    fetched(id, 30_000);
     const d = dirsOf().get(fold(path));
     const none = { offset: null, crc32c: null, preview: null, encoding: null };
     if (d) return { kind: 'dir', path: d.path, len: null, ...none };
@@ -639,10 +686,11 @@ export const backend: Api = {
     }
     return u;
   },
-  async readHead(_id, path, n) {
+  async readHead(id, path, n) {
     await wait(10);
     const f = findFile(path);
     if (!f) throw err('not_found', path);
+    fetched(id, Math.min(n, f.len));
     return content(f.path, f.len, n);
   },
   async onDrop(handler, hover) {
@@ -709,6 +757,7 @@ export const backend: Api = {
   },
   async startVerify(id) {
     await wait(5);
+    notForRemote(id);
     const total = opened().info.fileCount;
     return simulate({
       kind: 'verify',
@@ -722,6 +771,7 @@ export const backend: Api = {
   },
   async startExtract(id, dir, parentToken, name) {
     await wait(5);
+    notForRemote(id);
     const d = dirOf(dir);
     const parentPath = tokenPath(parentToken, 'extract_parent');
     if (name.includes('/') || name === '.' || name === '..') throw err('invalid_path', `"${name}": not a valid folder name`);
@@ -741,8 +791,9 @@ export const backend: Api = {
       note: (outcome) => (outcome === 'ok' ? { out } : { out, cleanup }),
     });
   },
-  async startSearch(_id, scope, pattern) {
+  async startSearch(id, scope, pattern) {
     await wait(5);
+    notForRemote(id);
     dirOf(scope);
     return simulateSearch(scope, pattern);
   },

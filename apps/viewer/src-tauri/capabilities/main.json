@@ -7,6 +7,8 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-open-archive",
+    "allow-open-url",
+    "allow-remote-stats",
     "allow-pick-archive",
     "allow-close-archive",
     "allow-check-archive",

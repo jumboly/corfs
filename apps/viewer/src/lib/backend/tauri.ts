@@ -15,6 +15,8 @@ export const backend: Api = {
   recentList: () => invoke('recent_list'),
   openArchive: (path, expect) => invoke('open_archive', { path, expect: expect ?? null }),
   pickArchive: () => invoke('pick_archive'),
+  openUrl: (url) => invoke('open_url', { url }),
+  remoteStats: (id) => invoke('remote_stats', { id }),
   closeArchive: (id) => invoke('close_archive', { id }),
   checkArchive: (id) => invoke('check_archive', { id }),
   listDir: (id, dir, after, limit, dirsOnly) => invoke('list_dir', { id, dir, after, limit, dirsOnly }),
@@ -27,7 +29,8 @@ export const backend: Api = {
     if (n <= 0) return new Uint8Array();
     // Bytes, not text: the preview decodes them itself in the encoding the user picks.
     const r = await fetch(url(id, path), { headers: { Range: `bytes=0-${n - 1}` } });
-    if (!r.ok) throw { kind: r.status === 404 ? 'not_found' : 'io', message: `HTTP ${r.status}` };
+    // 502: a remote archive's server failed (the scheme handler's answer).
+    if (!r.ok) throw { kind: r.status === 404 ? 'not_found' : r.status === 502 ? 'http' : 'io', message: `HTTP ${r.status}` };
     // A 200 (zero-length file, or a server that ignored the Range) may be longer.
     return new Uint8Array(await r.arrayBuffer()).slice(0, n);
   },

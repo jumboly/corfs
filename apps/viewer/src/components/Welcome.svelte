@@ -1,23 +1,29 @@
 <script lang="ts">
   import type { Recent } from '../lib/api';
-  import { basename } from '../lib/paths';
+  import { archiveName, isUrl } from '../lib/paths';
   import { t } from '../lib/strings';
 
   let {
     recent,
     busy,
     onpick,
+    onurl,
     onopen,
   }: {
     recent: Recent[];
     busy: boolean;
     onpick: () => void;
+    onurl: () => void;
     onopen: (path: string) => void;
   } = $props();
 
-  // Paths are local and may use either separator; the name is what people recognise.
-  const fileName = (p: string) => basename(p.replaceAll('\\', '/'));
-  const folder = (p: string) => p.slice(0, Math.max(0, p.length - fileName(p).length - 1));
+  // Local paths may use either separator; the name is what people recognise. A URL is
+  // shown as its last segment, and where it is up to that segment.
+  const fileName = archiveName;
+  const folder = (p: string) =>
+    isUrl(p)
+      ? p.slice(0, p.lastIndexOf('/'))
+      : p.slice(0, Math.max(0, p.length - fileName(p).length - 1));
 </script>
 
 <div class="welcome" data-testid="welcome">
@@ -30,9 +36,12 @@
     </svg>
     <h1>{t.welcomeTitle}</h1>
     <p class="muted">{t.welcomeBody}</p>
-    <button class="btn primary" onclick={onpick} disabled={busy} data-testid="open-button">
-      {busy ? t.opening : t.open}
-    </button>
+    <div class="actions">
+      <button class="btn primary" onclick={onpick} disabled={busy} data-testid="open-button">
+        {busy ? t.opening : t.open}
+      </button>
+      <button class="btn" onclick={onurl} disabled={busy} data-testid="open-url-button">{t.openUrl}</button>
+    </div>
 
     <section class="recent" aria-label={t.recent}>
       <h2>{t.recent}</h2>
@@ -98,6 +107,10 @@
   p {
     margin: 0 0 18px;
     max-width: 400px;
+  }
+  .actions {
+    display: flex;
+    gap: 8px;
   }
   .recent {
     width: 100%;

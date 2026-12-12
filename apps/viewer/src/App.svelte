@@ -11,6 +11,7 @@
     type PackResult,
     type Picked,
     type Recent,
+    type RemoteStats,
     type SearchHit,
     type TaskId,
   } from './lib/api';
@@ -21,7 +22,8 @@
   import PackDialog from './components/PackDialog.svelte';
   import SearchResults from './components/SearchResults.svelte';
   import TaskBar from './components/TaskBar.svelte';
-  import { basename, join, normalizeInput, parent } from './lib/paths';
+  import UrlDialog from './components/UrlDialog.svelte';
+  import { archiveName as nameOf, basename, join, normalizeInput, parent } from './lib/paths';
   import { int, size } from './lib/format';
   import { t } from './lib/strings';
   import { TreeNode, reveal } from './lib/tree.svelte';
@@ -78,6 +80,10 @@
   let extractDialog = $state<{ dir: string; name: string } | null>(null);
   let packDone = $state<PackResult | null>(null);
   let toolsButton: HTMLButtonElement | undefined = $state();
+  let openButton: HTMLButtonElement | undefined = $state();
+  // Stage 3a: archives opened by URL.
+  let urlDialog = $state(false);
+  let remoteStats = $state<RemoteStats | null>(null);
   /** Where focus goes when the open menu closes with Esc. */
   let menuReturn: (() => void) | null = null;
   let searchVersion = $state(0);
@@ -97,11 +103,13 @@
     },
     () => searchVersion++,
   );
-  const dialogOpen = $derived(packDialog !== null || extractDialog !== null || packDone !== null);
+  const dialogOpen = $derived(packDialog !== null || extractDialog !== null || packDone !== null || urlDialog);
   const verifyRunning = $derived(tasks.some((x) => x.kind === 'verify' && !x.end));
 
   const ci = $derived(archive?.info.caseInsensitive ?? false);
-  const archiveName = $derived(archive ? basename(archive.info.path.replaceAll('\\', '/')) : '');
+  /** Opened by URL: whole-archive scans (verify, extract, search) are not offered. */
+  const remote = $derived(archive?.info.remote ?? false);
+  const archiveName = $derived(archive ? nameOf(archive.info.path) : '');
   const fitted = $derived(fit(mainWidth, mainHeight, layout));
   const canBack = $derived.by(() => {
     void historyVersion;
@@ -132,10 +140,11 @@
       // Also stops the old archive's verify / extract (the backend cancels them first).
       if (archive) await api.closeArchive(archive.id).catch(() => {});
       archive = opened;
+      remoteStats = null;
       banner = null;
       selection = null;
       quickLook = false;
-      const r = new TreeNode(basename(opened.info.path.replaceAll('\\', '/')), '', 0);
+      const r = new TreeNode(nameOf(opened.info.path), '', 0);
       root = r;
       r.expand(opened.id);
       let start = { dir: '', select: null as string | null };
@@ -158,6 +167,21 @@
 
   const openPath = (path: string) => openWith(api.openArchive(path));
   const pick = () => openWith(api.pickArchive());
+
+  /** The toolbar's "open": a file (native dialog) or a URL. */
+  function openMenu() {
+    if (!openButton) return;
+    const r = openButton.getBoundingClientRect();
+    menuReturn = () => openButton?.focus();
+    menu = {
+      x: r.left,
+      y: r.bottom + 4,
+      items: [
+        { label: t.openFile, testid: 'open-file', action: pick },
+        { label: t.openUrl, testid: 'open-url', action: () => (urlDialog = true) },
+      ],
+    };
+  }
 
   async function closeCurrent() {
     closeSearch(false);
@@ -297,7 +321,13 @@
       items.push({ label: t.saveAs, testid: 'menu-save', action: save });
     } else {
       items.push({ label: t.openFolder, testid: 'menu-open', action: () => navigate(join(dir, entry.name)) });
-      items.push({ label: t.extractHere, testid: 'menu-extract', action: () => openExtract(join(dir, entry.name)) });
+      items.push({
+        label: t.extractHere,
+        testid: 'menu-extract',
+        disabled: remote,
+        hint: remote ? t.notForRemote : undefined,
+        action: () => openExtract(join(dir, entry.name)),
+      });
     }
     menuReturn = () => fileList?.focus();
     menu = { x, y, items };
@@ -311,7 +341,13 @@
       y,
       items: [
         { label: t.openFolder, testid: 'menu-open', action: () => navigate(path) },
-        { label: t.extractHere, testid: 'menu-extract', action: () => openExtract(path) },
+        {
+          label: t.extractHere,
+          testid: 'menu-extract',
+          disabled: remote,
+          hint: remote ? t.notForRemote : undefined,
+          action: () => openExtract(path),
+        },
       ],
     };
   }
@@ -326,12 +362,25 @@
       items: [
         { label: t.toolPack, testid: 'tool-pack', action: () => openPack(null) },
         'separator',
-        { label: t.toolVerify, testid: 'tool-verify', disabled: !archive || verifyRunning, action: verify },
-        { label: t.toolExtractAll, testid: 'tool-extract-all', disabled: !archive, action: () => openExtract('') },
+        {
+          label: t.toolVerify,
+          testid: 'tool-verify',
+          disabled: !archive || remote || verifyRunning,
+          hint: remote ? t.notForRemote : undefined,
+          action: verify,
+        },
+        {
+          label: t.toolExtractAll,
+          testid: 'tool-extract-all',
+          disabled: !archive || remote,
+          hint: remote ? t.notForRemote : undefined,
+          action: () => openExtract(''),
+        },
         {
           label: t.toolExtractHere,
           testid: 'tool-extract-here',
-          disabled: !archive || dir === '',
+          disabled: !archive || remote || dir === '',
+          hint: remote ? t.notForRemote : undefined,
           action: () => openExtract(dir),
         },
       ],
@@ -484,6 +533,12 @@
   // selection (kept aside) is what describes the place.
   $effect(() => {
     if (!archive) return;
+    // A URL with a query (a presigned URL) is never written to disk; the backend
+    // drops it too (src-tauri/src/settings.rs).
+    if (archive.info.remote && archive.info.path.includes('?')) {
+      saveSession(null);
+      return;
+    }
     const sel = searchOpen ? beforeSearch : selection;
     saveSession({
       path: archive.info.path,
@@ -515,8 +570,10 @@
 
   // The archive must not change while mapped (docs/viewer-plan.md §5): poll, and
   // close it with a warning once the file on disk differs from what was opened.
+  // A remote archive is not polled: the library checks the server's ETag and length on
+  // every response instead.
   $effect(() => {
-    if (!archive) return;
+    if (!archive || archive.info.remote) return;
     const id = archive.id;
     const timer = setInterval(() => {
       api.checkArchive(id).catch((e) => {
@@ -527,6 +584,22 @@
         }
       });
     }, 5000);
+    return () => clearInterval(timer);
+  });
+
+  // Request counters of a remote archive, while the information block shows them.
+  $effect(() => {
+    if (!archive?.info.remote || !layout.infoOpen) return;
+    const id = archive.id;
+    const poll = () =>
+      api
+        .remoteStats(id)
+        .then((s) => {
+          if (archive?.id === id) remoteStats = s;
+        })
+        .catch(() => {});
+    poll();
+    const timer = setInterval(poll, 1000);
     return () => clearInterval(timer);
   });
 
@@ -563,7 +636,7 @@
         await openWith(Promise.resolve(opened), { dir: last.dir, select: last.select });
       } catch {
         saveSession(null);
-        banner = { tone: 'warn', text: t.restoreFailed(basename(last.path.replaceAll('\\', '/'))) };
+        banner = { tone: 'warn', text: t.restoreFailed(nameOf(last.path)) };
       }
     })();
     const flush = () => flushSettings();
@@ -580,7 +653,14 @@
 
 <div class="app">
   <header class="toolbar">
-    <button class="btn" onclick={pick} disabled={busy} data-testid="toolbar-open">{t.open}</button>
+    <button
+      class="btn"
+      bind:this={openButton}
+      aria-haspopup="menu"
+      onclick={openMenu}
+      disabled={busy}
+      data-testid="toolbar-open">{t.open}</button
+    >
     {#if archive}
       <PathBar
         bind:this={pathBar}
@@ -597,6 +677,9 @@
       />
       {#if ci}
         <span class="badge" title={t.caseInsensitiveHint} data-testid="ci-badge">Aa</span>
+      {/if}
+      {#if remote}
+        <span class="badge" title={t.remoteBadgeHint} data-testid="remote-badge">{t.remoteBadge}</span>
       {/if}
       <div class="toggles" role="group">
         {#each paneToggles as { which, name, keys, shown, act } (which)}
@@ -627,9 +710,10 @@
         class="search"
         type="search"
         value={searchText}
-        placeholder={t.searchPlaceholder}
-        aria-label={t.searchLabel}
-        title={`${t.searchLabel}\n${t.searchHint}`}
+        placeholder={remote ? t.searchRemotePlaceholder : t.searchPlaceholder}
+        aria-label={remote ? t.searchRemote : t.searchLabel}
+        title={remote ? t.notForRemote : `${t.searchLabel}\n${t.searchHint}`}
+        disabled={remote}
         spellcheck="false"
         autocomplete="off"
         oninput={(e) => onSearchInput(e.currentTarget.value)}
@@ -710,8 +794,8 @@
           </button>
           {#if layout.infoOpen}
             <dl id="archive-info-body">
-              <dt>{t.archiveFile}</dt>
-              <dd class="selectable path" title={archive.info.path}>{archiveName}</dd>
+              <dt>{remote ? t.archiveUrl : t.archiveFile}</dt>
+              <dd class="selectable path" title={archive.info.path}>{remote ? archive.info.path : archiveName}</dd>
               <dt>{t.archiveFiles}</dt>
               <dd class="num">{int(archive.info.fileCount)}</dd>
               <dt>{t.archiveSize}</dt>
@@ -724,6 +808,12 @@
               <dd class="num">{t.archiveRootValue(int(archive.info.rootOffset), size(archive.info.rootLength))}</dd>
               <dt>{t.archiveCase}</dt>
               <dd>{ci ? t.archiveCaseInsensitive : t.archiveCaseSensitive}</dd>
+              {#if remote}
+                <dt>{t.archiveRequests}</dt>
+                <dd class="num" data-testid="remote-requests">{remoteStats ? int(remoteStats.requests) : '—'}</dd>
+                <dt>{t.archiveTransferred}</dt>
+                <dd class="num" data-testid="remote-bytes">{remoteStats ? size(remoteStats.bytes) : '—'}</dd>
+              {/if}
             </dl>
           {/if}
         </section>
@@ -835,7 +925,7 @@
       </section>
     </div>
   {:else}
-    <Welcome {recent} {busy} onpick={pick} onopen={openPath} />
+    <Welcome {recent} {busy} onpick={pick} onurl={() => (urlDialog = true)} onopen={openPath} />
   {/if}
 
   {#if tasks.length > 0}
@@ -878,6 +968,16 @@
       const back = menuReturn;
       menuReturn = null;
       if (restore) (back ?? (() => fileList?.focus()))();
+    }}
+  />
+{/if}
+
+{#if urlDialog}
+  <UrlDialog
+    onclose={() => (urlDialog = false)}
+    onopened={(opened) => {
+      urlDialog = false;
+      openWith(Promise.resolve(opened));
     }}
   />
 {/if}
