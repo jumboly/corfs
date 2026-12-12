@@ -11,7 +11,7 @@ mod writer;
 pub use corfs_core::{Error as FormatError, Extent, Header};
 pub use extract::extract;
 pub use reader::{Archive, DirEntry, Entries, File, Metadata};
-pub use writer::{pack_dir, ArchiveWriter, Dedup, Stats, WriteOptions};
+pub use writer::{ArchiveWriter, Dedup, Stats, WriteOptions, pack_dir};
 
 use std::fmt;
 

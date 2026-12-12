@@ -12,9 +12,9 @@ mod table;
 
 pub use dirwalk::DirWalk;
 pub use error::{Error, Result};
-pub use header::{Extent, Header, EXTENT_LEN, HEADER_LEN, MAGIC};
-pub use path::{validate_path, MAX_PATH_LEN};
-pub use table::{Cursor, Table, TableBuilder, RESTART_INTERVAL};
+pub use header::{EXTENT_LEN, Extent, HEADER_LEN, Header, MAGIC};
+pub use path::{MAX_PATH_LEN, validate_path};
+pub use table::{Cursor, RESTART_INTERVAL, Table, TableBuilder};
 
 /// Upper bound for an index block (spec §4.5). The root table has none.
 pub const MAX_BLOCK_LEN: u64 = 16 << 20;

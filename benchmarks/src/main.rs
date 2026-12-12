@@ -54,7 +54,7 @@ fn hash(x: u64) -> u64 {
 fn rusage() -> [i64; 18] {
     #[repr(C)]
     struct RUsage([i64; 18]);
-    extern "C" {
+    unsafe extern "C" {
         fn getrusage(who: i32, r: *mut RUsage) -> i32;
     }
     let mut r = RUsage([0; 18]);
@@ -154,7 +154,7 @@ fn blank_variant(z: u32, x: u64, y: u64) -> Option<usize> {
     (h % 100 < 25).then_some(((h >> 32) % 3) as usize)
 }
 
-fn gen(out: &Path) {
+fn generate(out: &Path) {
     let blanks: Vec<Vec<u8>> = [(1, 120usize), (2, 340), (3, 910)]
         .iter()
         .map(|&(seed, len)| {
@@ -975,7 +975,7 @@ fn main() {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let p = |i: usize| Path::new(a[i]);
     match a.get(1).copied() {
-        Some("gen") => gen(p(2)),
+        Some("gen") => generate(p(2)),
         Some("pack") => pack(p(2), p(3), a[4]),
         Some("zip") => make_zip(p(2), p(3)),
         Some("open") => open_bench(a[2], p(3)),

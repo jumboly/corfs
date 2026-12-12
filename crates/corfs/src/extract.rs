@@ -25,7 +25,7 @@ pub fn extract(archive: &Archive, out_dir: &Path) -> Result<u64> {
             return Err(Error::InvalidInput(format!(
                 "{}: exists and is not a directory",
                 out_dir.display()
-            )))
+            )));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(out_dir)?,
         Err(e) => return Err(e.into()),

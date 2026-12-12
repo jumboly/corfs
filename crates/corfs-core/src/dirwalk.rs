@@ -1,4 +1,4 @@
-use crate::{validate_path, Error, Extent, Result, Table};
+use crate::{Error, Extent, Result, Table, validate_path};
 
 /// Sans-I/O listing of the immediate children of one directory across index blocks.
 ///

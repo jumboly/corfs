@@ -3,7 +3,7 @@
 
 use corfs::remote::{RangeSource, RemoteArchive};
 use corfs::{DirEntry, Metadata};
-use corfs_core::{crc32c, Extent, Table, TableBuilder, HEADER_LEN, MAX_BLOCK_LEN};
+use corfs_core::{Extent, HEADER_LEN, MAX_BLOCK_LEN, Table, TableBuilder, crc32c};
 use std::ops::Range;
 
 /// Runs every table operation on `bytes` (must never panic) and, when `validate`

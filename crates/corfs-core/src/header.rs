@@ -1,4 +1,4 @@
-use crate::{crc32c, Error, Result};
+use crate::{Error, Result, crc32c};
 
 pub const HEADER_LEN: usize = 64;
 pub const EXTENT_LEN: usize = 20;

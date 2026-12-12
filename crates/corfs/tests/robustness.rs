@@ -4,9 +4,9 @@
 //! Hostile archives are built with `corfs_core::TableBuilder`/`Header` directly, so
 //! they bypass every check of `ArchiveWriter` but still carry correct CRCs.
 
-use corfs::{extract, pack_dir, Archive, ArchiveWriter, Dedup, Error, FormatError, Metadata};
+use corfs::{Archive, ArchiveWriter, Dedup, Error, FormatError, Metadata, extract, pack_dir};
 use corfs::{File, WriteOptions};
-use corfs_core::{crc32c, Extent, Header, Table, TableBuilder};
+use corfs_core::{Extent, Header, Table, TableBuilder, crc32c};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -410,10 +410,12 @@ fn extract_and_symlinked_output_paths() {
     let err = extract(&a, &link).expect_err("symlinked out_dir");
     assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
     assert!(listing(&real).is_empty());
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 
     // A new output directory below a symlinked parent: created in the link's target.
     let parent_real = tmp.path().join("parent-real");

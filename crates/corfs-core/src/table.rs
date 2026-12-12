@@ -4,8 +4,8 @@
 //! may return an error or a wrong answer, but every access is bounds-checked and
 //! every loop is bounded, so they never panic or hang.
 
-use crate::header::{Extent, EXTENT_LEN};
-use crate::{Error, Result, MAX_PATH_LEN};
+use crate::header::{EXTENT_LEN, Extent};
+use crate::{Error, MAX_PATH_LEN, Result};
 
 pub const RESTART_INTERVAL: usize = 16;
 const MAX_VARINT: usize = MAX_PATH_LEN;

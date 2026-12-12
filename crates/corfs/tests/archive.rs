@@ -1,4 +1,4 @@
-use corfs::{extract, pack_dir, Archive, ArchiveWriter, Dedup, Error, Metadata, WriteOptions};
+use corfs::{Archive, ArchiveWriter, Dedup, Error, Metadata, WriteOptions, extract, pack_dir};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};

@@ -12,7 +12,7 @@ mod http;
 pub use http::HttpSource;
 
 use crate::{DirEntry, Error, Metadata, Result};
-use corfs_core::{crc32c, DirWalk, Extent, Header, Table, HEADER_LEN, MAX_BLOCK_LEN};
+use corfs_core::{DirWalk, Extent, HEADER_LEN, Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};

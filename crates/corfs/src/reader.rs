@@ -1,6 +1,6 @@
 use crate::{ConflictCheck, Error, Result};
 use corfs_core::{
-    crc32c, validate_path, Cursor, DirWalk, Extent, Header, Table, HEADER_LEN, MAX_BLOCK_LEN,
+    Cursor, DirWalk, Extent, HEADER_LEN, Header, MAX_BLOCK_LEN, Table, crc32c, validate_path,
 };
 use memmap2::Mmap;
 use std::io::{self, Read, Seek, SeekFrom};

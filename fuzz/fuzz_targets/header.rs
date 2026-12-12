@@ -1,7 +1,7 @@
 #![no_main]
 //! `Header::parse` on arbitrary bytes; whatever it accepts must re-encode byte for byte.
 //! An odd byte after the header re-seals the CRC so mutations reach the later checks.
-use corfs_core::{crc32c, Header, HEADER_LEN};
+use corfs_core::{HEADER_LEN, Header, crc32c};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

@@ -115,7 +115,7 @@ impl HttpSource {
             _ => {
                 return Err(Fatal(format!(
                     "Content-Range {content_range:?} does not match bytes={offset}-{last}"
-                )))
+                )));
             }
         };
         if let Some(cl) = header("content-length") {
@@ -135,7 +135,7 @@ impl HttpSource {
                 Some(_) => {
                     return Err(Fatal(
                         "archive changed on the server (ETag or length differs)".into(),
-                    ))
+                    ));
                 }
             }
         }
@@ -178,7 +178,7 @@ impl RangeSource for HttpSource {
                 }
                 // The URL is left out on purpose: presigned URLs carry credentials.
                 Err(Failure::Transient(why) | Failure::Fatal(why)) => {
-                    return Err(Error::Remote(format!("bytes {offset}-{last}: {why}")))
+                    return Err(Error::Remote(format!("bytes {offset}-{last}: {why}")));
                 }
             }
         }

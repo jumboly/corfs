@@ -3,7 +3,7 @@
 //! the mode: odd = re-seal the CRCs after mutation so the parsers behind the checksum
 //! comparisons get exercised, even = take the bytes as they are.
 use corfs::remote::{RemoteArchive, RemoteOptions};
-use corfs_fuzz::{crawl, fix_crcs, input_path, MemSource};
+use corfs_fuzz::{MemSource, crawl, fix_crcs, input_path};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
