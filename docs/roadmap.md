@@ -52,6 +52,11 @@
   `std::streambuf` / `std::istream`、`std::string_view`、`std::optional` を使う。ゼロコピー参照はポインタと長さの組で提供し、
   `std::span<const std::byte>` 版は `__cpp_lib_span` が定義されている場合（C++20 以降）にだけ有効にする。C++14 以前は C ABI を直接使う。
 - .NET: `System.IO.Stream` として公開。`SafeHandle` による寿命管理。ネイティブライブラリの各 OS 向け配布方法は着手時に決める。
+  **ターゲットは `netstandard2.0` と `net8.0` のマルチターゲット**（決定: 2026-12-12。業務で .NET Framework 4.x から使うため）。
+  - `netstandard2.0`: .NET Framework 4.6.2 以降向け。`Stream`（`Read` / `Seek` / `ReadAsync`）と `byte[]` での読み出し。ネイティブ呼び出しは `DllImport`。
+  - `net8.0`: .NET 8 以降向け。上記に加えて `Span<byte>` / `Memory<byte>` 版と、ゼロコピーの `ReadOnlySpan<byte>` 参照。
+  - 公開 API の形は両ターゲットで揃え、`net8.0` 側は追加のオーバーロードだけにする（条件付きコンパイルを最小にする）。
+  - **検証の制約**: 開発機（macOS、.NET SDK 10）ではビルドと `net8.0` 以降での実行まで。.NET Framework 上での実行は Windows が必要で、ここでは検証できない。CI の Windows ジョブで実行する。
 - 非同期 API は、必要性が具体的に確認できた言語から追加する。
 
 ## 7. WASM バインディングとエッジ関数での URL 変換
