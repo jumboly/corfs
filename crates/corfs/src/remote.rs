@@ -13,7 +13,7 @@ pub use http::HttpSource;
 
 use crate::index::{self, Index};
 use crate::{DirEntry, Error, Metadata, Result};
-use corfs_core::{Header, MAX_BLOCK_LEN, Table, crc32c};
+use corfs_core::{Extent, Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
@@ -42,12 +42,23 @@ pub trait RangeSource: Send + Sync {
 /// spare the second request for bigger roots but costs transfer on every open.
 const OPEN_PREFIX: u64 = 64 << 10;
 
+/// Largest request [`RemoteArchive::get_many`] makes by merging files. It bounds the
+/// temporary buffer that merged files share before they are sliced apart; a file
+/// larger than this is still fetched whole, in a request of its own.
+const MAX_MERGED_LEN: u64 = 16 << 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteOptions {
     /// Upper bound on the bytes of index blocks kept in memory (LRU).
     pub block_cache_bytes: usize,
     /// Refuse archives whose root table is larger (the root stays in memory while open).
     pub max_root_bytes: u64,
+    /// [`RemoteArchive::get_many`] fetches two files in one request when at most this
+    /// many unneeded bytes lie between them, on the assumption that transferring them
+    /// costs less than another round trip. Where that break-even lies depends on the
+    /// network's latency and bandwidth; the default (64 KiB) is a guess that has not
+    /// been validated by timing. 0 still merges files that are directly adjacent.
+    pub merge_gap_bytes: u64,
 }
 
 impl Default for RemoteOptions {
@@ -55,6 +66,7 @@ impl Default for RemoteOptions {
         RemoteOptions {
             block_cache_bytes: 64 << 20,
             max_root_bytes: 256 << 20,
+            merge_gap_bytes: 64 << 10,
         }
     }
 }
@@ -75,6 +87,7 @@ struct Inner {
     header: Header,
     root: Vec<u8>,
     cache: BlockCache,
+    merge_gap: u64,
 }
 
 impl RemoteArchive {
@@ -126,6 +139,7 @@ impl RemoteArchive {
                 header,
                 root,
                 cache: BlockCache::new(opts.block_cache_bytes),
+                merge_gap: opts.merge_gap_bytes,
             }),
         })
     }
@@ -159,6 +173,71 @@ impl RemoteArchive {
             });
         }
         Ok(Some(data))
+    }
+
+    /// Whole contents of several files, in the order of `paths`; `None` where a path is
+    /// not a file. The result is what [`get`](Self::get) would return for each path
+    /// (same lookup, same range checks and per-file CRC check), but file data that lies
+    /// close together in the archive is fetched in one request: see
+    /// [`plan_ranges`] and [`RemoteOptions::merge_gap_bytes`]. A file shared by several
+    /// paths (deduplicated, or a path given twice) is fetched once.
+    ///
+    /// Index blocks are looked up first, path by path, as `get` does. Then the planned
+    /// requests are made one after another. Any failed request or CRC mismatch fails
+    /// the whole call; no partial results are returned.
+    ///
+    /// Peak memory is the results plus one merged request buffer, which is at most
+    /// 16 MiB, or the size of a single file (or overlapping files) larger than that.
+    pub fn get_many(&self, paths: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+        let alen = self.inner.header.archive_length;
+        let mut out = Vec::with_capacity(paths.len());
+        // (position in `paths`, extent) of every file found.
+        let mut found: Vec<(usize, Extent)> = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            let Some(e) = index::file(self, path)? else {
+                out.push(None);
+                continue;
+            };
+            // Before any request, as in `get`: a corrupt length must fail here rather
+            // than become a huge allocation.
+            e.check_within(alen)?;
+            out.push(Some(Vec::new()));
+            found.push((i, e));
+        }
+        let check = |i: usize, e: &Extent, data: &[u8]| {
+            if crc32c(data) == e.crc32c {
+                return Ok(());
+            }
+            Err(Error::Corrupt {
+                at: paths.get(i).copied().unwrap_or_default().to_owned(),
+                cause: corfs_core::Error::ChecksumMismatch,
+            })
+        };
+        // Empty files are in no planned request but are checked like `get` checks them.
+        for (i, e) in found.iter().filter(|(_, e)| e.length == 0) {
+            check(*i, e, &[])?;
+        }
+        let extents: Vec<Extent> = found.iter().map(|(_, e)| *e).collect();
+        for r in plan_ranges(&extents, self.inner.merge_gap, MAX_MERGED_LEN)? {
+            let mut buf = read_exact(&*self.inner.source, r.offset, r.len)?;
+            let single = r.members.len() == 1;
+            for &m in &r.members {
+                let &(i, e) = found.get(m).ok_or(corfs_core::Error::Truncated)?;
+                let data = slice_member(&buf, r.offset, &e)?;
+                check(i, &e, data)?;
+                let data = if single {
+                    // The request is exactly this file: hand over the buffer instead
+                    // of copying it, so a large file is not held twice.
+                    std::mem::take(&mut buf)
+                } else {
+                    data.to_vec()
+                };
+                if let Some(slot) = out.get_mut(i) {
+                    *slot = Some(data);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// `""` is the root directory. A file costs at most one block fetch (shared with a
@@ -240,6 +319,86 @@ impl Index for RemoteArchive {
     fn block(&self, i: usize) -> Result<Arc<[u8]>> {
         self.fetch_block(i)
     }
+}
+
+/// One request planned by [`plan_ranges`]: `len` bytes at `offset`, holding every
+/// extent listed in `members` (indices into the planner's input) entirely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedRange {
+    pub offset: u64,
+    pub len: u64,
+    pub members: Vec<usize>,
+}
+
+/// Plans the requests that fetch `extents` (pure: no I/O), merging nearby ones so
+/// that several files cost one round trip.
+///
+/// - The result is sorted by offset and the ranges are disjoint; each non-empty
+///   extent is a member of exactly one range, which contains it whole (a file is never
+///   split across requests). Empty extents need no bytes and are in no range.
+/// - Identical and overlapping extents always share a range, so no byte is requested
+///   twice.
+/// - Neighbouring ranges merge when at most `max_gap` unneeded bytes lie between them
+///   and the merged range stays within `max_len`. Only an extent (or a group of
+///   overlapping extents) that is itself longer than `max_len` yields a longer range.
+///
+/// Fails only if an extent's end overflows `u64` (possible only with a corrupt index).
+pub fn plan_ranges(extents: &[Extent], max_gap: u64, max_len: u64) -> Result<Vec<PlannedRange>> {
+    let mut order = Vec::with_capacity(extents.len());
+    for (i, e) in extents.iter().enumerate() {
+        if e.length > 0 {
+            let end = e
+                .end()
+                .ok_or(corfs_core::Error::Corrupt("extent overflows"))?;
+            order.push((e.offset, end, i));
+        }
+    }
+    order.sort_unstable();
+    // First the groups of overlapping extents, which must not be split; then greedy
+    // merging of neighbouring groups, which is where `max_gap` and `max_len` apply.
+    let mut groups: Vec<(u64, u64, Vec<usize>)> = Vec::new();
+    for (start, end, i) in order {
+        match groups.last_mut() {
+            Some((_, e, members)) if start < *e => {
+                *e = (*e).max(end);
+                members.push(i);
+            }
+            _ => groups.push((start, end, vec![i])),
+        }
+    }
+    let mut out: Vec<PlannedRange> = Vec::new();
+    for (start, end, mut members) in groups {
+        if let Some(r) = out.last_mut() {
+            // Groups are sorted and disjoint, so `start >= r.offset + r.len` and
+            // `end > r.offset`: neither subtraction underflows, and the sum cannot
+            // overflow because it is the end of an earlier extent.
+            let gap = start - (r.offset + r.len);
+            if gap <= max_gap && end - r.offset <= max_len {
+                r.len = end - r.offset;
+                r.members.append(&mut members);
+                continue;
+            }
+        }
+        out.push(PlannedRange {
+            offset: start,
+            len: end - start,
+            members,
+        });
+    }
+    Ok(out)
+}
+
+/// The bytes of `e` within a request buffer that starts at archive offset `at`.
+fn slice_member<'a>(buf: &'a [u8], at: u64, e: &Extent) -> Result<&'a [u8]> {
+    let start = e
+        .offset
+        .checked_sub(at)
+        .and_then(|s| usize::try_from(s).ok());
+    let len = usize::try_from(e.length).ok();
+    start
+        .zip(len)
+        .and_then(|(s, l)| buf.get(s..s.checked_add(l)?))
+        .ok_or_else(|| corfs_core::Error::Truncated.into())
 }
 
 /// The root table, from the prefix where it lies there and with at most one request

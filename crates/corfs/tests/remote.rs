@@ -127,7 +127,7 @@ fn write(path: &std::path::Path, block_size: usize, model: &Model) {
 fn write_opts(path: &std::path::Path, opts: WriteOptions, model: &Model) {
     let mut w = ArchiveWriter::create(path, opts).unwrap();
     let mut files: Vec<_> = model.iter().collect();
-    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
+    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), opts.case_insensitive));
     for (p, d) in files {
         w.add(p, &mut d.as_slice()).unwrap();
     }
@@ -898,4 +898,502 @@ fn open_requests_by_root_position() {
         RemoteArchive::open(liar, RemoteOptions::default()),
         Err(Error::Remote(_))
     ));
+}
+
+// ---- get_many ----------------------------------------------------------------------
+
+fn open_gap(src: &Src, merge_gap_bytes: u64) -> RemoteArchive {
+    let opts = RemoteOptions {
+        merge_gap_bytes,
+        ..Default::default()
+    };
+    RemoteArchive::open(src.clone(), opts).unwrap()
+}
+
+/// Every file's extent, by path as spelled in the archive.
+fn extents_of(path: &std::path::Path) -> BTreeMap<String, corfs::Extent> {
+    let local = Archive::open(path).unwrap();
+    let mut out = BTreeMap::new();
+    let mut e = local.entries();
+    while let Some(entry) = e.next().unwrap() {
+        if let corfs::Entry::File { path, extent, .. } = entry {
+            out.insert(path.to_owned(), extent);
+        }
+    }
+    out
+}
+
+/// xorshift: deterministic, so a failure names a reproducible case.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// `get_many` of random selections (duplicates, missing paths, directories, empty and
+/// deduplicated files, wrong case where the archive ignores it) equals per-path `get`,
+/// for several gap settings, including an error for an invalid path.
+fn check_get_many_matches_get(bytes: Vec<u8>, pool: &[String]) {
+    let src = Src::new(bytes);
+    for gap in [0, 1, 40, 64 << 10, u64::MAX] {
+        let a = open_gap(&src, gap);
+        let mut rng = Rng(gap ^ 0x5DEE_CE66);
+        for round in 0..300 {
+            let n = rng.below(12);
+            let paths: Vec<&str> = (0..n)
+                .map(|_| pool[rng.below(pool.len())].as_str())
+                .collect();
+            let want: Result<Vec<_>> = paths.iter().map(|p| a.get(p)).collect();
+            match (a.get_many(&paths), want) {
+                (Ok(got), Ok(want)) => assert_eq!(got, want, "gap {gap}, round {round}: {paths:?}"),
+                (Err(_), Err(_)) => {}
+                (got, want) => panic!("gap {gap}, {paths:?}: {got:?} vs {want:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn get_many_matches_get() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.corfs");
+    let mut m = model();
+    // Copies of other files' contents, near and far, for deduplication.
+    for (i, src) in ["a/f01", "c/f03", "f05", "a/b/f02"].iter().enumerate() {
+        let d = m[*src].clone();
+        m.insert(format!("a/dup{i}"), d.clone());
+        m.insert(format!("日本/dup{i}"), d);
+    }
+    let opts = WriteOptions {
+        block_size: 64,
+        dedup: corfs::Dedup::Archive,
+        ..Default::default()
+    };
+    write_opts(&path, opts, &m);
+    let mut pool: Vec<String> = m.keys().cloned().collect();
+    pool.extend(
+        [
+            "", "a", "a/b", "日本", "missing", "a/f0", "A/F01", "/bad", "a//b",
+        ]
+        .map(String::from),
+    );
+    check_get_many_matches_get(std::fs::read(&path).unwrap(), &pool);
+}
+
+#[test]
+fn get_many_matches_get_case_insensitive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.corfs");
+    let mut m = Model::new();
+    for (k, (p, d)) in model().into_iter().enumerate() {
+        // Mixed-case names (a directory keeps one spelling), so that queries in
+        // another case must be folded.
+        let p = match p.rsplit_once('/') {
+            Some((dir, name)) if k % 2 == 0 => format!("{dir}/{}", name.to_uppercase()),
+            None if k % 2 == 0 => p.to_uppercase(),
+            _ => p,
+        };
+        m.insert(p, d);
+    }
+    let opts = WriteOptions {
+        block_size: 64,
+        case_insensitive: true,
+        dedup: corfs::Dedup::Archive,
+        ..Default::default()
+    };
+    write_opts(&path, opts, &m);
+    let mut pool: Vec<String> = Vec::new();
+    for p in m.keys() {
+        pool.extend([p.clone(), p.to_lowercase(), p.to_uppercase()]);
+    }
+    pool.extend(["", "A", "a/B", "missing"].map(String::from));
+    let bytes = std::fs::read(&path).unwrap();
+    let a = open(&Src::new(bytes.clone()));
+    // Wrong-case queries really find files, or the comparison would prove little.
+    let wrong = m.keys().find(|p| p.contains('F')).unwrap().to_lowercase();
+    assert!(a.get_many(&[&wrong]).unwrap()[0].is_some(), "{wrong}");
+    check_get_many_matches_get(bytes, &pool);
+}
+
+/// A small archive whose data layout is known: `a/0`..`a/9` (100 bytes each) back to
+/// back, then `b/big` (1000 bytes), then `c/0`, `c/1` (50 bytes), `d/empty`, and
+/// `e/x`, `e/y`, `f/z` with one shared (deduplicated) content.
+fn counted_archive(tmp: &tempfile::TempDir) -> (Vec<u8>, BTreeMap<String, corfs::Extent>, Model) {
+    let path = tmp.path().join("t.corfs");
+    let mut m = Model::new();
+    for i in 0..10u8 {
+        m.insert(format!("a/{i}"), vec![i; 100]);
+    }
+    m.insert("b/big".into(), vec![0xB; 1000]);
+    m.insert("c/0".into(), vec![0xC0; 50]);
+    m.insert("c/1".into(), vec![0xC1; 50]);
+    m.insert("d/empty".into(), vec![]);
+    for p in ["e/x", "e/y", "f/z"] {
+        m.insert(p.into(), b"shared content".to_vec());
+    }
+    let opts = WriteOptions {
+        block_size: 64,
+        dedup: corfs::Dedup::Archive,
+        ..Default::default()
+    };
+    write_opts(&path, opts, &m);
+    let ext = extents_of(&path);
+    // The layout the assertions below rely on.
+    assert_eq!(ext["a/9"].offset, ext["a/0"].offset + 900);
+    assert_eq!(ext["b/big"].offset, ext["a/9"].offset + 100);
+    assert_eq!(ext["c/0"].offset, ext["b/big"].offset + 1000);
+    assert_eq!(ext["e/y"], ext["e/x"]);
+    assert_eq!(ext["f/z"], ext["e/x"]);
+    (std::fs::read(&path).unwrap(), ext, m)
+}
+
+/// Looks every path up once, so that the following requests are data only.
+fn warm(a: &RemoteArchive, src: &Src, m: &Model) {
+    for p in m.keys() {
+        a.metadata(p).unwrap();
+    }
+    src.take_log();
+}
+
+#[test]
+fn get_many_request_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bytes, ext, m) = counted_archive(&tmp);
+    let src = Src::new(bytes);
+    let a = open_gap(&src, 1000);
+    warm(&a, &src, &m);
+    let want = |paths: &[&str]| -> Vec<Option<Vec<u8>>> {
+        paths.iter().map(|p| m.get(*p).cloned()).collect()
+    };
+
+    assert!(a.get_many(&[]).unwrap().is_empty());
+    assert_eq!(src.take_log(), vec![], "empty input: no request");
+
+    // Ten adjacent files, asked in any order: one request for exactly their union.
+    let tens: Vec<String> = (0..10).rev().map(|i| format!("a/{i}")).collect();
+    let tens: Vec<&str> = tens.iter().map(String::as_str).collect();
+    assert_eq!(a.get_many(&tens).unwrap(), want(&tens));
+    assert_eq!(src.take_log(), vec![(ext["a/0"].offset, 1000)]);
+
+    // Gap boundary: `b/big` (1000 bytes) lies between `a/9` and `c/0`.
+    let across = ["c/0", "a/9"];
+    assert_eq!(a.get_many(&across).unwrap(), want(&across));
+    assert_eq!(
+        src.take_log(),
+        vec![(ext["a/9"].offset, 1150)],
+        "gap = max_gap"
+    );
+    let narrow = open_gap(&src, 999);
+    warm(&narrow, &src, &m);
+    assert_eq!(narrow.get_many(&across).unwrap(), want(&across));
+    assert_eq!(
+        src.take_log(),
+        vec![(ext["a/9"].offset, 100), (ext["c/0"].offset, 50)],
+        "gap = max_gap + 1"
+    );
+    // Gap 0 still merges directly adjacent files.
+    let zero = open_gap(&src, 0);
+    warm(&zero, &src, &m);
+    let pair = ["c/1", "c/0"];
+    assert_eq!(zero.get_many(&pair).unwrap(), want(&pair));
+    assert_eq!(src.take_log(), vec![(ext["c/0"].offset, 100)]);
+
+    // Deduplicated files and repeated paths: fetched once, each position its own copy.
+    let dups = ["e/x", "f/z", "e/y", "e/x", "missing", "a", "d/empty"];
+    assert_eq!(a.get_many(&dups).unwrap(), want(&dups));
+    let e = ext["e/x"];
+    assert_eq!(src.take_log(), vec![(e.offset, e.length)]);
+
+    // Nothing that needs data: no request at all (the index is warm).
+    let none = ["d/empty", "missing", "a", "d/empty"];
+    assert_eq!(a.get_many(&none).unwrap(), want(&none));
+    assert_eq!(src.take_log(), vec![]);
+
+    // A failed range fails the whole call; a retry succeeds.
+    src.0.fail_once.lock().unwrap().insert(ext["a/0"].offset);
+    assert!(matches!(a.get_many(&tens), Err(Error::Remote(_))));
+    assert_eq!(src.take_log().len(), 1);
+    assert_eq!(a.get_many(&tens).unwrap(), want(&tens));
+    assert_eq!(src.take_log().len(), 1);
+
+    // Cold: the index blocks of the paths (the same ones `get` would fetch), then data.
+    let cold = open_gap(&src, 1000);
+    src.take_log();
+    let five = ["a/0", "a/1", "a/2", "a/3", "a/4"];
+    assert_eq!(cold.get_many(&five).unwrap(), want(&five));
+    let log = src.take_log();
+    assert_eq!(log.last(), Some(&(ext["a/0"].offset, 500)));
+    let fresh = open_gap(&src, 1000);
+    src.take_log();
+    for p in five {
+        fresh.metadata(p).unwrap();
+    }
+    assert_eq!(
+        src.take_log(),
+        log[..log.len() - 1],
+        "same block fetches as lookups"
+    );
+}
+
+#[test]
+fn get_many_detects_a_corrupt_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut bytes, ext, m) = counted_archive(&tmp);
+    bytes[(ext["a/5"].offset + 42) as usize] ^= 1;
+    let src = Src::new(bytes);
+    let a = open_gap(&src, 1000);
+    let all: Vec<&str> = m.keys().map(String::as_str).collect();
+    match a.get_many(&all) {
+        Err(Error::Corrupt { at, .. }) => assert_eq!(at, "a/5"),
+        r => panic!("expected a CRC error, got {r:?}"),
+    }
+    // The same request without the corrupt file is fine.
+    let rest: Vec<&str> = all.iter().copied().filter(|p| *p != "a/5").collect();
+    let got = a.get_many(&rest).unwrap();
+    for (p, g) in rest.iter().zip(got) {
+        assert_eq!(g.as_ref(), m.get(*p), "{p}");
+    }
+}
+
+/// Requests (index blocks / data) and bytes of one operation on a fresh or warm archive.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+struct Cost {
+    block_reqs: usize,
+    data_reqs: usize,
+    data_bytes: u64,
+}
+
+impl std::fmt::Display for Cost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} block + {} data requests, {} data bytes",
+            self.block_reqs, self.data_reqs, self.data_bytes
+        )
+    }
+}
+
+/// Runs `op` and splits what it requested into index-block and data requests.
+fn cost(src: &Src, blocks: &HashSet<(u64, u64)>, op: impl FnOnce()) -> Cost {
+    src.take_log();
+    op();
+    let mut c = Cost::default();
+    for r in src.take_log() {
+        if blocks.contains(&r) {
+            c.block_reqs += 1;
+        } else {
+            c.data_reqs += 1;
+            c.data_bytes += r.1;
+        }
+    }
+    c
+}
+
+/// `(offset, length)` of every index block.
+fn block_set(bytes: &[u8]) -> HashSet<(u64, u64)> {
+    let h = Header::parse(bytes).unwrap();
+    let r = h.root;
+    let root = Table::parse(&bytes[r.offset as usize..(r.offset + r.length) as usize]).unwrap();
+    let mut out = HashSet::new();
+    let mut c = root.cursor(0).unwrap();
+    while let Some((_, e)) = c.next().unwrap() {
+        out.insert((e.offset, e.length));
+    }
+    out
+}
+
+/// `get_many(paths)` against one `get` per path, each on a fresh archive (cold index)
+/// and again with the index warm. Returns (many cold, gets cold, many warm, gets warm).
+fn compare(src: &Src, blocks: &HashSet<(u64, u64)>, gap: u64, paths: &[&str]) -> [Cost; 4] {
+    let a = open_gap(src, gap);
+    let many_cold = cost(src, blocks, || {
+        a.get_many(paths).unwrap();
+    });
+    let many_warm = cost(src, blocks, || {
+        a.get_many(paths).unwrap();
+    });
+    let b = open_gap(src, gap);
+    let gets_cold = cost(src, blocks, || {
+        for p in paths {
+            b.get(p).unwrap().unwrap();
+        }
+    });
+    let gets_warm = cost(src, blocks, || {
+        for p in paths {
+            b.get(p).unwrap().unwrap();
+        }
+    });
+    [many_cold, gets_cold, many_warm, gets_warm]
+}
+
+fn report(label: &str, c: &[Cost; 4]) {
+    eprintln!("{label}");
+    eprintln!("  cold  get_many: {}", c[0]);
+    eprintln!("  cold  get x{:<4} {}", "", c[1]);
+    eprintln!("  warm  get_many: {}", c[2]);
+    eprintln!("  warm  get x{:<4} {}", "", c[3]);
+}
+
+/// Deterministic incompressible-looking bytes, so that nothing deduplicates.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    (0..len).map(|_| r.below(256) as u8).collect()
+}
+
+/// Scenario (a): Shapefile datasets packed with `pack_dir`. Prints the measured counts
+/// (`cargo test -p corfs --test remote scenario -- --nocapture`).
+#[test]
+fn scenario_shapefiles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m = Model::new();
+    let mut seed = 1;
+    for city in ["kobe", "kyoto", "nara", "osaka"] {
+        for (k, name) in ["buildings", "rivers", "roads"].iter().enumerate() {
+            // Records drive the sizes as in real Shapefiles: .shx is 100 + 8 bytes per
+            // record, .dbf a fixed-width row per record, .shp the geometry.
+            let records = 1500 + 700 * k + city.len() * 100;
+            let sizes = [
+                ("cpg", 5),
+                ("dbf", 33 + 32 * 4 + records * 60),
+                ("prj", 420),
+                ("shp", 100 + records * 120),
+                ("shx", 100 + records * 8),
+            ];
+            for (ext, len) in sizes {
+                seed += 1;
+                m.insert(format!("map/{city}/{name}.{ext}"), noise(seed, len));
+            }
+        }
+        for (other, len) in [
+            ("README.txt", 2_000),
+            ("metadata.xml", 9_000),
+            ("thumb.png", 40_000),
+        ] {
+            seed += 1;
+            m.insert(format!("map/{city}/{other}"), noise(seed, len));
+        }
+    }
+    write_tree(&tmp.path().join("src"), &m);
+    let dst = tmp.path().join("shp.corfs");
+    corfs::pack_dir(&tmp.path().join("src"), &dst, WriteOptions::default()).unwrap();
+    let bytes = std::fs::read(&dst).unwrap();
+    let ext = extents_of(&dst);
+    let blocks = block_set(&bytes);
+    let src = Src::new(bytes);
+    let default_gap = RemoteOptions::default().merge_gap_bytes;
+
+    let set = |exts: &[&str]| -> Vec<String> {
+        exts.iter()
+            .map(|e| format!("map/osaka/roads.{e}"))
+            .collect()
+    };
+    let total = |paths: &[String]| paths.iter().map(|p| ext[p].length).sum::<u64>();
+    eprintln!(
+        "scenario (a): {} files, {} index blocks, {} bytes",
+        m.len(),
+        blocks.len(),
+        src.0.data.len()
+    );
+    for p in set(&["cpg", "dbf", "prj", "shp", "shx"]) {
+        eprintln!("  {p}: {} bytes at {}", ext[&p].length, ext[&p].offset);
+    }
+
+    let five = set(&["cpg", "dbf", "prj", "shp", "shx"]);
+    let five: Vec<&str> = five.iter().map(String::as_str).collect();
+    let c = compare(&src, &blocks, default_gap, &five);
+    report("(a) one dataset, all five files, default gap", &c);
+    let union = total(&set(&["cpg", "dbf", "prj", "shp", "shx"]));
+    assert_eq!(
+        (c[2].data_reqs, c[2].data_bytes),
+        (1, union),
+        "adjacent: one request, no waste"
+    );
+    assert_eq!((c[3].data_reqs, c[3].data_bytes), (5, union));
+    assert_eq!(c[0].block_reqs, c[1].block_reqs, "same index fetches");
+
+    let side = set(&["cpg", "prj", "shx"]);
+    let side: Vec<&str> = side.iter().map(String::as_str).collect();
+    let c = compare(&src, &blocks, default_gap, &side);
+    report("(a) sidecars .cpg/.prj/.shx only, default gap", &c);
+    // `.dbf` and `.shp` lie between them and are larger than the default gap.
+    assert_eq!(c[2].data_reqs, 3);
+    assert_eq!(c[2].data_bytes, total(&set(&["cpg", "prj", "shx"])));
+    let wide = 1 << 20;
+    let c = compare(&src, &blocks, wide, &side);
+    report("(a) sidecars .cpg/.prj/.shx only, gap 1 MiB", &c);
+    assert_eq!((c[2].data_reqs, c[2].data_bytes), (1, union));
+}
+
+/// Scenario (b): an XYZ tile tree and a 4x4 viewport at one zoom. Prints the measured
+/// counts (`cargo test -p corfs --test remote scenario -- --nocapture`).
+#[test]
+fn scenario_tiles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m = Model::new();
+    for z in 8u32..=10 {
+        let n = 1u32 << (z - 5);
+        for x in 0..n {
+            for y in 0..n {
+                let seed = u64::from(z << 20 | x << 10 | y);
+                let len = 2_000 + (seed.wrapping_mul(2_654_435_761) % 4_000) as usize;
+                m.insert(format!("tiles/{z}/{x}/{y}.png"), noise(seed, len));
+            }
+        }
+    }
+    write_tree(&tmp.path().join("src"), &m);
+    let dst = tmp.path().join("tiles.corfs");
+    corfs::pack_dir(&tmp.path().join("src"), &dst, WriteOptions::default()).unwrap();
+    let bytes = std::fs::read(&dst).unwrap();
+    let ext = extents_of(&dst);
+    let blocks = block_set(&bytes);
+    let src = Src::new(bytes);
+
+    // Viewport x 10..14, y 20..24 at z 10 (a 32x32 grid). The names sort as strings,
+    // and these ranges are consecutive in that order too.
+    let view: Vec<String> = (10..14)
+        .flat_map(|x| (20..24).map(move |y| format!("tiles/10/{x}/{y}.png")))
+        .collect();
+    let view: Vec<&str> = view.iter().map(String::as_str).collect();
+    let wanted: u64 = view.iter().map(|p| ext[*p].length).sum();
+    // The largest gap between the runs of consecutive columns.
+    let mut runs: Vec<(u64, u64)> = view
+        .iter()
+        .map(|p| (ext[*p].offset, ext[*p].end().unwrap()))
+        .collect();
+    runs.sort();
+    let max_gap = runs.windows(2).map(|w| w[1].0 - w[0].1).max().unwrap();
+    eprintln!(
+        "scenario (b): {} tiles, {} index blocks, {} bytes; viewport 16 tiles, {wanted} bytes; \
+         largest gap between columns {max_gap} bytes",
+        m.len(),
+        blocks.len(),
+        src.0.data.len()
+    );
+
+    let c = compare(
+        &src,
+        &blocks,
+        RemoteOptions::default().merge_gap_bytes,
+        &view,
+    );
+    report("(b) 4x4 viewport, default gap", &c);
+    assert_eq!(
+        (c[2].data_reqs, c[2].data_bytes),
+        (4, wanted),
+        "one request per column"
+    );
+    assert_eq!((c[3].data_reqs, c[3].data_bytes), (16, wanted));
+    let c = compare(&src, &blocks, max_gap, &view);
+    report(
+        &format!("(b) 4x4 viewport, gap {max_gap} (bridges a column)"),
+        &c,
+    );
+    assert_eq!(c[2].data_reqs, 1);
+    let first = runs[0].0;
+    assert_eq!(c[2].data_bytes, runs.last().unwrap().1 - first);
 }

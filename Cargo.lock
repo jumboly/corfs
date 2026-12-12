@@ -188,6 +188,7 @@ dependencies = [
  "blake3",
  "corfs-core",
  "memmap2",
+ "proptest",
  "rustls",
  "tempfile",
  "ureq",

@@ -74,3 +74,10 @@ path = "fuzz_targets/verify.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "plan_ranges"
+path = "fuzz_targets/plan_ranges.rs"
+test = false
+doc = false
+bench = false

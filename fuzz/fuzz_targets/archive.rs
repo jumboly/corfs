@@ -18,10 +18,13 @@ fuzz_target!(|data: &[u8]| {
     let opts = RemoteOptions {
         block_cache_bytes: 1 << 16,
         max_root_bytes: 1 << 20,
+        merge_gap_bytes: 64,
     };
     let Ok(ar) = RemoteArchive::open(MemSource(bytes), opts) else {
         return;
     };
     let _ = (ar.header(), ar.file_count(), ar.block_count());
-    crawl(&ar, &[&input_path(data)]);
+    let path = input_path(data);
+    crawl(&ar, &[&path]);
+    let _ = ar.get_many(&[&path, "a", "dir/sub/file.txt", &path]);
 });

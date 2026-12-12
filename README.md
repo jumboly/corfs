@@ -53,6 +53,7 @@ use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
 
 let fs = RemoteArchive::open(HttpSource::new("https://example.com/dataset.corfs")?, RemoteOptions::default())?;
 let bytes = fs.get("map/osaka/roads.shp")?;   // 未キャッシュで 2 リクエスト、ブロックがキャッシュ済みなら 1
+let set = fs.get_many(&["map/osaka/roads.dbf", "map/osaka/roads.shp", "map/osaka/roads.shx"])?; // 近くにある本体はまとめて 1 リクエスト
 ```
 
 静的ファイルとして置くだけでよく、専用サーバーは要らない。`RangeSource` トレイト（メソッド 1 つ）を実装すれば他のストレージも読める。
