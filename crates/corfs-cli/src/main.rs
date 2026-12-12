@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use corfs::diff::Change;
 use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
 use corfs::{Archive, Dedup, Entry, Error, Metadata, Result, WriteOptions};
 use std::io::{self, BufWriter, Write};
@@ -46,6 +47,21 @@ enum Cmd {
     Extract { archive: PathBuf, out_dir: PathBuf },
     /// Check every checksum and structural invariant
     Verify { archive: PathBuf },
+    /// Compare two local archives (not URLs) by their indexes
+    ///
+    /// One line per change: `+ path` added, `- path` removed, `M path` modified,
+    /// `R old -> new` respelled (--ignore-case archives only); directories end with
+    /// '/'. A summary goes to stderr. Both archives must be packed with --ignore-case,
+    /// or both without. Exit status 0: no differences, 1: differences, 2: trouble.
+    Diff {
+        old: PathBuf,
+        new: PathBuf,
+        /// Compare the bytes of files whose size and CRC-32C match. Without it such
+        /// files count as equal without reading their data, which is fast but not a
+        /// proof (different contents can share a CRC-32C)
+        #[arg(long)]
+        exact: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -56,18 +72,24 @@ enum DedupArg {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().cmd) {
-        Ok(()) => ExitCode::SUCCESS,
-        // `corfs list | head` closes the pipe early; that is not a failure.
-        Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+    let cmd = Cli::parse().cmd;
+    // `diff` follows diff(1): 1 means "different", so trouble has to be 2.
+    let is_diff = matches!(cmd, Cmd::Diff { .. });
+    match run(cmd) {
+        Ok(code) => code,
+        // `corfs list | head` closes the pipe early; that is not a failure. For `diff`
+        // a line was being written, so there were differences.
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => {
+            ExitCode::from(u8::from(is_diff))
+        }
         Err(e) => {
             eprintln!("corfs: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(if is_diff { 2 } else { 1 })
         }
     }
 }
 
-fn run(cmd: Cmd) -> Result<()> {
+fn run(cmd: Cmd) -> Result<ExitCode> {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     match cmd {
@@ -183,9 +205,62 @@ fn run(cmd: Cmd) -> Result<()> {
             a.verify()?;
             writeln!(out, "ok: {} files", a.file_count())?;
         }
+        Cmd::Diff { old, new, exact } => {
+            let n = diff(
+                &Archive::open(&old)?,
+                &Archive::open(&new)?,
+                exact,
+                &mut out,
+            )?;
+            out.flush()?;
+            let summary = if n == [0; 4] {
+                "identical".to_owned()
+            } else {
+                let [a, r, m, s] = n;
+                format!("{a} added, {r} removed, {m} modified, {s} respelled")
+            };
+            eprintln!("{summary}");
+            return Ok(ExitCode::from(u8::from(n != [0; 4])));
+        }
     }
     out.flush()?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Prints each change of `corfs diff`; returns the counts of added, removed, modified
+/// and respelled entries.
+fn diff(old: &Archive, new: &Archive, exact: bool, out: &mut impl Write) -> Result<[u64; 4]> {
+    let mut n = [0u64; 4];
+    let slash = |k| if k == Metadata::Dir { "/" } else { "" };
+    let flow = corfs::diff::diff(old, new, exact, |c| {
+        let r = match c {
+            Change::Added { path, kind } => {
+                n[0] += 1;
+                writeln!(out, "+ {path}{}", slash(kind))
+            }
+            Change::Removed { path, kind } => {
+                n[1] += 1;
+                writeln!(out, "- {path}{}", slash(kind))
+            }
+            Change::Modified { path, .. } => {
+                n[2] += 1;
+                writeln!(out, "M {path}")
+            }
+            Change::Respelled { old, new, kind } => {
+                n[3] += 1;
+                let s = slash(kind);
+                writeln!(out, "R {old}{s} -> {new}{s}")
+            }
+        };
+        match r {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => ControlFlow::Break(e),
+        }
+    })?;
+    if let ControlFlow::Break(e) = flow {
+        return Err(e.into());
+    }
+    Ok(n)
 }
 
 /// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL.

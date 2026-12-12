@@ -422,3 +422,151 @@ fn ignore_case_pack_and_info() {
         "cat folded",
     );
 }
+
+/// Packs `files` (path, contents) and `dirs` into a new archive at `ar`, with `extra`
+/// `pack` options.
+fn pack_tree(tmp: &Path, ar: &Path, files: &[(&str, &str)], dirs: &[&str], extra: &[&str]) {
+    let src = tmp.join(format!("src-{}", ar.file_stem().unwrap().to_string_lossy()));
+    fs::create_dir(&src).unwrap();
+    for (p, d) in files {
+        let p = src.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, d).unwrap();
+    }
+    for d in dirs {
+        fs::create_dir_all(src.join(d)).unwrap();
+    }
+    let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"pack", &src, &ar];
+    for e in extra {
+        args.push(e);
+    }
+    ok(corfs(&args));
+}
+
+#[test]
+fn diff_output_summary_and_exit_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
+    let old = [("keep", "k"), ("gone", "g"), ("d/mod", "1"), ("swap", "f")];
+    pack_tree(tmp.path(), &a, &old, &["old-empty"], &[]);
+    pack_tree(
+        tmp.path(),
+        &b,
+        &[("keep", "k"), ("new", "n"), ("d/mod", "22"), ("swap/x", "")],
+        &["new-empty"],
+        &["--block-size", "1", "--dedup", "archive"],
+    );
+    let out = corfs(&[&"diff", &a, &b]);
+    assert_eq!(out.status.code(), Some(1));
+    // Key order: root files, then subtrees, then root directories.
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "- gone\n+ new\n- swap\nM d/mod\n+ swap/x\n+ new-empty/\n- old-empty/\n+ swap/\n"
+    );
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "4 added, 3 removed, 1 modified, 0 respelled\n"
+    );
+
+    // The same contents in another layout: identical.
+    let c = tmp.path().join("c.corfs");
+    let layout = ["--block-size", "1", "--dedup", "directory"];
+    pack_tree(tmp.path(), &c, &old, &["old-empty"], &layout);
+    let out = corfs(&[&"diff", &a, &c, &"--exact"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "identical\n");
+}
+
+#[test]
+fn diff_ignore_case_respelled_and_mixed_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
+    let ic = ["--ignore-case"];
+    pack_tree(tmp.path(), &a, &[("Map/ROADS.SHP", "s")], &[], &ic);
+    pack_tree(tmp.path(), &b, &[("Map/roads.shp", "s")], &[], &ic);
+    let out = corfs(&[&"diff", &a, &b]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "R Map/ROADS.SHP -> Map/roads.shp\n"
+    );
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("1 respelled")
+    );
+
+    let plain = tmp.path().join("plain.corfs");
+    pack_tree(tmp.path(), &plain, &[("Map/ROADS.SHP", "s")], &[], &[]);
+    let out = corfs(&[&"diff", &a, &plain]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let err = fails_cleanly(out, "diff across case modes");
+    assert!(err.contains("--ignore-case"), "{err}");
+}
+
+/// Equal length and CRC-32C, different bytes: the default (index-only) comparison
+/// cannot see the difference; `--exact` does.
+#[test]
+fn diff_exact_catches_a_crc_collision() {
+    // Found by a birthday search over "v%07d".
+    let (x, y) = ("v1371838", "v2000402");
+    assert_eq!(crc32c(x.as_bytes()), crc32c(y.as_bytes()));
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
+    pack_tree(tmp.path(), &a, &[("f", x)], &[], &[]);
+    pack_tree(tmp.path(), &b, &[("f", y)], &[], &[]);
+    ok(corfs(&[&"verify", &b]));
+    let out = corfs(&[&"diff", &a, &b]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let out = corfs(&[&"diff", &a, &b, &"--exact"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "M f\n");
+}
+
+#[test]
+fn diff_errors_exit_2_and_name_the_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.corfs");
+    pack_tree(tmp.path(), &a, &[("f", "x")], &[], &[]);
+    let missing = tmp.path().join("missing.corfs");
+    for (x, y) in [(&a, &missing), (&missing, &a)] {
+        let out = corfs(&[&"diff", x, y]);
+        assert_eq!(out.status.code(), Some(2));
+        let err = fails_cleanly(out, "diff with a missing archive");
+        assert!(err.contains("missing.corfs"), "{err}");
+    }
+    // Local archives only: a URL is taken as a (missing) file name.
+    let out = corfs(&[&"diff", &a, &"http://127.0.0.1:1/x.corfs"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn diff_broken_pipe_is_quiet() {
+    let tmp = tempfile::tempdir().unwrap();
+    // ~330 KB of output: more than a pipe buffer, so `diff` must hit EPIPE.
+    let names: Vec<String> = (0..3000)
+        .map(|i| format!("{}{i}", "n".repeat(100)))
+        .collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "")).collect();
+    let (a, b) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
+    pack_tree(tmp.path(), &a, &[], &[], &[]);
+    pack_tree(tmp.path(), &b, &files, &[], &[]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_corfs"))
+        .args(["diff".as_ref(), a.as_os_str(), b.as_os_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    // A difference was being written when the pipe closed.
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

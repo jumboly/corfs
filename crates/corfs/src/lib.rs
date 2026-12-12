@@ -3,6 +3,7 @@
 //!
 //! The format itself (`spec/format.md`) lives in `corfs-core`; this crate only adds I/O.
 
+pub mod diff;
 mod extract;
 mod index;
 mod reader;
