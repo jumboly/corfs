@@ -570,3 +570,77 @@ fn diff_broken_pipe_is_quiet() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The last state of a `--progress` line (rewritten with '\r', padded with spaces).
+fn final_progress(err: &str) -> &str {
+    assert!(err.starts_with('\r') && err.ends_with('\n'), "{err:?}");
+    err.rsplit('\r').next().unwrap().trim_end()
+}
+
+#[test]
+fn extract_subtree_progress_and_index_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    let ar = tmp.path().join("t.corfs");
+
+    // --progress: a progress line on stderr ending with the final counts; stdout as without.
+    let out = corfs(&[&"pack", &src, &ar, &"--progress"]);
+    let err = stderr_of(&out);
+    let s = ok(out);
+    assert!(s.contains("files:         5"), "{s}");
+    assert_eq!(final_progress(&err), "5/5 files, 13 bytes");
+    let plain = tmp.path().join("plain.corfs");
+    let out = corfs(&[&"pack", &src, &plain]);
+    assert_eq!(stderr_of(&out), "", "no progress without the flag");
+    assert_eq!(fs::read(&ar).unwrap(), fs::read(&plain).unwrap());
+
+    let s = ok(corfs(&[&"info", &ar]));
+    let line = s.lines().find(|l| l.starts_with("index bytes:")).unwrap();
+    let pack_line = ok(corfs(&[&"pack", &src, &tmp.path().join("again.corfs")]));
+    assert!(pack_line.contains(line), "{s}\n{pack_line}");
+
+    let out = corfs(&[&"verify", &ar, &"--progress"]);
+    let err = stderr_of(&out);
+    assert_eq!(ok(out), "ok: 5 files\n");
+    assert_eq!(final_progress(&err), "5/5 files, 13 bytes");
+
+    // A subtree, with paths relative to it (a trailing '/' is accepted).
+    let sub = tmp.path().join("sub");
+    let out = corfs(&[&"extract", &ar, &sub, &"d/", &"--progress"]);
+    let err = stderr_of(&out);
+    assert_eq!(ok(out), "extracted 3 files\n");
+    assert_eq!(final_progress(&err), "3 files, 5 bytes");
+    assert_eq!(fs::read_to_string(sub.join("x")).unwrap(), "x");
+    assert_eq!(fs::read_to_string(sub.join("sub/z")).unwrap(), "zzz");
+    assert_eq!(fs::read_dir(&sub).unwrap().count(), 3);
+    let jp = tmp.path().join("jp");
+    assert_eq!(
+        ok(corfs(&[&"extract", &ar, &jp, &"日本"])),
+        "extracted 1 files\n"
+    );
+    assert_eq!(fs::read_to_string(jp.join("語")).unwrap(), "jp");
+    let e = tmp.path().join("e");
+    assert_eq!(
+        ok(corfs(&[&"extract", &ar, &e, &"empty"])),
+        "extracted 0 files\n"
+    );
+    assert!(e.is_dir());
+
+    // The whole archive with progress: the header's count as the total.
+    let all = tmp.path().join("all");
+    let out = corfs(&[&"extract", &ar, &all, &"--progress"]);
+    assert_eq!(final_progress(&stderr_of(&out)), "5/5 files, 13 bytes");
+    assert_eq!(ok(out), "extracted 5 files\n");
+
+    for (dir, why) in [("a.txt", "not a directory"), ("nope", "no such directory")] {
+        let out_dir = tmp.path().join(format!("x-{dir}"));
+        let err = fail(corfs(&[&"extract", &ar, &out_dir, &dir]));
+        assert_eq!(err, format!("corfs: {dir}: {why}\n"));
+        assert!(!out_dir.exists());
+    }
+}

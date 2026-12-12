@@ -1,11 +1,12 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use corfs::diff::Change;
 use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
-use corfs::{Archive, Dedup, Entry, Error, Metadata, Result, WriteOptions};
+use corfs::{Archive, Dedup, Entry, Error, Metadata, Progress, Result, WriteOptions};
 use std::io::{self, BufWriter, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -32,6 +33,9 @@ enum Cmd {
         /// Look paths up ignoring ASCII case (A-Z only); names keep their spelling
         #[arg(long)]
         ignore_case: bool,
+        /// Show progress on stderr
+        #[arg(long)]
+        progress: bool,
     },
     /// Show archive summary (ARCHIVE may be an http(s):// URL)
     Info { archive: PathBuf },
@@ -43,10 +47,23 @@ enum Cmd {
     },
     /// Write one file's bytes to stdout (ARCHIVE may be an http(s):// URL)
     Cat { archive: PathBuf, path: String },
-    /// Extract into a new or empty directory
-    Extract { archive: PathBuf, out_dir: PathBuf },
+    /// Extract into a new or empty directory; with DIR, only what is below that
+    /// directory of the archive, with paths relative to it
+    Extract {
+        archive: PathBuf,
+        out_dir: PathBuf,
+        dir: Option<String>,
+        /// Show progress on stderr
+        #[arg(long)]
+        progress: bool,
+    },
     /// Check every checksum and structural invariant
-    Verify { archive: PathBuf },
+    Verify {
+        archive: PathBuf,
+        /// Show progress on stderr
+        #[arg(long)]
+        progress: bool,
+    },
     /// Compare two local archives (not URLs) by their indexes
     ///
     /// One line per change: `+ path` added, `- path` removed, `M path` modified,
@@ -99,6 +116,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             dedup,
             block_size,
             ignore_case,
+            progress,
         } => {
             let dedup = match dedup {
                 DedupArg::None => Dedup::None,
@@ -112,7 +130,14 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 // `pack_dir` sizes the root reservation itself.
                 ..WriteOptions::default()
             };
-            let s = corfs::pack_dir(&src_dir, &archive, opts)?;
+            let s = if progress {
+                let mut m = Meter::default();
+                let r = corfs::pack_dir_with_progress(&src_dir, &archive, opts, |p| m.update(p));
+                m.finish();
+                r?
+            } else {
+                corfs::pack_dir(&src_dir, &archive, opts)?
+            };
             writeln!(out, "files:         {}", s.files)?;
             writeln!(out, "dirs:          {}", s.dirs)?;
             writeln!(out, "data bytes:    {}", s.data_bytes)?;
@@ -122,9 +147,9 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             writeln!(out, "archive bytes: {}", s.archive_bytes)?;
         }
         Cmd::Info { archive } => {
-            let (h, blocks) = match open(&archive)? {
-                Opened::Local(a) => (*a.header(), a.block_count()),
-                Opened::Remote(a) => (*a.header(), a.block_count()),
+            let (h, blocks, index_bytes) = match open(&archive)? {
+                Opened::Local(a) => (*a.header(), a.block_count(), a.index_bytes()),
+                Opened::Remote(a) => (*a.header(), a.block_count(), a.index_bytes()),
             };
             writeln!(out, "files:         {}", h.file_count)?;
             writeln!(out, "archive bytes: {}", h.archive_length)?;
@@ -142,6 +167,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             };
             writeln!(out, "root offset:   {}{at}", h.root.offset)?;
             writeln!(out, "index blocks:  {blocks}")?;
+            writeln!(out, "index bytes:   {index_bytes}")?;
             let case = if h.case_insensitive {
                 "insensitive (ASCII A-Z; names keep their spelling)"
             } else {
@@ -196,13 +222,34 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 Opened::Remote(a) => out.write_all(&a.get(&path)?.ok_or_else(missing)?)?,
             }
         }
-        Cmd::Extract { archive, out_dir } => {
-            let n = corfs::extract(&Archive::open(&archive)?, &out_dir)?;
+        Cmd::Extract {
+            archive,
+            out_dir,
+            dir,
+            progress,
+        } => {
+            let a = Archive::open(&archive)?;
+            let dir = dir.as_deref().unwrap_or("").trim_end_matches('/');
+            let n = if progress {
+                let mut m = Meter::default();
+                let r = corfs::extract_dir_with_progress(&a, dir, &out_dir, |p| m.update(p));
+                m.finish();
+                r?
+            } else {
+                corfs::extract_dir(&a, dir, &out_dir)?
+            };
             writeln!(out, "extracted {n} files")?;
         }
-        Cmd::Verify { archive } => {
+        Cmd::Verify { archive, progress } => {
             let a = Archive::open(&archive)?;
-            a.verify()?;
+            if progress {
+                let mut m = Meter::default();
+                let r = a.verify_with_progress(|p| m.update(p));
+                m.finish();
+                r?
+            } else {
+                a.verify()?
+            }
             writeln!(out, "ok: {} files", a.file_count())?;
         }
         Cmd::Diff { old, new, exact } => {
@@ -261,6 +308,60 @@ fn diff(old: &Archive, new: &Archive, exact: bool, out: &mut impl Write) -> Resu
         return Err(e.into());
     }
     Ok(n)
+}
+
+/// `--progress`: one line on stderr, rewritten in place with `\r` at most a few times
+/// a second (the library calls back once per entry, far more often than that).
+#[derive(Default)]
+struct Meter {
+    last: Option<Instant>,
+    /// Characters of the line on screen, to blank out the rest of a longer one.
+    width: usize,
+    /// The latest counts, for the final line.
+    files: u64,
+    bytes: u64,
+    total: Option<u64>,
+}
+
+impl Meter {
+    const EVERY: Duration = Duration::from_millis(200);
+    /// Characters of the path shown; its end is the informative part.
+    const PATH_CHARS: usize = 60;
+
+    fn update(&mut self, p: &Progress<'_>) -> ControlFlow<()> {
+        (self.files, self.bytes, self.total) = (p.files, p.bytes, p.total_files);
+        let now = Instant::now();
+        if self
+            .last
+            .is_none_or(|t| now.duration_since(t) >= Self::EVERY)
+        {
+            self.last = Some(now);
+            let skip = p.path.chars().count().saturating_sub(Self::PATH_CHARS);
+            let path: String = p.path.chars().skip(skip).collect();
+            let dots = if skip > 0 { "..." } else { "" };
+            self.show(&format!("{}  {dots}{path}", self.counts()));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn counts(&self) -> String {
+        let total = self.total.map(|t| format!("/{t}")).unwrap_or_default();
+        format!("{}{total} files, {} bytes", self.files, self.bytes)
+    }
+
+    fn show(&mut self, line: &str) {
+        let n = line.chars().count();
+        let pad = self.width.saturating_sub(n);
+        eprint!("\r{line}{:pad$}", "");
+        self.width = n;
+    }
+
+    /// The final counts, ending the line.
+    fn finish(mut self) {
+        let line = self.counts();
+        self.show(&line);
+        eprintln!();
+    }
 }
 
 /// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL.
