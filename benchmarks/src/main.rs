@@ -993,6 +993,10 @@ fn b_query(path: &Path, lookups: usize) {
         a.header().archive_length
     );
 
+    // Warm-up scan: the archive was usually just written, or evicted by another process,
+    // so the timed scan below would otherwise mostly measure page faults.
+    let mut it = a.entries();
+    while it.next().unwrap().is_some() {}
     // Full scan; every stride-th path is kept as a lookup key (the branch is negligible).
     let stride = (n / lookups as u64).max(1);
     let mut keys = Vec::with_capacity(lookups + 1);
