@@ -9,7 +9,7 @@
 | 0 | エントリーキー・空ディレクトリ・ASCII 小文字化（進行中） | L | あり | `spec/format.md` |
 | 1 | 1 リクエストでのオープン（済） | S | なし | 下記 |
 | 2 | 複数ファイルのまとめ読み（済） | M | なし | 下記 |
-| 3 | GDAL VSI プラグイン（段階 1 済: ローカルのアーカイブ。残り: `/vsicurl/` 等を経由したリモート、配布物） | L | なし | `docs/gdal-vsi-plan.md`、`bindings/gdal/README.md` |
+| 3 | GDAL VSI プラグイン（段階 1・2 済: ローカルと、`/vsicurl/` 等を経由したリモートのアーカイブ。残り: 配布物、実クラウド・Linux・Windows・QGIS での検証） | L | なし | `docs/gdal-vsi-plan.md`、`bindings/gdal/README.md` |
 | 4 | アーカイブ同士の差分表示（済） | S | なし | 下記 |
 | 5 | ビューアー兼ユーティリティ（Tauri）（段階 1 済: 読むだけのビューアー。残り: pack / verify / extract、リモート、配布） | L | なし | `docs/viewer-plan.md`、`apps/viewer/README.md` |
 | 6 | C ABI・C++・.NET ラッパー | L | なし | 下記 |
