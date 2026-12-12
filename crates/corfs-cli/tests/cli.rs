@@ -188,3 +188,166 @@ fn info_list_cat_over_http() {
     assert_eq!(ok(corfs(&[&"cat", &url, &"a.txt"])), "hello\n");
     assert!(fail(corfs(&[&"cat", &url, &"missing"])).contains("missing"));
 }
+
+/// A failure as a user sees it: non-zero exit, exactly one `corfs: ...` line on stderr,
+/// and nothing that looks like a panic or a backtrace.
+fn fails_cleanly(out: Output, what: &str) -> String {
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{what}: exited 0");
+    assert!(
+        !err.contains("panicked") && !err.contains("backtrace") && !err.contains("RUST_BACKTRACE"),
+        "{what}: {err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{what}: {err:?}");
+    assert!(err.starts_with("corfs: "), "{what}: {err:?}");
+    err
+}
+
+/// CRC-32C (bitwise; the CLI crate has no direct dependency that exposes one), used to
+/// re-seal a header after editing it.
+fn crc32c(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x82F6_3B78
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+#[test]
+fn foreign_and_future_files_fail_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    let ar = tmp.path().join("t.corfs");
+    ok(corfs(&[&"pack", &src, &ar]));
+    let good = fs::read(&ar).unwrap();
+    let mut v2 = good.clone();
+    v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let crc = crc32c(&v2[..60]);
+    v2[60..64].copy_from_slice(&crc.to_le_bytes());
+    let mut zip = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    zip.resize(100, 0);
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    png.resize(100, 0);
+    let cases: [(&str, Vec<u8>, &str); 5] = [
+        ("v2", v2, "unsupported format version 2"),
+        ("zip", zip, "not a CORFS archive"),
+        ("png", png, "not a CORFS archive"),
+        ("empty", vec![], "truncated"),
+        ("63", good[..63].to_vec(), "truncated"),
+    ];
+    for (name, bytes, want) in cases {
+        let f = tmp.path().join(name);
+        fs::write(&f, &bytes).unwrap();
+        let out_dir = tmp.path().join(format!("out-{name}"));
+        let runs: [(&str, Output); 5] = [
+            ("info", corfs(&[&"info", &f])),
+            ("list", corfs(&[&"list", &f])),
+            ("cat", corfs(&[&"cat", &f, &"a.txt"])),
+            ("verify", corfs(&[&"verify", &f])),
+            ("extract", corfs(&[&"extract", &f, &out_dir])),
+        ];
+        for (cmd, out) in runs {
+            let err = fails_cleanly(out, &format!("{cmd} {name}"));
+            assert!(err.contains(want), "{cmd} {name}: {err}");
+        }
+        assert!(!out_dir.exists(), "extract {name} created its output dir");
+    }
+}
+
+#[test]
+fn user_errors_are_one_line_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    let ar = tmp.path().join("t.corfs");
+    ok(corfs(&[&"pack", &src, &ar]));
+    let packed = fs::read(&ar).unwrap();
+
+    let err = fails_cleanly(corfs(&[&"cat", &ar, &"d/nope"]), "cat missing");
+    assert!(
+        err.contains("d/nope") && err.contains("no such file"),
+        "{err}"
+    );
+    let err = fails_cleanly(corfs(&[&"list", &ar, &"nope/deeper"]), "list missing");
+    assert!(
+        err.contains("nope/deeper") && err.contains("no such directory"),
+        "{err}"
+    );
+    // Listing a file as a directory is the same user error.
+    let err = fails_cleanly(corfs(&[&"list", &ar, &"a.txt"]), "list file");
+    assert!(err.contains("no such directory"), "{err}");
+
+    // Extract into a non-empty directory: refused, and the directory is untouched.
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("keep.txt"), b"mine").unwrap();
+    let err = fails_cleanly(corfs(&[&"extract", &ar, &out]), "extract non-empty");
+    assert!(err.contains("not empty"), "{err}");
+    let names: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["keep.txt"]);
+    assert_eq!(fs::read(out.join("keep.txt")).unwrap(), b"mine");
+
+    // Pack onto an existing archive: refused, the archive is unchanged, no temp files.
+    let err = fails_cleanly(corfs(&[&"pack", &src, &ar]), "pack existing");
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(fs::read(&ar).unwrap(), packed);
+    let tmp_names: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains("corfs-tmp"))
+        .collect();
+    assert!(tmp_names.is_empty(), "{tmp_names:?}");
+
+    // Corrupt file data (first data byte): verify names the file and the CRC.
+    let mut bad = packed.clone();
+    bad[64] ^= 1;
+    let bad_ar = tmp.path().join("bad.corfs");
+    fs::write(&bad_ar, &bad).unwrap();
+    let err = fails_cleanly(corfs(&[&"verify", &bad_ar]), "verify corrupt");
+    assert!(err.contains("CRC") && err.contains("a.txt"), "{err}");
+    // Corrupt the last byte (root table): every command fails at open.
+    let mut bad = packed.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(&bad_ar, &bad).unwrap();
+    for cmd in ["info", "verify", "list"] {
+        fails_cleanly(corfs(&[&cmd, &bad_ar]), cmd);
+    }
+}
+
+/// An I/O error should say which path it is about; a bare "No such file or directory"
+/// leaves the user guessing between the archive, the source and the destination.
+#[test]
+#[ignore = "bug: Archive::open/pack_dir/ArchiveWriter::create return bare io::Errors without the path (see report)"]
+fn io_errors_name_the_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    let missing = tmp.path().join("missing.corfs");
+    let err = fails_cleanly(corfs(&[&"info", &missing]), "info missing archive");
+    assert!(err.contains("missing.corfs"), "{err}");
+    let err = fails_cleanly(
+        corfs(&[
+            &"pack",
+            &tmp.path().join("nosrc"),
+            &tmp.path().join("x.corfs"),
+        ]),
+        "pack missing source",
+    );
+    assert!(err.contains("nosrc"), "{err}");
+    let err = fails_cleanly(
+        corfs(&[&"pack", &src, &tmp.path().join("nodir/x.corfs")]),
+        "pack into missing directory",
+    );
+    assert!(err.contains("nodir"), "{err}");
+}

@@ -5,8 +5,9 @@ use corfs::{Archive, ArchiveWriter, Error, Metadata, Result, WriteOptions};
 use corfs_core::{Header, Table};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Mem {
@@ -17,6 +18,10 @@ struct Mem {
     delay: Duration,
     /// Breaks the `RangeSource` contract by returning one byte too many.
     overlong: bool,
+    /// When set, about one request in four fails (pseudo-randomly) and requests
+    /// yield the CPU first, so that loads and evictions interleave.
+    flaky: AtomicBool,
+    requests: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -27,6 +32,13 @@ impl RangeSource for Src {
         assert!(len > 0, "zero-length range requested");
         self.0.log.lock().unwrap().push((offset, len));
         std::thread::sleep(self.0.delay);
+        if self.0.flaky.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+            let n = self.0.requests.fetch_add(1, Ordering::Relaxed);
+            if n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62 == 0 {
+                return Err(Error::Remote("injected random failure".into()));
+            }
+        }
         if self.0.fail_once.lock().unwrap().remove(&offset) {
             return Err(Error::Remote("injected failure".into()));
         }
@@ -469,4 +481,119 @@ fn single_byte_corruption_is_never_silent() {
     }
     // The standard layout has no unreferenced bytes, so every flip is noticed.
     assert_eq!(detected, f.bytes.len());
+}
+
+/// Many threads, a cache that holds only about two blocks, and random fetch failures:
+/// every answer is an error or correct, and nothing deadlocks (single-flight waiters
+/// must be woken whether a load succeeds or fails). A watchdog turns a hang into a
+/// loud failure instead of a stuck CI job.
+#[test]
+fn stress_tiny_cache_with_random_failures() {
+    let f = Arc::new(fixture());
+    let src = Src::new(f.bytes.clone());
+    let biggest = f.blocks.iter().map(|b| b.2).max().unwrap() as usize;
+    let a = RemoteArchive::open(
+        src.clone(),
+        RemoteOptions {
+            block_cache_bytes: 2 * biggest,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    src.0.flaky.store(true, Ordering::Relaxed);
+    let dirs: Vec<(String, Vec<corfs::DirEntry>)> = f
+        .dirs()
+        .into_iter()
+        .map(|d| {
+            let want = f.local.read_dir(&d).unwrap();
+            (d, want)
+        })
+        .collect();
+    let dirs = Arc::new(dirs);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let threads = 8;
+    for t in 0..threads {
+        let (a, f, dirs, tx) = (a.clone(), Arc::clone(&f), Arc::clone(&dirs), tx.clone());
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let keys: Vec<&String> = f.model.keys().collect();
+                let mut x = t as u64 * 7919 + 1;
+                let mut next = |n: usize| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % n as u64) as usize
+                };
+                let (mut ok, mut err) = (0u64, 0u64);
+                let mut tally = |good: bool| if good { ok += 1 } else { err += 1 };
+                while Instant::now() < deadline {
+                    let p = keys[next(keys.len())];
+                    let want = &f.model[p];
+                    match next(5) {
+                        0 => match a.get(p) {
+                            Ok(got) => {
+                                assert_eq!(got.as_ref(), Some(want), "{p}");
+                                tally(true);
+                            }
+                            Err(_) => tally(false),
+                        },
+                        1 => match a.metadata(p) {
+                            Ok(m) => {
+                                assert_eq!(m, f.local.metadata(p).unwrap(), "{p}");
+                                tally(true);
+                            }
+                            Err(_) => tally(false),
+                        },
+                        2 => {
+                            let (d, want) = &dirs[next(dirs.len())];
+                            match a.read_dir(d) {
+                                Ok(got) => {
+                                    assert_eq!(&got, want, "{d}");
+                                    tally(true);
+                                }
+                                Err(_) => tally(false),
+                            }
+                        }
+                        3 => match a.open_file(p) {
+                            Ok(file) => {
+                                let file = file.unwrap();
+                                let at = next(want.len() + 1);
+                                let mut buf = vec![0u8; want.len() - at];
+                                match file.read_at(at as u64, &mut buf) {
+                                    Ok(n) => {
+                                        assert_eq!(&buf[..n], &want[at..at + n], "{p}@{at}");
+                                        tally(true);
+                                    }
+                                    Err(_) => tally(false),
+                                }
+                            }
+                            Err(_) => tally(false),
+                        },
+                        _ => match a.get(&format!("{p}~")) {
+                            Ok(got) => {
+                                assert_eq!(got, None);
+                                tally(true);
+                            }
+                            Err(_) => tally(false),
+                        },
+                    }
+                }
+                (ok, err)
+            }));
+            let _ = tx.send(r.map_err(|_| format!("worker {t} panicked")));
+        });
+    }
+    drop(tx);
+    let (mut ok, mut err) = (0, 0);
+    for _ in 0..threads {
+        let r = rx.recv_timeout(Duration::from_secs(60)).expect(
+            "a worker did not finish within 60 s: deadlock or lost wake-up in the block cache",
+        );
+        let (o, e) = r.unwrap();
+        ok += o;
+        err += e;
+    }
+    // Both outcomes must actually have happened for the test to mean anything.
+    assert!(ok > 1000 && err > 100, "ok {ok}, err {err}");
 }
