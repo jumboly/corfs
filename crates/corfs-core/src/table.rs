@@ -130,9 +130,17 @@ impl<'a> Table<'a> {
             if i % RESTART_INTERVAL == 0 && self.restart(i / RESTART_INTERVAL)? != c.pos {
                 return Err(Error::Corrupt("restart offset does not match key position"));
             }
+            // Read the raw `shared` before decoding: the cursor only exposes the full key.
+            let (shared, _, _) = decode_entry(self.keys, c.pos)?;
             let (key, _) = c.next()?.ok_or(Error::Corrupt("missing entry"))?;
             if i > 0 && key <= prev.as_slice() {
                 return Err(Error::Corrupt("keys not strictly increasing"));
+            }
+            // Spec §4.3: a non-minimal `shared` would give the same table two encodings.
+            if i % RESTART_INTERVAL != 0 && shared != common_prefix_len(&prev, key) {
+                return Err(Error::Corrupt(
+                    "shared length is not the longest common prefix",
+                ));
             }
             prev.clear();
             prev.extend_from_slice(key);
@@ -270,10 +278,7 @@ impl TableBuilder {
         let shared = if self.n % RESTART_INTERVAL == 0 {
             0
         } else {
-            key.iter()
-                .zip(&self.last_key)
-                .take_while(|(a, b)| a == b)
-                .count()
+            common_prefix_len(&self.last_key, key)
         };
         let suffix = &key[shared..];
         // Both header counts are u32; refuse before the encoding becomes unrepresentable.
@@ -367,6 +372,10 @@ fn decode_entry(keys: &[u8], pos: usize) -> Result<(usize, &[u8], usize)> {
     let end = pos.checked_add(unshared).ok_or(Error::Truncated)?;
     let suffix = keys.get(pos..end).ok_or(Error::Truncated)?;
     Ok((shared, suffix, end))
+}
+
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 fn check_key_len(len: usize) -> Result<()> {
@@ -606,6 +615,23 @@ mod tests {
         let k = bytes.len() - 6; // 00 01 'a' | 01 01 'b'
         bytes[k + 3] = 2;
         assert!(Table::parse(&bytes).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn rejects_non_longest_shared() {
+        // "ab" then "ac" encoded with shared 0 instead of 1: same keys, different bytes.
+        let keys = [0, 2, b'a', b'b', 0, 2, b'a', b'c'];
+        let mut t = vec![2, 0, 0, 0, keys.len() as u8, 0, 0, 0];
+        t.extend_from_slice(&[0; 40]); // two extents
+        t.extend_from_slice(&[0; 4]); // restart[0] = 0
+        t.extend_from_slice(&keys);
+        let table = Table::parse(&t).unwrap();
+        assert!(matches!(table.validate(), Err(Error::Corrupt(_))));
+        // The canonical encoding of the same keys passes.
+        let ok = build(&[b"ab".to_vec(), b"ac".to_vec()]);
+        Table::parse(&ok).unwrap().validate().unwrap();
+        // Shared 0 is still required (and fine) at a restart point even with a common prefix.
+        check_model(&keys_n(17));
     }
 
     #[test]

@@ -1,0 +1,18 @@
+[package]
+name = "corfs-cli"
+version = "0.1.0"
+description = "Command-line tool for CORFS archives"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "corfs"
+path = "src/main.rs"
+
+[dependencies]
+corfs = { path = "../corfs" }
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
