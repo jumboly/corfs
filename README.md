@@ -1,0 +1,64 @@
+# CORFS — Cloud Optimized Read-Only File System
+
+大量の不変な小ファイル群を 1 つのアーカイブにまとめ、ローカル (mmap) でもクラウド (HTTP Range Request) でも
+通常のファイルシステムに近い形で読むためのフォーマットとライブラリ。中身は永続化された読み取り専用の `Map<Path, Bytes>` である。
+
+> 状態: 開発初期。フォーマット (version 1) はドラフトで、互換性保証はまだ無い。検証済み環境は macOS aarch64 のみ。
+
+- フォーマット仕様: [`spec/format.md`](spec/format.md)
+- 設計と決定の理由・未着手の項目: [`docs/design.md`](docs/design.md)
+- 実測結果: [`docs/benchmark.md`](docs/benchmark.md)
+
+## CLI
+
+```shell
+cargo install --path crates/corfs-cli
+
+corfs pack ./data dataset.corfs                    # --dedup none|directory|archive, --block-size <bytes>
+corfs info dataset.corfs
+corfs list dataset.corfs                           # 全パス
+corfs list dataset.corfs map/osaka                 # 直下の子のみ
+corfs cat  dataset.corfs map/osaka/roads.shp > roads.shp
+corfs verify dataset.corfs                         # 全構造と全ファイルの CRC を検査
+corfs extract dataset.corfs ./restored             # 出力先は存在しないか空であること
+
+corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
+```
+
+`extract` で常に元のファイル群へ戻せる。空ディレクトリ、シンボリックリンク、日時やパーミッションは保存されない。
+
+## ライブラリ (Rust)
+
+```rust
+use corfs::{Archive, WriteOptions};
+
+corfs::pack_dir("data".as_ref(), "dataset.corfs".as_ref(), WriteOptions::default())?;
+
+let fs = Archive::open("dataset.corfs".as_ref())?;       // 共有 mmap。Clone は Arc
+let bytes: Option<&[u8]> = fs.get("map/osaka/roads.shp")?; // ゼロコピー
+let mut f = fs.open_file("map/osaka/roads.shp")?.unwrap(); // std::io::Read + Seek
+for e in fs.read_dir("map/osaka")? { println!("{}", e.name); }
+```
+
+リモート（feature `http`）:
+
+```rust
+use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
+
+let fs = RemoteArchive::open(HttpSource::new("https://example.com/dataset.corfs")?, RemoteOptions::default())?;
+let bytes = fs.get("map/osaka/roads.shp")?;   // 未キャッシュで 2 リクエスト、ブロックがキャッシュ済みなら 1
+```
+
+静的ファイルとして置くだけでよく、専用サーバーは要らない。`RangeSource` トレイト（メソッド 1 つ）を実装すれば他のストレージも読める。
+
+## 運用上の前提
+
+- アーカイブは作成後に変更しない。更新は新しいアーカイブを作り、参照先を切り替える。
+- ローカルで開いている間、そのファイルを書き換えたり切り詰めたりしない（mmap のため、切り詰めは SIGBUS になりうる）。
+- リモートでは不変なオブジェクト名か ETag を返すサーバーを使う。ETag が無い場合、版の混在は CRC を検査する経路でしか検出できない。
+- CRC-32C は偶発的な破損の検出用で、改ざんに対する真正性は保証しない。
+- ストリーム API は提供するが、OS 上の実ファイルパスを要求する既存ライブラリからは透過的には使えない。
+
+## ライセンス
+
+MIT OR Apache-2.0
