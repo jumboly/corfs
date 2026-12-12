@@ -69,4 +69,4 @@ let set = fs.get_many(&["map/osaka/roads.dbf", "map/osaka/roads.shp", "map/osaka
 
 ## ライセンス
 
-MIT OR Apache-2.0
+[MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のいずれかを選択できる（MIT OR Apache-2.0）。
