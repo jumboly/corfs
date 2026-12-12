@@ -1,0 +1,142 @@
+/* A calm desktop utility: system fonts, neutral surfaces, one accent, visible focus. */
+:root {
+  color-scheme: light dark;
+  --font: system-ui, -apple-system, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', 'Yu Gothic UI',
+    'Segoe UI', sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'Noto Sans Mono', monospace;
+
+  --bg: #f6f6f5;
+  --surface: #ffffff;
+  --surface-2: #f0f0ef;
+  --border: #dddddb;
+  --border-strong: #c8c8c5;
+  --text: #1f1f1e;
+  --text-2: #5f5f5c;
+  --text-3: #8a8a86;
+  --accent: #2f6db5;
+  --accent-text: #ffffff;
+  --selection: #dbe7f6;
+  --selection-strong: #2f6db5;
+  --hover: #eeeeec;
+  --danger: #b3261e;
+  --danger-bg: #fbeceb;
+  --warn-bg: #fdf4e3;
+  --warn-text: #7a4b00;
+  --focus: #2f6db5;
+  --check-a: #ffffff;
+  --check-b: #e6e6e4;
+  --row: 28px;
+  --radius: 6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c1e;
+    --surface: #232325;
+    --surface-2: #2a2a2d;
+    --border: #38383b;
+    --border-strong: #4a4a4e;
+    --text: #e8e8e6;
+    --text-2: #a9a9a6;
+    --text-3: #7c7c79;
+    --accent: #5b9be3;
+    --accent-text: #0d1b2a;
+    --selection: #243a55;
+    --selection-strong: #5b9be3;
+    --hover: #2c2c2f;
+    --danger: #f2877f;
+    --danger-bg: #3a2120;
+    --warn-bg: #3a3020;
+    --warn-text: #f0c77a;
+    --focus: #6aa8ee;
+    --check-a: #2a2a2d;
+    --check-b: #333336;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--font);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  cursor: default;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+.btn:disabled {
+  color: var(--text-3);
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.btn.primary:hover {
+  background: var(--accent);
+  filter: brightness(1.06);
+}
+.btn.quiet {
+  border-color: transparent;
+  background: transparent;
+}
+.btn.quiet:hover:not(:disabled) {
+  background: var(--hover);
+}
+.btn:focus-visible {
+  outline-offset: 1px;
+}
+
+.muted {
+  color: var(--text-2);
+}
+.faint {
+  color: var(--text-3);
+}
+.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}

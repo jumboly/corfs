@@ -1,0 +1,92 @@
+//! Errors as the UI sees them: a stable `kind` it can map to its own (translatable)
+//! text, plus the technical detail. User-visible wording lives in the frontend only.
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    NotFound,
+    NotADirectory,
+    NotAFile,
+    InvalidPath,
+    /// The file is not a CORFS archive, or it is damaged.
+    Corrupt,
+    /// The archive file changed on disk after it was opened; it has been closed.
+    Changed,
+    UnknownArchive,
+    Io,
+    /// A bug (e.g. a caught panic). Reported instead of taking the app down.
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+impl AppError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        AppError {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<corfs::Error> for AppError {
+    fn from(e: corfs::Error) -> Self {
+        use corfs::FormatError as F;
+        let kind = match &e {
+            corfs::Error::Io(_) | corfs::Error::Remote(_) => ErrorKind::Io,
+            corfs::Error::Format(F::InvalidPath(_)) | corfs::Error::InvalidInput(_) => {
+                ErrorKind::InvalidPath
+            }
+            corfs::Error::Format(_) | corfs::Error::Corrupt { .. } => ErrorKind::Corrupt,
+        };
+        AppError::new(kind, e.to_string())
+    }
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(e: std::io::Error) -> Self {
+        AppError::new(ErrorKind::Io, e.to_string())
+    }
+}
+
+/// Runs `f`, turning a panic into an `Internal` error. A bug in one command (or one
+/// protocol request) must not take the whole app down.
+pub fn guard<T>(f: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let what = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(AppError::new(ErrorKind::Internal, format!("panic: {what}")))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_turns_a_panic_into_an_error() {
+        let r: AppResult<()> = guard(|| panic!("boom"));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Internal);
+        assert!(e.message.contains("boom"));
+    }
+
+    #[test]
+    fn format_errors_map_to_kinds() {
+        let e: AppError = corfs::Error::Format(corfs::FormatError::BadMagic).into();
+        assert_eq!(e.kind, ErrorKind::Corrupt);
+        let e: AppError = corfs::Error::Format(corfs::FormatError::InvalidPath("x")).into();
+        assert_eq!(e.kind, ErrorKind::InvalidPath);
+    }
+}

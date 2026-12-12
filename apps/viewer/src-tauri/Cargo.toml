@@ -1,0 +1,31 @@
+[package]
+name = "corfs-viewer"
+version = "0.1.0"
+description = "Desktop viewer for CORFS archives"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not a member of the root workspace (see the root Cargo.toml): an empty table makes
+# this crate its own workspace root, with its own Cargo.lock and target dir.
+[workspace]
+
+[lib]
+name = "corfs_viewer_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+corfs = { path = "../../../crates/corfs" }
+# Only for `validate_path`: the protocol handler rejects malformed paths before any lookup.
+corfs-core = { path = "../../../crates/corfs-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+percent-encoding = "2"
+
+[dev-dependencies]
+tempfile = "3"
