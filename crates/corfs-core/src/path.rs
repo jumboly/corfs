@@ -48,6 +48,25 @@ pub fn validate_path(path: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Checks one path component (a name, without `/`) against spec §6.1: what
+/// [`validate_path`] checks for a path of one component, in one pass over the bytes.
+/// Returns the name as text.
+pub fn validate_name(name: &[u8]) -> Result<&str> {
+    if name.is_empty() {
+        return Err(Error::InvalidPath("empty"));
+    }
+    if name.len() > MAX_PATH_LEN {
+        return Err(Error::InvalidPath("longer than 4095 bytes"));
+    }
+    let s = std::str::from_utf8(name).map_err(|_| Error::InvalidPath("not UTF-8"))?;
+    match name.iter().find(|&&b| b == 0 || b == b'/') {
+        Some(0) => Err(Error::InvalidPath("contains NUL")),
+        Some(_) => Err(Error::InvalidPath("contains '/'")),
+        None if s == "." || s == ".." => Err(Error::InvalidPath("'.' or '..' component")),
+        None => Ok(s),
+    }
+}
+
 /// Terminates the (folded) name in a case-insensitive archive's keys (spec §6.4).
 pub const NAME_END: u8 = 0xFE;
 
@@ -60,16 +79,21 @@ pub fn fold_ascii(path: &mut [u8]) {
 /// The part of a key that follows the kind byte: the name, or in a case-insensitive
 /// archive `fold(name) + 0xFE`, followed by `name` if that differs from its fold.
 pub fn key_name(name: &[u8], case_insensitive: bool) -> Vec<u8> {
-    if !case_insensitive {
-        return name.to_vec();
-    }
-    let mut k = name.to_vec();
-    fold_ascii(&mut k);
-    k.push(NAME_END);
-    if k[..name.len()] != *name {
-        k.extend_from_slice(name);
-    }
+    let mut k = Vec::with_capacity(2 * name.len() + 1);
+    push_key_name(&mut k, name, case_insensitive);
     k
+}
+
+fn push_key_name(out: &mut Vec<u8>, name: &[u8], case_insensitive: bool) {
+    let start = out.len();
+    out.extend_from_slice(name);
+    if case_insensitive {
+        fold_ascii(&mut out[start..]);
+        out.push(NAME_END);
+        if out[start..start + name.len()] != *name {
+            out.extend_from_slice(name);
+        }
+    }
 }
 
 /// The stored key of `path` (spec §6.2, or §6.4 when `case_insensitive`).
@@ -77,26 +101,37 @@ pub fn key_name(name: &[u8], case_insensitive: bool) -> Vec<u8> {
 /// `path` is not validated: path → key is injective, so an invalid path yields a key
 /// that no valid archive contains and a lookup simply finds nothing.
 pub fn entry_key(kind: Kind, path: &[u8], case_insensitive: bool) -> Vec<u8> {
-    let (parent, name) = path.split_at(name_start(path));
-    let mut key = listing_prefix(
-        kind,
-        parent.strip_suffix(b"/").unwrap_or(parent),
-        case_insensitive,
-    );
-    key.extend_from_slice(&key_name(name, case_insensitive));
+    let mut key = Vec::new();
+    entry_key_into(kind, path, case_insensitive, &mut key);
     key
+}
+
+/// [`entry_key`] written into `out` (cleared first), so that a caller producing many
+/// keys can reuse one buffer.
+pub fn entry_key_into(kind: Kind, path: &[u8], case_insensitive: bool, out: &mut Vec<u8>) {
+    let (parent, name) = path.split_at(name_start(path));
+    out.clear();
+    out.reserve(path.len() + 2 + if case_insensitive { name.len() } else { 0 });
+    out.extend_from_slice(parent);
+    if case_insensitive {
+        fold_ascii(out);
+    }
+    out.push(kind.byte());
+    push_key_name(out, name, case_insensitive);
 }
 
 /// The search key for `path` in any spelling: its key in a case-sensitive archive;
 /// `fold(path)`'s key up to and including `0xFE` in a case-insensitive one, which the
 /// wanted key starts with (spec §6.4). Use it with [`find_block`](crate::find_block).
 pub fn query_key(kind: Kind, path: &[u8], case_insensitive: bool) -> Vec<u8> {
-    let mut q = path.to_vec();
+    let (parent, name) = path.split_at(name_start(path));
+    let mut key = Vec::with_capacity(path.len() + 2);
+    key.extend_from_slice(parent);
+    key.push(kind.byte());
+    key.extend_from_slice(name);
     if case_insensitive {
-        fold_ascii(&mut q);
-    }
-    let mut key = entry_key(kind, &q, false);
-    if case_insensitive {
+        // The kind byte (0x00 or 0xFF) is not a letter, so folding keeps it.
+        fold_ascii(&mut key);
         key.push(NAME_END);
     }
     key
@@ -136,9 +171,9 @@ pub struct DecodedKey<'k> {
     /// case-insensitive archive.
     pub parent: &'k [u8],
     /// The name as searched: folded, without `0xFE`, in a case-insensitive archive.
-    pub name: &'k [u8],
+    pub name: &'k str,
     /// The name as originally spelled (equal to `name` in a case-sensitive archive).
-    pub spelling: &'k [u8],
+    pub spelling: &'k str,
     /// Everything after the kind byte (what [`key_name`] produces).
     pub key_name: &'k [u8],
 }
@@ -155,7 +190,16 @@ impl DecodedKey<'_> {
 /// case-insensitive archive exactly one `0xFE`, nothing upper-case before it, and a
 /// spelling (if present) of the same length that folds to the name but differs from it.
 /// In a case-sensitive archive any `0xFE` fails as invalid UTF-8.
-pub fn decode_key(key: &[u8], case_insensitive: bool) -> Result<DecodedKey<'_>> {
+///
+/// `checked_parent` is a parent prefix (with its trailing `/`) that an earlier call with
+/// the same `case_insensitive` accepted, typically the previous key's: a key with that
+/// parent is not checked again for it, which in a scan of sorted keys is most of the
+/// work. `&[]` checks everything (the root's empty parent needs no check).
+pub fn decode_key<'k>(
+    key: &'k [u8],
+    case_insensitive: bool,
+    checked_parent: &[u8],
+) -> Result<DecodedKey<'k>> {
     let corrupt = |why| Err(Error::Corrupt(why));
     let at = name_start(key);
     let kind = match key.get(at) {
@@ -164,13 +208,16 @@ pub fn decode_key(key: &[u8], case_insensitive: bool) -> Result<DecodedKey<'_>> 
         _ => return corrupt("entry key has no kind byte after its last '/'"),
     };
     let parent = &key[..at];
+    let check_parent = parent != checked_parent;
     let key_name = key.get(at + 1..).unwrap_or_default();
-    let (name, spelling) = if case_insensitive {
+    let (name, rest) = if case_insensitive {
         let Some(end) = key_name.iter().position(|&b| b == NAME_END) else {
             return corrupt("entry key has no 0xFE name terminator");
         };
         let (name, rest) = (&key_name[..end], &key_name[end + 1..]);
-        if key[..at + 1 + end].iter().any(u8::is_ascii_uppercase) {
+        if (check_parent && parent.iter().any(u8::is_ascii_uppercase))
+            || name.iter().any(u8::is_ascii_uppercase)
+        {
             return corrupt("upper-case ASCII before 0xFE");
         }
         if !rest.is_empty()
@@ -178,9 +225,9 @@ pub fn decode_key(key: &[u8], case_insensitive: bool) -> Result<DecodedKey<'_>> 
         {
             return corrupt("spelling after 0xFE does not match the folded name");
         }
-        (name, if rest.is_empty() { name } else { rest })
+        (name, rest)
     } else {
-        (key_name, key_name)
+        (key_name, &[][..])
     };
     // `parent` ends with '/' unless empty, so the path is valid iff these parts are.
     // A second kind byte or 0xFE is a NUL or invalid UTF-8 in one of them.
@@ -188,13 +235,18 @@ pub fn decode_key(key: &[u8], case_insensitive: bool) -> Result<DecodedKey<'_>> 
         Error::InvalidPath(why) => Error::Corrupt(why),
         e => e,
     };
-    if let Some(dir) = parent.strip_suffix(b"/") {
-        validate_path(dir).map_err(invalid)?;
+    if check_parent {
+        if let Some(dir) = parent.strip_suffix(b"/") {
+            validate_path(dir).map_err(invalid)?;
+        }
     }
-    validate_path(name).map_err(invalid)?;
-    if name.contains(&b'/') {
-        return corrupt("entry key has no kind byte after its last '/'");
-    }
+    // The name holds no '/': it follows the last one.
+    let name = validate_name(name).map_err(invalid)?;
+    // A spelling differs from the valid name only in ASCII letters, so it is UTF-8 too.
+    let spelling = match rest {
+        [] => name,
+        _ => std::str::from_utf8(rest).map_err(|_| Error::Corrupt("not UTF-8"))?,
+    };
     if parent.len() + name.len() > MAX_PATH_LEN {
         return corrupt("longer than 4095 bytes");
     }
@@ -273,15 +325,19 @@ mod tests {
         ] {
             assert_eq!(entry_key(kind, path.as_bytes(), false), key, "{path}");
             assert_eq!(query_key(kind, path.as_bytes(), false), key, "{path}");
-            let d = decode_key(&key, false).unwrap();
+            let d = decode_key(&key, false, b"").unwrap();
             assert_eq!(d.kind, kind);
-            assert_eq!([d.parent, d.name].concat(), path.as_bytes());
+            assert_eq!([d.parent, d.name.as_bytes()].concat(), path.as_bytes());
             assert_eq!(d.spelling, d.name);
         }
         assert_eq!(listing_prefix(Kind::File, b"", false), [0]);
         assert_eq!(listing_prefix(Kind::Dir, b"a/b", false), b"a/b/\xff");
         let p = listing_prefix(Kind::File, b"d", false);
         assert!(entry_key(Kind::File, b"d/name", false).starts_with(&p));
+        // A reused buffer holds only the new key.
+        let mut buf = b"leftover bytes of a longer key".to_vec();
+        entry_key_into(Kind::Dir, b"a/b", false, &mut buf);
+        assert_eq!(buf, b"a/\xffb");
     }
 
     #[test]
@@ -294,16 +350,19 @@ mod tests {
             entry_key(Kind::File, b"map/roads.shp", true),
             b"map/\0roads.shp\xfe"
         );
+        let mut buf = vec![1, 2, 3];
+        entry_key_into(Kind::File, b"Map/ROADS.SHP", true, &mut buf);
+        assert_eq!(buf, k);
         let q = query_key(Kind::File, b"MAP/Roads.shp", true);
         assert_eq!(q, b"map/\0roads.shp\xfe");
         assert!(k.starts_with(&q));
         assert_eq!(listing_prefix(Kind::File, b"MAP", true), b"map/\0");
-        let d = decode_key(&k, true).unwrap();
+        let d = decode_key(&k, true, b"").unwrap();
         assert_eq!(
             (d.kind, d.parent, d.name),
-            (Kind::File, &b"map/"[..], &b"roads.shp"[..])
+            (Kind::File, &b"map/"[..], "roads.shp")
         );
-        assert_eq!(d.spelling, b"ROADS.SHP");
+        assert_eq!(d.spelling, "ROADS.SHP");
         assert_eq!(d.key_name, b"roads.shp\xfeROADS.SHP");
         assert_eq!(name_spelling(d.key_name), b"ROADS.SHP");
         assert_eq!(name_spelling(b"roads.shp\xfe"), b"roads.shp");
@@ -339,7 +398,7 @@ mod tests {
             b"\0a\xfe",   // 0xFE in a case-sensitive archive
         ] {
             assert!(
-                matches!(decode_key(key, false), Err(Error::Corrupt(_))),
+                matches!(decode_key(key, false, b""), Err(Error::Corrupt(_))),
                 "{key:?}"
             );
         }
@@ -355,15 +414,55 @@ mod tests {
             b"\xffa\xfe/",   // '/' after the terminator
         ] {
             assert!(
-                matches!(decode_key(key, true), Err(Error::Corrupt(_))),
+                matches!(decode_key(key, true, b""), Err(Error::Corrupt(_))),
                 "{key:?}"
             );
         }
-        assert!(decode_key(b"\0ab\xfeAb", true).is_ok());
+        assert!(decode_key(b"\0ab\xfeAb", true, b"").is_ok());
         let long = [&[0u8][..], &[b'x'; 4095]].concat();
-        assert_eq!(decode_key(&long, false).unwrap().kind, Kind::File);
+        assert_eq!(decode_key(&long, false, b"").unwrap().kind, Kind::File);
         let too_long = [&[0u8][..], &[b'x'; 4096]].concat();
-        assert!(decode_key(&too_long, false).is_err());
+        assert!(decode_key(&too_long, false, b"").is_err());
+    }
+
+    /// `validate_name` is `validate_path` for one component.
+    #[test]
+    fn names_follow_path_rules() {
+        let cases: &[&[u8]] = &[
+            b"a",
+            b"...",
+            b"..x",
+            "日本語".as_bytes(),
+            b"",
+            b".",
+            b"..",
+            b"a\0",
+            b"\xff",
+            b"\xe3\x81",
+            b"\xc0\xaf",
+        ];
+        for n in cases {
+            assert_eq!(validate_name(n).is_ok(), validate_path(n).is_ok(), "{n:?}");
+        }
+        assert_eq!(validate_name(&[b'x'; 4095]).map(str::len), Ok(4095));
+        assert!(validate_name(&[b'x'; 4096]).is_err());
+        assert!(validate_name(b"a/b").is_err());
+        assert_eq!(validate_name("é".as_bytes()), Ok("é"));
+    }
+
+    /// Only a parent equal to `checked_parent` skips its checks; the name never does.
+    #[test]
+    fn decode_skips_only_the_checked_parent() {
+        let key = b"a//\0b";
+        assert!(decode_key(key, false, b"").is_err());
+        assert!(decode_key(key, false, b"a/").is_err());
+        assert_eq!(decode_key(key, false, b"a//").unwrap().name, "b");
+        assert!(decode_key(b"a/\0..", false, b"a/").is_err());
+        assert!(decode_key(b"a/\0b\0", false, b"a/").is_err());
+        let ci = b"A/\0b\xfe";
+        assert!(decode_key(ci, true, b"").is_err());
+        assert!(decode_key(ci, true, b"A/").is_ok());
+        assert!(decode_key(b"A/\0B\xfe", true, b"A/").is_err());
     }
 
     #[test]

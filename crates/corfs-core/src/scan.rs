@@ -1,4 +1,4 @@
-use crate::{Error, Extent, Result, Table};
+use crate::{Error, Extent, Result, Seek, Table};
 use std::ops::ControlFlow;
 
 /// Sans-I/O enumeration of the keys that start with `prefix`, across consecutive index
@@ -82,13 +82,10 @@ pub fn find_block(root: &Table, q: &[u8], case_insensitive: bool) -> Result<Opti
     if !case_insensitive {
         return root.floor(q);
     }
-    let i = root.lower_bound(q)?;
-    if let Some((k, _)) = root.cursor(i)?.next()? {
-        if k.starts_with(q) {
-            return Ok(Some(i));
-        }
-    }
-    Ok(i.checked_sub(1))
+    Ok(match root.seek(q)? {
+        (i, Seek::Equal | Seek::Extends) => Some(i),
+        (i, Seek::Past) => i.checked_sub(1),
+    })
 }
 
 /// Searches the block chosen by [`find_block`] for `q`: an exact match, or in a
@@ -99,10 +96,9 @@ pub fn find_in_block(
     q: &[u8],
     case_insensitive: bool,
 ) -> Result<Option<(usize, Extent)>> {
-    let i = block.lower_bound(q)?;
-    let hit = match block.cursor(i)?.next()? {
-        Some((k, e)) if k == q || (case_insensitive && k.starts_with(q)) => Some((i, e)),
-        _ => None,
-    };
-    Ok(hit)
+    match block.seek(q)? {
+        (i, Seek::Equal) => Ok(Some((i, block.extent(i)?))),
+        (i, Seek::Extends) if case_insensitive => Ok(Some((i, block.extent(i)?))),
+        _ => Ok(None),
+    }
 }

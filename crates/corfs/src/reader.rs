@@ -134,9 +134,11 @@ impl Archive {
             next_block: 0,
             block_len: 0,
             cursor: None,
+            parent: Vec::new(),
+            parent_path_len: 0,
             dir: Vec::new(),
             dir_spelled: Vec::new(),
-            path: Vec::new(),
+            path: String::new(),
         }
     }
 
@@ -144,17 +146,20 @@ impl Archive {
     /// the archive-wide rules of spec §5 and §6.3. Memory is bounded by the listings of
     /// the directories on the current path (see `tree`), not by the archive size.
     pub fn verify(&self) -> Result<()> {
-        let at = |what: String| move |cause| Error::Corrupt { at: what, cause };
+        // Messages are built only on failure: formatting one per entry would dominate.
+        let at = |what: String, cause| Error::Corrupt { at: what, cause };
         let corrupt = |what: String, why| Error::Corrupt {
             at: what,
             cause: corfs_core::Error::Corrupt(why),
         };
         let root = self.root()?;
-        root.validate().map_err(at("root table".into()))?;
+        root.validate().map_err(|c| at("root table".into(), c))?;
         let len = self.inner.header.archive_length;
         let ci = self.inner.header.case_insensitive;
         let mut roots = root.cursor(0)?;
         let mut prev: Vec<u8> = Vec::new();
+        // `prev[..prev_parent]` is the previous key's parent, which decode_key accepted.
+        let mut prev_parent = 0;
         // Ancestors and conflicts are judged by paths as searched (folded in a
         // case-insensitive archive, spec §6.4).
         let mut tree = DirTracker::new(ci);
@@ -165,12 +170,12 @@ impl Archive {
                 .next()?
                 .ok_or(corfs_core::Error::Corrupt("missing root entry"))?;
             let block_at = || format!("index block {i}");
-            let bytes = self.block_bytes(&be).map_err(at(block_at()))?;
+            let bytes = self.block_bytes(&be).map_err(|c| at(block_at(), c))?;
             if crc32c(bytes) != be.crc32c {
-                return Err(at(block_at())(corfs_core::Error::ChecksumMismatch));
+                return Err(at(block_at(), corfs_core::Error::ChecksumMismatch));
             }
-            let block = Table::parse(bytes).map_err(at(block_at()))?;
-            block.validate().map_err(at(block_at()))?;
+            let block = Table::parse(bytes).map_err(|c| at(block_at(), c))?;
+            block.validate().map_err(|c| at(block_at(), c))?;
             if block.is_empty() {
                 return Err(corrupt(block_at(), "empty index block"));
             }
@@ -188,7 +193,7 @@ impl Archive {
                         "keys not strictly increasing across blocks",
                     ));
                 }
-                let d = decode_key(key, ci).map_err(at(key_at()))?;
+                let d = decode_key(key, ci, &prev[..prev_parent]).map_err(|c| at(key_at(), c))?;
                 // Two keys equal up to 0xFE are adjacent: one folded path, twice.
                 let id = &key[..d.parent.len() + 1 + stem(d.key_name).len()];
                 if ci && prev.starts_with(id) {
@@ -198,7 +203,7 @@ impl Archive {
                     ));
                 }
                 let path_at = || {
-                    let p = [d.parent, d.spelling].concat();
+                    let p = [d.parent, d.spelling.as_bytes()].concat();
                     format!("{} (in index block {i})", String::from_utf8_lossy(&p))
                 };
                 let conflict = |c: crate::tree::Conflict| {
@@ -212,14 +217,14 @@ impl Archive {
                 check_closed(&mut closed)?;
                 match d.kind {
                     Kind::File => {
-                        let (s, end) = range(&e, len).map_err(at(path_at()))?;
+                        let (s, end) = range(&e, len).map_err(|c| at(path_at(), c))?;
                         let data = self
                             .inner
                             .map
                             .get(s..end)
                             .ok_or(corfs_core::Error::Truncated)?;
                         if crc32c(data) != e.crc32c {
-                            return Err(at(path_at())(corfs_core::Error::ChecksumMismatch));
+                            return Err(at(path_at(), corfs_core::Error::ChecksumMismatch));
                         }
                         tree.add_file(d.key_name);
                         files += 1;
@@ -234,6 +239,7 @@ impl Archive {
                         tree.add_dir_entry(d.key_name).map_err(conflict)?;
                     }
                 }
+                prev_parent = d.parent.len();
                 prev.clear();
                 prev.extend_from_slice(key);
             }
@@ -344,24 +350,28 @@ pub struct Entries<'a> {
     next_block: usize,
     block_len: usize,
     cursor: Option<Cursor<'a>>,
+    /// Parent prefix of the previous key, already validated, and the length of its
+    /// spelled form at the start of `path`: consecutive keys mostly share their parent,
+    /// which then is neither validated nor copied again.
+    parent: Vec<u8>,
+    parent_path_len: usize,
     /// The current parent directory as searched and as spelled (equal lengths).
     dir: Vec<u8>,
     dir_spelled: Vec<u8>,
-    path: Vec<u8>,
+    path: String,
 }
 
 impl<'a> Entries<'a> {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Entry<'_, 'a>>> {
-        // Parsing the root is O(1), so it is cheaper to redo than to store with its error.
-        let root = self.archive.root()?;
         // Advance to a block with entries left (only an empty, corrupt block has none).
         while self
             .cursor
             .as_ref()
             .is_none_or(|c| c.index() >= self.block_len)
         {
-            if self.next_block >= root.len() {
+            // Parsing the root is O(1), so it is cheaper to redo than to store with its error.
+            if self.next_block >= self.archive.root()?.len() {
                 self.cursor = None;
                 return Ok(None);
             }
@@ -378,30 +388,38 @@ impl<'a> Entries<'a> {
             .next()?
             .ok_or(corfs_core::Error::Corrupt("missing entry"))?;
         let ci = self.archive.inner.header.case_insensitive;
-        let d = decode_key(key, ci).map_err(|cause| Error::Corrupt {
+        let d = decode_key(key, ci, &self.parent).map_err(|cause| Error::Corrupt {
             at: key.escape_ascii().to_string(),
             cause,
         })?;
-        if ci {
-            enter_spelled(
-                self.archive,
-                d.parent_dir(),
-                &mut self.dir,
-                &mut self.dir_spelled,
-            )?;
+        let utf8 =
+            |b| std::str::from_utf8(b).map_err(|_| corfs_core::Error::Corrupt("path is not UTF-8"));
+        if d.parent != self.parent.as_slice() {
+            // Back to the root's (empty) state first, so that a failure below cannot
+            // leave a stale prefix for the next key.
+            self.parent.clear();
             self.path.clear();
-            self.path.extend_from_slice(&self.dir_spelled);
-            if !self.path.is_empty() {
-                self.path.push(b'/');
+            self.parent_path_len = 0;
+            if ci {
+                enter_spelled(
+                    self.archive,
+                    d.parent_dir(),
+                    &mut self.dir,
+                    &mut self.dir_spelled,
+                )?;
+                self.path.push_str(utf8(&self.dir_spelled)?);
+                if !self.path.is_empty() {
+                    self.path.push('/');
+                }
+            } else {
+                self.path.push_str(utf8(d.parent)?);
             }
-        } else {
-            self.path.clear();
-            self.path.extend_from_slice(d.parent);
+            self.parent_path_len = self.path.len();
+            self.parent.extend_from_slice(d.parent);
         }
-        self.path.extend_from_slice(d.spelling);
-        // decode_key validated the path, so this cannot fail.
-        let path = std::str::from_utf8(&self.path)
-            .map_err(|_| corfs_core::Error::Corrupt("path is not UTF-8"))?;
+        self.path.truncate(self.parent_path_len);
+        self.path.push_str(d.spelling);
+        let path = self.path.as_str();
         Ok(Some(match d.kind {
             Kind::File => Entry::File {
                 path,

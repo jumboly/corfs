@@ -71,22 +71,22 @@ impl<'a> Table<'a> {
 
     /// First index whose key is `>= key` (`len()` if none).
     pub fn lower_bound(&self, key: &[u8]) -> Result<usize> {
-        Ok(self.search(key)?.0)
+        Ok(self.seek(key)?.0)
     }
 
     /// Exact-match lookup.
     pub fn get(&self, key: &[u8]) -> Result<Option<Extent>> {
-        match self.search(key)? {
-            (i, true) => self.extent(i).map(Some),
+        match self.seek(key)? {
+            (i, Seek::Equal) => self.extent(i).map(Some),
             _ => Ok(None),
         }
     }
 
     /// Last index whose key is `<= key`: the block that may hold `key` (spec §5).
     pub fn floor(&self, key: &[u8]) -> Result<Option<usize>> {
-        Ok(match self.search(key)? {
-            (i, true) => Some(i),
-            (i, false) => i.checked_sub(1),
+        Ok(match self.seek(key)? {
+            (i, Seek::Equal) => Some(i),
+            (i, _) => i.checked_sub(1),
         })
     }
 
@@ -106,7 +106,7 @@ impl<'a> Table<'a> {
         c.pos = self.restart(j)?;
         // At most 15 entries are skipped, so this is bounded.
         while c.index < start {
-            c.next()?;
+            c.next_key()?;
         }
         Ok(c)
     }
@@ -171,11 +171,13 @@ impl<'a> Table<'a> {
         Ok(suffix)
     }
 
-    /// Returns `(lower_bound(key), key found exactly)`.
-    fn search(&self, key: &[u8]) -> Result<(usize, bool)> {
+    /// [`lower_bound(key)`](Self::lower_bound) and how the key at that position relates
+    /// to `key`, found in the same pass: re-reading the key afterwards would decode its
+    /// restart run a second time.
+    pub fn seek(&self, key: &[u8]) -> Result<(usize, Seek)> {
         let r = self.restart_count();
         if self.n == 0 || r == 0 {
-            return Ok((0, false));
+            return Ok((0, Seek::Past));
         }
         // Index arithmetic below cannot overflow: parse guarantees n <= bytes.len() / 20.
         // First restart whose key is >= `key`.
@@ -190,19 +192,71 @@ impl<'a> Table<'a> {
         }
         if lo > 0 {
             // The answer is inside the run that starts at restart lo-1, or is restart lo itself.
+            // The run is compared with `key` without rebuilding its keys (no copies, no
+            // allocation). With `m` the length of the common prefix of `key` and the previous
+            // key, which is < `key`: a key sharing more than `m` bytes with the previous one
+            // has the same byte where that one differs from `key`, so it is < `key` too; any
+            // other key agrees with `key` on its `shared` bytes and is decided by its suffix.
+            // This relies on `shared` being the longest common prefix (spec §4.3); on a
+            // corrupt table the answer may be wrong, but every slice stays in bounds.
             let start = (lo - 1) * RESTART_INTERVAL;
-            let mut c = self.cursor(start)?;
+            let mut pos = self.restart(lo - 1)?;
+            let (mut m, mut prev_len) = (0, 0);
             for i in start..self.n.min(start + RESTART_INTERVAL) {
-                let Some((k, _)) = c.next()? else { break };
-                if k >= key {
-                    return Ok((i, k == key));
+                let (shared, suffix, next) = decode_entry(self.keys, pos)?;
+                if i == start && shared != 0 {
+                    return Err(Error::Corrupt("non-zero shared length at restart"));
+                }
+                if shared > prev_len {
+                    return Err(Error::Corrupt("shared length exceeds previous key"));
+                }
+                // Both are <= 4096, so the sum cannot overflow.
+                prev_len = shared + suffix.len();
+                check_key_len(prev_len)?;
+                pos = next;
+                if shared > m {
+                    continue;
+                }
+                // `shared <= m <= key.len()`, so `get` always succeeds here.
+                let rest = key.get(shared..).unwrap_or_default();
+                let c = common_prefix_len(suffix, rest);
+                m = shared + c;
+                match (suffix.get(c), rest.get(c)) {
+                    (None, None) => return Ok((i, Seek::Equal)),
+                    (Some(_), None) => return Ok((i, Seek::Extends)),
+                    (Some(a), Some(b)) if a > b => return Ok((i, Seek::Past)),
+                    // A proper prefix of `key`, or smaller at byte `m`.
+                    _ => {}
                 }
             }
         }
         if lo < r {
-            Ok((lo * RESTART_INTERVAL, self.restart_key(lo)? == key))
+            Ok((lo * RESTART_INTERVAL, Seek::of(self.restart_key(lo)?, key)))
         } else {
-            Ok((self.n, false))
+            Ok((self.n, Seek::Past))
+        }
+    }
+}
+
+/// How the key at a [`Table::seek`] position relates to the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seek {
+    /// It equals the query.
+    Equal,
+    /// It starts with the query and is longer.
+    Extends,
+    /// There is no key there (the position is `len()`), or it does not start with the query.
+    Past,
+}
+
+impl Seek {
+    fn of(found: &[u8], query: &[u8]) -> Seek {
+        if found == query {
+            Seek::Equal
+        } else if found.starts_with(query) {
+            Seek::Extends
+        } else {
+            Seek::Past
         }
     }
 }
@@ -228,6 +282,15 @@ impl<'a> Cursor<'a> {
         if self.index >= self.table.n {
             return Ok(None);
         }
+        let extent = self.table.extent(self.index)?;
+        Ok(self.next_key()?.map(|k| (k, extent)))
+    }
+
+    /// [`next`](Self::next) without decoding the extent.
+    fn next_key(&mut self) -> Result<Option<&[u8]>> {
+        if self.index >= self.table.n {
+            return Ok(None);
+        }
         let (shared, suffix, next) = decode_entry(self.table.keys, self.pos)?;
         if self.index % RESTART_INTERVAL == 0 && shared != 0 {
             return Err(Error::Corrupt("non-zero shared length at restart"));
@@ -237,12 +300,11 @@ impl<'a> Cursor<'a> {
         }
         // Both are <= 4096, so the sum cannot overflow.
         check_key_len(shared + suffix.len())?;
-        let extent = self.table.extent(self.index)?;
         self.key.truncate(shared);
         self.key.extend_from_slice(suffix);
         self.index += 1;
         self.pos = next;
-        Ok(Some((&self.key, extent)))
+        Ok(Some(&self.key))
     }
 }
 
@@ -454,6 +516,12 @@ mod tests {
             assert_eq!(t.get(p).unwrap(), model.get(p).map(|&i| ext(i as u64)));
             let fl = model.range(..=p.clone()).next_back().map(|(_, &i)| i);
             assert_eq!(t.floor(p).unwrap(), fl, "floor {p:?}");
+            let rel = match keys.get(lb) {
+                Some(k) if k == p => Seek::Equal,
+                Some(k) if k.starts_with(p) => Seek::Extends,
+                _ => Seek::Past,
+            };
+            assert_eq!(t.seek(p).unwrap(), (lb, rel), "seek {p:?}");
         }
         for start in 0..=keys.len() + 1 {
             let mut c = t.cursor(start).unwrap();
@@ -485,6 +553,34 @@ mod tests {
         for n in [1, 2, 15, 16, 17, 31, 32, 33, 100] {
             check_model(&keys_n(n));
         }
+    }
+
+    /// Keys that are prefixes of each other inside one restart run, where `seek` decides
+    /// a key from its suffix alone.
+    #[test]
+    fn seek_within_runs_of_nested_prefixes() {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for k in [
+            "a", "ab", "abc", "abd", "abda", "ac", "b", "ba", "bab", "bb", "c",
+        ] {
+            keys.push(k.as_bytes().to_vec());
+        }
+        check_model(&keys);
+        // The same keys spread over several runs.
+        let mut many: Vec<Vec<u8>> = (0..40u8).map(|i| vec![b'0' + i / 10, i % 10]).collect();
+        many.extend(keys.iter().cloned());
+        many.sort();
+        check_model(&many);
+        let bytes = build(&keys);
+        let t = Table::parse(&bytes).unwrap();
+        assert_eq!(t.seek(b"ab").unwrap(), (1, Seek::Equal));
+        assert_eq!(t.seek(b"abd").unwrap(), (3, Seek::Equal));
+        assert_eq!(t.seek(b"abb").unwrap(), (2, Seek::Past));
+        assert_eq!(t.seek(b"ba").unwrap(), (7, Seek::Equal));
+        assert_eq!(t.seek(b"aba").unwrap(), (2, Seek::Past));
+        assert_eq!(t.seek(b"bb").unwrap(), (9, Seek::Equal));
+        assert_eq!(t.seek(b"").unwrap(), (0, Seek::Extends));
+        assert_eq!(t.seek(b"d").unwrap(), (11, Seek::Past));
     }
 
     #[test]

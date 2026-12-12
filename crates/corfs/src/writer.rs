@@ -2,7 +2,7 @@ use crate::tree::{Closed, DirTracker, split_parent, subtree_order};
 use crate::{Error, Result, io_at};
 use corfs_core::{
     Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, MAX_KEY_LEN, TableBuilder, crc32c,
-    crc32c_append, entry_key, fold_ascii, key_name, listing_prefix, validate_path,
+    crc32c_append, entry_key_into, fold_ascii, key_name, listing_prefix, validate_path,
 };
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -133,6 +133,8 @@ pub struct ArchiveWriter {
     roots: Vec<(Vec<u8>, u64, u64, u32)>,
     /// Order key of the last call, and its path as given (for messages).
     last: Vec<u8>,
+    /// A buffer for the next file's key.
+    spare_key: Vec<u8>,
     last_path: String,
     tree: DirTracker,
     closed: Vec<Closed>,
@@ -195,6 +197,7 @@ impl ArchiveWriter {
             block: TableBuilder::new(),
             roots: Vec::new(),
             last: Vec::new(),
+            spare_key: Vec::new(),
             last_path: String::new(),
             tree: DirTracker::new(opts.case_insensitive),
             closed: Vec::new(),
@@ -212,19 +215,25 @@ impl ArchiveWriter {
     /// A rejected path leaves the writer usable; an I/O error does not.
     pub fn add(&mut self, path: &str, data: &mut dyn Read) -> Result<()> {
         self.check_usable()?;
-        let (p, spelled) = self.paths(path)?;
+        self.check_path(path)?;
         let ci = self.opts.case_insensitive;
-        let key = entry_key(Kind::File, path.as_bytes(), ci);
-        let (parent, name) = split_parent(&p);
-        // Key = prefix + key name; the id (key up to 0xFE) is the same for every
-        // spelling of the path.
-        let name_at = key.len() - key_name_len(name, &spelled[spelled.len() - name.len()..], ci);
+        // The buffer of the key before last (see `done`): adding a file allocates nothing.
+        let mut key = std::mem::take(&mut self.spare_key);
+        entry_key_into(Kind::File, path.as_bytes(), ci, &mut key);
+        let (parent, name) = split_parent(path.as_bytes());
+        // Key = parent as searched + '/' + kind byte + key name (no '/' at the root);
+        // the id (key up to 0xFE) is the same for every spelling of the path.
+        let name_at = if parent.is_empty() {
+            1
+        } else {
+            parent.len() + 2
+        };
         let id_len = name_at + name.len() + usize::from(ci);
         self.check_order(path, &key, &key[..id_len])?;
-        self.enter(path, parent, &spelled[..parent.len()])?;
+        self.enter(path, &key[..parent.len()], parent)?;
         self.poisoned = true;
         self.emit_closed()?;
-        let extent = self.write_data(&p, data)?;
+        let extent = self.write_data(&key[..parent.len()], data)?;
         self.tree.add_file(&key[name_at..]);
         self.push(&key, extent)?;
         self.stats.files += 1;
@@ -237,11 +246,14 @@ impl ArchiveWriter {
     /// (folded in a case-insensitive archive) puts the call before its contents.
     pub fn add_dir(&mut self, path: &str) -> Result<()> {
         self.check_usable()?;
-        let (p, spelled) = self.paths(path)?;
-        let mut key = p.clone();
+        self.check_path(path)?;
+        let mut key = path.as_bytes().to_vec();
+        if self.opts.case_insensitive {
+            fold_ascii(&mut key);
+        }
         key.push(b'/');
         self.check_order(path, &key, &key)?;
-        self.enter(path, &p, &spelled)?;
+        self.enter(path, &key[..path.len()], path.as_bytes())?;
         self.poisoned = true;
         self.emit_closed()?;
         self.done(key, path);
@@ -257,19 +269,15 @@ impl ArchiveWriter {
         Ok(())
     }
 
-    /// The path as searched (folded in a case-insensitive archive) and as spelled,
-    /// after checking that it and the keys of it and its ancestors are valid.
-    fn paths(&self, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-        let spelled = path.as_bytes();
-        validate_path(spelled)?;
-        let mut p = spelled.to_vec();
+    /// Checks that `path` and the keys of it and its ancestors are valid.
+    fn check_path(&self, path: &str) -> Result<()> {
+        validate_path(path.as_bytes())?;
         if self.opts.case_insensitive {
-            fold_ascii(&mut p);
             // The spelling makes a key longer than its path (spec §6.4); check the keys
             // of the path and of each ancestor, which the writer will store too.
             let mut start = 0;
             for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
-                let len = start + 1 + key_name_len(&p[start..end], &spelled[start..end], true);
+                let len = start + 1 + ci_key_name_len(&path.as_bytes()[start..end]);
                 if len > MAX_KEY_LEN {
                     return Err(Error::InvalidInput(format!(
                         "{}: too long for a case-insensitive archive (its key would be {len} \
@@ -280,7 +288,7 @@ impl ArchiveWriter {
                 start = end + 1;
             }
         }
-        Ok((p, spelled.to_vec()))
+        Ok(())
     }
 
     /// `key` must follow the last call's order key; `id` is the part that names the
@@ -353,13 +361,15 @@ impl ArchiveWriter {
     }
 
     fn done(&mut self, key: Vec<u8>, path: &str) {
-        self.last = key;
+        // The replaced key's buffer is reused by the next `add`.
+        self.spare_key = std::mem::replace(&mut self.last, key);
         self.last_path.clear();
         self.last_path.push_str(path);
         self.poisoned = false;
     }
 
-    fn write_data(&mut self, path: &[u8], data: &mut dyn Read) -> Result<Extent> {
+    /// `parent` is the file's parent directory as searched, for `Dedup::Directory`.
+    fn write_data(&mut self, parent: &[u8], data: &mut dyn Read) -> Result<Extent> {
         let start = self.pos;
         let mut crc = 0;
         let mut hasher = (self.opts.dedup != Dedup::None).then(blake3::Hasher::new);
@@ -389,16 +399,10 @@ impl ArchiveWriter {
         if extent.length == 0 {
             return Ok(extent);
         }
-        if self.opts.dedup == Dedup::Directory {
-            let parent = path
-                .iter()
-                .rposition(|&b| b == b'/')
-                .map_or(&path[..0], |i| &path[..i]);
-            if parent != self.parent.as_slice() {
-                self.dedup.clear();
-                self.parent.clear();
-                self.parent.extend_from_slice(parent);
-            }
+        if self.opts.dedup == Dedup::Directory && parent != self.parent.as_slice() {
+            self.dedup.clear();
+            self.parent.clear();
+            self.parent.extend_from_slice(parent);
         }
         let mut hash = [0u8; 16];
         hash.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
@@ -529,12 +533,12 @@ fn exists(dst: &Path) -> Error {
     ))
 }
 
-/// Length of `corfs_core::key_name` for a name as searched and as spelled.
-fn key_name_len(name: &[u8], spelled: &[u8], ci: bool) -> usize {
-    match ci {
-        false => name.len(),
-        true if name == spelled => name.len() + 1,
-        true => 2 * name.len() + 1,
+/// Length of `corfs_core::key_name` for a name (as spelled) in a case-insensitive archive.
+fn ci_key_name_len(name: &[u8]) -> usize {
+    if name.iter().any(u8::is_ascii_uppercase) {
+        2 * name.len() + 1
+    } else {
+        name.len() + 1
     }
 }
 

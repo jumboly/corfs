@@ -1228,8 +1228,8 @@ fn b_remote(path: &Path, ops: &[&str]) {
 
 /// Splits one local file lookup into its pieces on the same random paths as `read`:
 /// building the search key, the root search, and the block search done two ways
-/// (`find_in_block` = `lower_bound` + a cursor re-decoding the restart interval, as
-/// `Archive::get` does; `Table::get` = one search, as before the entry-key revision).
+/// (`find_in_block`, as `Archive::get` does, and `floor` + `Table::get`, the steps
+/// before the entry-key revision; both are now one `Table::seek` per table).
 fn lookup_anatomy(path: &Path, reads: usize) {
     use corfs_core::{Kind, Table, find_block, find_in_block, query_key};
     let a = Archive::open(path).unwrap();

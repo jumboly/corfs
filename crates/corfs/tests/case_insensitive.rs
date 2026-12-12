@@ -206,7 +206,7 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
 
     // Names already lower-case carry no spelling: their key ends at 0xFE.
     for k in all_keys(&bytes) {
-        let d = decode_key(&k, true).unwrap();
+        let d = decode_key(&k, true, b"").unwrap();
         let lower = d.spelling == d.name;
         assert_eq!(
             k.last() == Some(&0xFE),
@@ -586,7 +586,7 @@ fn raw(keys: &[&[u8]], flag: bool) -> Vec<u8> {
     let mut block = TableBuilder::new();
     let mut files = 0;
     for k in keys {
-        let is_dir = decode_key(k, flag).is_ok_and(|d| d.kind == Kind::Dir)
+        let is_dir = decode_key(k, flag, b"").is_ok_and(|d| d.kind == Kind::Dir)
             || (!k.contains(&0) && k.contains(&0xFF));
         let e = if is_dir {
             Extent::default()

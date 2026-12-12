@@ -13,11 +13,11 @@ mod table;
 pub use error::{Error, Result};
 pub use header::{EXTENT_LEN, Extent, HEADER_LEN, Header, MAGIC};
 pub use path::{
-    DecodedKey, Kind, MAX_PATH_LEN, NAME_END, decode_key, entry_key, fold_ascii, key_name,
-    listing_prefix, name_spelling, query_key, validate_path,
+    DecodedKey, Kind, MAX_PATH_LEN, NAME_END, decode_key, entry_key, entry_key_into, fold_ascii,
+    key_name, listing_prefix, name_spelling, query_key, validate_name, validate_path,
 };
 pub use scan::{PrefixScan, find_block, find_in_block};
-pub use table::{Cursor, MAX_KEY_LEN, RESTART_INTERVAL, Table, TableBuilder};
+pub use table::{Cursor, MAX_KEY_LEN, RESTART_INTERVAL, Seek, Table, TableBuilder};
 
 /// Upper bound for an index block (spec §4.5). The root table has none.
 pub const MAX_BLOCK_LEN: u64 = 16 << 20;

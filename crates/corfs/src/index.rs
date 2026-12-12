@@ -4,7 +4,7 @@
 use crate::Result;
 use corfs_core::{
     Extent, Header, Kind, NAME_END, PrefixScan, Table, find_block, find_in_block, fold_ascii,
-    listing_prefix, name_spelling, query_key, validate_path,
+    listing_prefix, name_spelling, query_key, validate_name, validate_path,
 };
 use std::convert::Infallible;
 use std::ops::ControlFlow;
@@ -168,9 +168,6 @@ pub(crate) fn read_dir(ix: &impl Index, dir: &str) -> Result<Vec<DirEntry>> {
 
 /// A listed name must be one path component; a corrupt index must not hand out `a/b`.
 fn child_name(name: &[u8]) -> Result<&str> {
-    let bad = corfs_core::Error::Corrupt("invalid name in directory listing");
-    if name.contains(&b'/') || validate_path(name).is_err() {
-        return Err(bad.into());
-    }
-    std::str::from_utf8(name).map_err(|_| bad.into())
+    validate_name(name)
+        .map_err(|_| corfs_core::Error::Corrupt("invalid name in directory listing").into())
 }

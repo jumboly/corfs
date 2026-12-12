@@ -308,9 +308,9 @@ fn request_counts() {
 /// `metadata` for a directory entry, `open_file` for a file. Returns its fetch count.
 fn touch_with(a: &RemoteArchive, src: &Src, f: &Fixture, b: usize) -> usize {
     src.take_log();
-    let d = decode_key(&f.blocks[b].0, false).unwrap();
+    let d = decode_key(&f.blocks[b].0, false, b"").unwrap();
     let kind = d.kind;
-    let path = String::from_utf8([d.parent, d.name].concat()).unwrap();
+    let path = String::from_utf8([d.parent, d.name.as_bytes()].concat()).unwrap();
     match kind {
         Kind::Dir => assert_eq!(a.metadata(&path).unwrap(), Some(Metadata::Dir)),
         Kind::File => assert!(a.open_file(&path).unwrap().is_some()),

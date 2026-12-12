@@ -1,4 +1,4 @@
-use corfs_core::{Extent, Header, Table, TableBuilder};
+use corfs_core::{Extent, Header, Seek, Table, TableBuilder};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +37,7 @@ fn exercise(bytes: &[u8], probes: &[Vec<u8>]) {
         let _ = t.lower_bound(p);
         let _ = t.get(p);
         let _ = t.floor(p);
+        let _ = t.seek(p);
     }
     // Starts spread over the table plus out-of-range ones; each cursor is bounded by
     // len() because every successful `next` advances the index.
@@ -84,6 +85,12 @@ proptest! {
             prop_assert_eq!(t.get(p).unwrap(), model.get(p.as_slice()).map(|&i| ext(i)));
             let fl = model.range(..=p.as_slice()).next_back().map(|(_, &i)| i);
             prop_assert_eq!(t.floor(p).unwrap(), fl);
+            let rel = match keys.get(lb) {
+                Some(k) if k == p => Seek::Equal,
+                Some(k) if k.starts_with(p) => Seek::Extends,
+                _ => Seek::Past,
+            };
+            prop_assert_eq!(t.seek(p).unwrap(), (lb, rel));
         }
         for start in 0..=keys.len() {
             let mut c = t.cursor(start).unwrap();
