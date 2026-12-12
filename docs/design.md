@@ -93,7 +93,17 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
   `madvise(SEQUENTIAL)` が効くかは未測定（cold 状態を作れなかった）。
 - インデックスがページキャッシュに収まらない規模（8 GB のマシンで 1 億ファイル = 2.86 GB のインデックス）では、ランダムな検索はディスク読み出しに支配される（約 0.2 ms/回）。
 
-## 9. 現状と次のタスク
+## 9. ファジング
+
+`fuzz/`（cargo-fuzz、ワークスペース外）。nightly と `cargo install cargo-fuzz` が必要。最小化済みコーパスを同梱するが、大きい `archive`・`verify` の分は git 管理外で、`cd fuzz && cargo +nightly run --release --bin gen_seeds`（`ArchiveWriter` で小さなアーカイブを作る）でシードを作る。
+実行例: `cargo +nightly fuzz run --fuzz-dir fuzz archive -- -jobs=4 -workers=4 -max_total_time=600 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10 -max_len=16384`（`-max_len` は header 128、table・table_structured 8192、dirwalk 4096、dirwalk_structured 2048、archive・verify 16384）。
+
+- `header`: `Header::parse` と再符号化の一致。`table`: 任意バイト列のテーブルで全操作が panic しないこと、`validate` を通れば列挙・検索が一致し `TableBuilder` で同一バイト列に戻る（符号化の一意性）。`table_structured`: 生成したキー集合と BTreeMap モデルの一致＋変異。
+- `dirwalk`: 壊れたルート・ブロックで `feed` 回数 ≤ ルート件数（停止性）。`dirwalk_structured`: 任意のブロック分割での列挙と素朴なモデルの一致。
+- `archive`（`RemoteArchive`、メモリ上の `RangeSource`）と `verify`（`Archive` を一時ファイル経由で: `open`・`verify`・`entries`・検索・`File`）。先頭バイトが奇数なら変異後に CRC と `archive_length` を付け直し、CRC の先のパーサーまで届かせる。
+- 対象外: `extract`（ファイルシステムへの書き込み）、ライター・`pack_dir`、`HttpSource`（HTTP 応答の解釈）、`BlockCache` の並行動作、2^32 件級の巨大テーブル（`-max_len` の範囲外）。
+
+## 10. 現状と次のタスク
 
 状態は `git log` が正。ここには未着手・未解決のものだけを置く。
 
@@ -101,6 +111,6 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
 - [ ] C ABI / C++ / .NET ラッパー
 - [ ] WASM バインディングと JS API（core の wasm32 ビルドは確認済み）
 - [ ] 複数アーカイブ（マニフェスト、水平分割）
-- [ ] cargo-fuzz によるファジング（現状は proptest による任意バイト列・変異テストと、全バイト反転テスト）
+- [ ] ファジングの継続実行（CI・長時間。現状は手動で各ターゲット 9 分程度。9 節）
 - [ ] Linux / Windows での実行検証（現状 macOS aarch64 のみ。Windows は `cargo check` まで）
 - [ ] `verify` のインデックスのみモード、`corfs benchmark` コマンド（必要になれば）

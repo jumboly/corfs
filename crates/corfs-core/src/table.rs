@@ -124,6 +124,12 @@ impl<'a> Table<'a> {
     /// Full O(n) structural check of spec §4. Extent ranges are not checked here
     /// because a table does not know the archive length; use [`Extent::check_within`].
     pub fn validate(&self) -> Result<()> {
+        // The loop compares each restart with the position reached by decoding, but the
+        // cursor itself starts at restart 0, so that one must be pinned to the region start
+        // here; otherwise bytes before the first key would pass (spec §4.3: keys are contiguous).
+        if self.n > 0 && self.restart(0)? != 0 {
+            return Err(Error::Corrupt("restart offset does not match key position"));
+        }
         let mut c = self.cursor(0)?;
         let mut prev: Vec<u8> = Vec::new();
         for i in 0..self.n {
@@ -598,6 +604,20 @@ mod tests {
         // Empty table with a non-empty key region.
         let bytes = [0, 0, 0, 0, 1, 0, 0, 0, 0];
         assert!(Table::parse(&bytes).unwrap().validate().is_err());
+    }
+
+    /// Found by `fuzz/fuzz_targets/table.rs`: restart[0] = 1 skipped a junk byte before
+    /// the first key, and `validate` accepted it, so the encoding was not canonical.
+    #[test]
+    fn rejects_bytes_before_first_key() {
+        #[rustfmt::skip]
+        let bytes: &[u8] = &[
+            0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x5f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x40, 0x00, 0xd1, 0x7a, 0x44, 0xbe, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0xfa, 0x70,
+        ];
+        let t = Table::parse(bytes).unwrap();
+        assert!(matches!(t.validate(), Err(Error::Corrupt(_))));
     }
 
     #[test]

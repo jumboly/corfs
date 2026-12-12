@@ -1,2 +1,8 @@
 target/
 poc/**/target/
+fuzz/target/
+fuzz/artifacts/
+fuzz/coverage/
+fuzz/tmp/
+fuzz/corpus/archive/
+fuzz/corpus/verify/
