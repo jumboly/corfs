@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "benchmarks"]
+members = ["crates/*", "benchmarks", "bindings/c"]
 exclude = ["poc", "bindings/gdal", "apps/viewer/src-tauri", "benchmarks/compare"]
 resolver = "3"
 

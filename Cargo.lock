@@ -204,6 +204,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "corfs-c"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "corfs",
+ "tempfile",
+]
+
+[[package]]
 name = "corfs-cli"
 version = "0.1.0"
 dependencies = [

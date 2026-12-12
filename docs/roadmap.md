@@ -12,6 +12,7 @@
 
 - 基盤（`crates/`）: フォーマット（ドラフト）、作成・読み出し（ローカル / リモート）・検証・取り出し・差分・CLI。CI は Linux / macOS / Windows と Rust 1.85 で成功。
 - GDAL VSI プラグイン（`bindings/gdal/`）: 段階 1〜3 完了。CI は Linux（GDAL 3.4 / 3.13）・macOS（arm64 / x86_64）・Windows で成功。
+- C ABI（`bindings/c/`、順位 6 の最初の段階）: 読み出しの同期 API と手書きのヘッダー `corfs.h`。開発機（macOS）でテストが通過。Linux / Windows（MSVC）は CI で未確認。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
   CI は無い（ローカルでのテストと実アプリの自己診断のみ）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
@@ -55,7 +56,7 @@
 | 3 | GDAL VSI プラグイン（段階 1・2 済: ローカルと、`/vsicurl/` 等を経由したリモートのアーカイブ。残り: 配布物、実クラウド・Linux・Windows・QGIS での検証） | L | なし | `docs/gdal-vsi-plan.md`、`bindings/gdal/README.md` |
 | 4 | アーカイブ同士の差分表示（済） | S | なし | 下記 |
 | 5 | ビューアー兼ユーティリティ（Tauri）（段階 1・2・3a 済。残り: 段階 3b = 地図プレビュー、段階 4 = 配布） | L | なし | `docs/viewer-plan.md`、`apps/viewer/README.md` |
-| 6 | C ABI・C++・.NET ラッパー | L | なし | 下記 |
+| 6 | C ABI・C++・.NET ラッパー（C ABI 済。残り: C++、.NET） | L | なし | 下記、`bindings/c/README.md` |
 | 7 | WASM バインディングとエッジ関数での URL 変換 | L | なし | 下記 |
 | 8 | Python（fsspec） | M | なし | 下記 |
 | 9 | 他形式からの取り込み | M | なし | 下記 |
@@ -95,7 +96,9 @@
 
 当初構想の優先項目。GDAL VSI（順位 3）は C ABI を必要としないので後ろに置いた。
 
-- C ABI: 不透明ハンドル、エラーコード、64 bit オフセット、所有権とスレッド安全性の明文化、panic を境界で止める。まず同期 API のみ。
+- C ABI（済、`bindings/c/`）: 不透明ハンドル、エラーコード、64 bit オフセット、所有権とスレッド安全性の明文化、panic を境界で止める。同期 API のみ、読み出しだけ。
+  文字列はポインタと長さで受ける（C++ の `string_view` と .NET のバイト列をそのまま渡せる）。一覧は反復ハンドル（`IEnumerable` と C++ の反復子に載せやすい）。
+  ファイルと一覧のハンドルはアーカイブを保持するので、`SafeHandle` の解放順序に依存しない。
 - C++: ヘッダーのみの薄いラッパー。**最低 C++17**（決定: 2026-12-12。GDAL・QGIS が C++17 を要求しており、利用者の環境と揃う）。
   `std::streambuf` / `std::istream`、`std::string_view`、`std::optional` を使う。ゼロコピー参照はポインタと長さの組で提供し、
   `std::span<const std::byte>` 版は `__cpp_lib_span` が定義されている場合（C++20 以降）にだけ有効にする。C++14 以前は C ABI を直接使う。

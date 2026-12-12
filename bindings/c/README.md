@@ -1,0 +1,103 @@
+# corfs-c — CORFS を読むための C ABI
+
+CORFS アーカイブを C（および C ABI を呼べる言語）から読むための共有ライブラリ・静的ライブラリと、手書きのヘッダー
+[`include/corfs.h`](include/corfs.h)。C++ と .NET のラッパー（ロードマップ順位 6 の残り）はこの上に作る。
+規則の正はヘッダーの冒頭のコメントで、この文書はその要約である。
+
+## 状態
+
+- 読み出しだけ: ローカル（mmap）と URL（HTTP Range）のアーカイブを開く、`stat`、ディレクトリ一覧、ファイルの位置指定読み出し、ローカルのゼロコピー参照。
+- 確認したのは開発機（macOS arm64、Apple clang と Homebrew GCC 15）だけ。Linux と Windows（MSVC）は CI の `cargo test --workspace` で
+  同じテスト（C / C++ プログラムのコンパイルと実行を含む）が走るが、まだ通過を確認していない。
+
+## ビルドと成果物
+
+```shell
+cargo build -p corfs-c --release                        # URL 対応あり（既定）
+cargo build -p corfs-c --release --no-default-features  # URL 対応なし（TLS スタックを含まない）
+```
+
+| OS | 共有ライブラリ | 静的ライブラリ |
+|---|---|---|
+| Linux | `target/release/libcorfs_c.so` | `libcorfs_c.a` |
+| macOS | `libcorfs_c.dylib`（install name は `@rpath/libcorfs_c.dylib`） | `libcorfs_c.a` |
+| Windows（MSVC） | `corfs_c.dll` と インポートライブラリ `corfs_c.dll.lib` | `corfs_c.lib` |
+
+名前を `corfs_c` にしたのは、同じ target ディレクトリにある `corfs` クレートの成果物（`libcorfs.rlib`）と区別するため。
+URL 対応なしのビルドでも `corfs_archive_open_url` は存在し、`CORFS_UNSUPPORTED` を返す（ヘッダーは 1 つ）。
+静的ライブラリをリンクするときに要るシステムライブラリは、
+`cargo rustc -p corfs-c --release --lib --crate-type staticlib -- --print native-static-libs` で表示される。
+
+## 最小の使用例
+
+```c
+#include "corfs.h"
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    corfs_archive *a;
+    corfs_file *f;
+    char buf[4096];
+    size_t n;
+    uint64_t off = 0;
+    const char *path = "data/readme.txt";
+
+    if (corfs_archive_open("dataset.corfs", strlen("dataset.corfs"), &a) != CORFS_OK) {
+        fprintf(stderr, "%s\n", corfs_last_error());
+        return 1;
+    }
+    switch (corfs_file_open(a, path, strlen(path), &f)) {
+    case CORFS_OK:
+        while (corfs_file_read_at(f, off, buf, sizeof buf, &n) == CORFS_OK && n > 0) {
+            fwrite(buf, 1, n, stdout);
+            off += n;
+        }
+        corfs_file_close(f);
+        break;
+    case CORFS_NOT_FOUND:
+        fprintf(stderr, "no such file\n");
+        break;
+    default:
+        fprintf(stderr, "%s\n", corfs_last_error());
+    }
+    corfs_archive_close(a);
+    return 0;
+}
+```
+
+## 規則（詳細はヘッダー）
+
+- **文字列はポインタと長さ**（UTF-8、NUL 終端は不要）。長さ 0 ならポインタは NULL でよい。UTF-8 でなければ `CORFS_INVALID_ARGUMENT`。
+  アーカイブ内のパスは `/` 区切りで先頭の `/` なし、`""` がルート。ローカルのパスも全 OS で UTF-8（Windows では UTF-16 に変換して OS に渡す）。
+- **エラー**: 戻り値の `corfs_status`。`CORFS_OK`(0)、`NOT_FOUND`、`INVALID_ARGUMENT`、`IO_ERROR`、`CORRUPT`、`UNSUPPORTED_VERSION`、
+  `REMOTE_ERROR`、`UNSUPPORTED`、`INTERNAL_ERROR`（panic を境界で止めたもの）。値は変えない。知らない値は一般のエラーとして扱う。
+  詳細は `corfs_last_error()`（スレッドごと、次の呼び出しまで有効）。アーカイブ内のエントリーの `NOT_FOUND` は異常ではないので文言を作らず `""` にする。
+- **ハンドル**: `corfs_archive` / `corfs_file` / `corfs_dir` は不透明。`*_close(NULL)` は何もしない。二重解放・解放後の使用は未定義（検出しない）。
+  ファイルと一覧のハンドルは元のアーカイブを保持するので、閉じる順序は自由。
+- **ゼロコピー参照**（`corfs_file_data`、ローカルのみ）: ポインタはその `corfs_file` を閉じるまで有効（アーカイブのハンドルを先に閉じても有効）。
+- **スレッド**: `corfs_archive` と `corfs_file` は複数スレッドから同時に使える（`read_at` は共有の位置を持たない）。`corfs_dir` は同時には 1 スレッド。
+  `*_close` だけは他の使用と重ねない。
+- **一覧**: 反復ハンドル（`corfs_dir_open` → `corfs_dir_next` → `corfs_dir_close`）。内部では 1,024 件ずつ取り出して続きから再開するので、
+  巨大なディレクトリでもメモリは一定。`after` で途中から始められる。存在しない（またはファイルである）ディレクトリは `CORFS_NOT_FOUND`。
+- **ローカルのアーカイブは mmap**: 開いている間にファイルを変更・切り詰めしないこと（切り詰めは SIGBUS になりうる）。
+
+## ABI の互換方針
+
+`CORFS_ABI_VERSION`（= `corfs_abi_version()`）は互換でない変更のときだけ上げる: 関数の削除、引数・意味の変更、定数の付け替え、上の規則の緩和。
+関数や定数（エラーコードを含む）の追加では上げない。利用側は読み込み時に `corfs_abi_version() == CORFS_ABI_VERSION` を確かめる。
+
+## 入れていないもの
+
+作成（pack）、検証（verify）、取り出し（extract）、差分、複数ファイルのまとめ読み（`get_many`）、非同期 API、
+リモートの設定（ブロックキャッシュ 64 MiB などは既定値で固定）、ファイル全体を 1 回で読む簡便な関数（`size` と `read_at` で足りる）。
+
+## テスト
+
+```shell
+cargo test -p corfs-c                        # Rust から全関数を呼ぶテスト、C99 / C++17 のプログラムのコンパイルと実行
+cargo test -p corfs-c --no-default-features  # URL 対応なしのビルド
+```
+
+`tests/header.rs` は `tests/c/smoke.c` をシステムのコンパイラー（`cc` クレートで探す。Windows では MSVC）で C99 と C++17 として
+コンパイルし、このテストのために cargo が作った共有ライブラリにリンクして、実際のアーカイブで実行する。ヘッダーと実装の食い違いはここで分かる。
