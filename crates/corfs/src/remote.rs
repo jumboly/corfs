@@ -136,7 +136,8 @@ impl RemoteArchive {
         Ok(Some(data))
     }
 
-    /// `""` is the root directory. A directory costs at most one block fetch.
+    /// `""` is the root directory. A file costs at most one block fetch (shared with a
+    /// following `get`/`open_file`), a directory at most two.
     pub fn metadata(&self, path: &str) -> Result<Option<Metadata>> {
         index::metadata(self, path)
     }

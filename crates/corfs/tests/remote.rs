@@ -272,10 +272,25 @@ fn request_counts() {
     for d in ["a", "a/b", "c", "日本"] {
         assert_eq!(fresh.metadata(d).unwrap(), Some(Metadata::Dir));
         assert!(
-            src.take_log().len() <= 1,
-            "metadata of a directory: at most one block"
+            src.take_log().len() <= 2,
+            "metadata of a directory: at most two blocks"
         );
     }
+
+    // stat-then-open of a cold file: the stat's block fetch is the one the read needs.
+    let fresh = open(&src);
+    src.take_log();
+    assert!(matches!(
+        fresh.metadata(file).unwrap(),
+        Some(Metadata::File { .. })
+    ));
+    assert_eq!(
+        src.take_log().len(),
+        1,
+        "metadata of a cold file: one block"
+    );
+    fresh.get(file).unwrap().unwrap();
+    assert_eq!(src.take_log().len(), 1, "then the read: data only");
 
     let fresh = open(&src);
     src.take_log();

@@ -341,7 +341,14 @@ fn block_first_keys_are_found_in_any_case() {
                     assert_eq!(local.metadata(&q).unwrap(), Some(Metadata::Dir), "{bs} {q}");
                     assert_eq!(fresh.metadata(&q).unwrap(), Some(Metadata::Dir), "{bs} {q}");
                 }
-                assert_eq!(src.take().len(), 1, "{bs} {q}: one block per cold lookup");
+                let fetched = src.take().len();
+                if *is_file {
+                    assert_eq!(fetched, 1, "{bs} {q}: one block per cold file lookup");
+                } else {
+                    // `metadata` tries the file key first (index.rs), so a directory
+                    // may touch a second block.
+                    assert!((1..=2).contains(&fetched), "{bs} {q}: {fetched} blocks");
+                }
             }
         }
         // Request counts as in a case-sensitive archive: open 2, cold file 2, warm 1.

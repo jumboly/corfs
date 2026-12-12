@@ -86,13 +86,14 @@ pub(crate) fn metadata(ix: &impl Index, path: &str) -> Result<Option<Metadata>> 
     if path.is_empty() {
         return Ok(Some(Metadata::Dir));
     }
-    // Directory key first: a directory's file key and directory key are separated by
-    // its whole subtree, so this order keeps a directory at one block; a file costs at
-    // most one more, usually cached since its siblings' directory keys share a block.
-    if find(ix, Kind::Dir, path, false)?.is_some() {
-        return Ok(Some(Metadata::Dir));
+    // File key first: stat-then-open of a file is the hot path, and the block that
+    // answers the stat is the one the open needs, so a cold file still costs one block
+    // fetch in total. A directory costs at most two (its file key misses in one block,
+    // its directory key sits after its whole subtree, usually in another).
+    if let Some((e, _)) = find(ix, Kind::File, path, false)? {
+        return Ok(Some(Metadata::File { len: e.length }));
     }
-    Ok(find(ix, Kind::File, path, false)?.map(|(e, _)| Metadata::File { len: e.length }))
+    Ok(find(ix, Kind::Dir, path, false)?.map(|_| Metadata::Dir))
 }
 
 /// Children of `dir`: its files, then its subdirectories, each group in key order
