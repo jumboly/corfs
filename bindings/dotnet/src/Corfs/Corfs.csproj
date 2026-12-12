@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- netstandard2.0 for .NET Framework 4.6.2+; net8.0 adds Span overloads and zero-copy access. -->
+    <TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks>
+    <RootNamespace>Corfs</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+
+    <PackageId>Corfs</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>CORFS contributors</Authors>
+    <Description>Reads CORFS (Cloud Optimized Read-Only File System) archives, local or over HTTP Range requests, through the corfs_c native library.</Description>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+    <PackageTags>corfs;archive;read-only;http-range</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
+  <!-- The native library goes to runtimes/<RID>/native/, where NuGet makes .NET (Core) apps
+       find it. Only the library built on this machine is packed for now (its RID is the
+       SDK's); a multi-platform package would collect one per RID from CI. -->
+  <PropertyGroup>
+    <CorfsNativeRid Condition="'$(CorfsNativeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</CorfsNativeRid>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(CorfsNativeLib)" Condition="Exists('$(CorfsNativeLib)')" Pack="true"
+          PackagePath="runtimes/$(CorfsNativeRid)/native/" Visible="false" />
+  </ItemGroup>
+  <Target Name="CorfsRequireNativeForPack" BeforeTargets="GenerateNuspec">
+    <!-- A package without the native library would fail only at run time. -->
+    <Error Condition="!Exists('$(CorfsNativeLib)')"
+           Text="$(CorfsNativeLib) is missing: run `cargo build -p corfs-c` (add --release with -p:CorfsProfile=release)." />
+  </Target>
+
+</Project>

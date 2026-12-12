@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- net8.0/net10.0 run the library's net8.0 build; net48 (Windows only) runs its
+       netstandard2.0 build on .NET Framework. -->
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(TargetFrameworks);net48</TargetFrameworks>
+  </PropertyGroup>
+
+  <!-- The Span overloads and zero-copy access exist only in the net8.0 build. -->
+  <PropertyGroup Condition="'$(TargetFramework)' != 'net48'">
+    <DefineConstants>$(DefineConstants);CORFS_SPAN_API</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Corfs\Corfs.csproj" />
+  </ItemGroup>
+
+</Project>

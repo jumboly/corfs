@@ -1,0 +1,40 @@
+<Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)..'))" />
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <!-- Lets the net8.0 tests run on a newer runtime where 8.0 is not installed (it is used when present). -->
+    <RollForward>Major</RollForward>
+    <!-- The CORFS CLI that makes the test archives (`cargo build -p corfs-cli`). -->
+    <CorfsCli>$(CorfsTargetDir)corfs</CorfsCli>
+    <CorfsCli Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(CorfsTargetDir)corfs.exe</CorfsCli>
+  </PropertyGroup>
+
+  <!-- .NET Framework loads a 64-bit native library only into a 64-bit process; AnyCPU
+       test hosts for .NET Framework may start as 32-bit. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net48'">
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(CorfsNativeLib)" Link="$(CorfsNativeFile)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>CorfsCli</_Parameter1>
+      <_Parameter2>$(CorfsCli)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <Target Name="CorfsRequireCargoOutputs" BeforeTargets="Build">
+    <Error Condition="!Exists('$(CorfsNativeLib)')"
+           Text="$(CorfsNativeLib) is missing: run `cargo build -p corfs-c` first." />
+    <Error Condition="!Exists('$(CorfsCli)')"
+           Text="$(CorfsCli) is missing: run `cargo build -p corfs-cli` first." />
+  </Target>
+</Project>

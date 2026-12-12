@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <!-- netstandard2.0 defaults to C# 7.3; a fixed version keeps both targets on one language. -->
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ImplicitUsings>disable</ImplicitUsings>
+
+    <!-- The native library built by `cargo build -p corfs-c` (debug by default; pass
+         -p:CorfsProfile=release to use the release build). -->
+    <CorfsProfile Condition="'$(CorfsProfile)' == ''">debug</CorfsProfile>
+    <CorfsTargetDir Condition="'$(CorfsTargetDir)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..', 'target', '$(CorfsProfile)'))</CorfsTargetDir>
+    <CorfsNativeFile Condition="$([MSBuild]::IsOSPlatform('Windows'))">corfs_c.dll</CorfsNativeFile>
+    <CorfsNativeFile Condition="$([MSBuild]::IsOSPlatform('OSX'))">libcorfs_c.dylib</CorfsNativeFile>
+    <CorfsNativeFile Condition="'$(CorfsNativeFile)' == ''">libcorfs_c.so</CorfsNativeFile>
+    <CorfsNativeLib>$(CorfsTargetDir)$(CorfsNativeFile)</CorfsNativeLib>
+  </PropertyGroup>
+</Project>
