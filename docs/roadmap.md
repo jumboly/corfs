@@ -48,7 +48,9 @@
 当初構想の優先項目。GDAL VSI（順位 3）は C ABI を必要としないので後ろに置いた。
 
 - C ABI: 不透明ハンドル、エラーコード、64 bit オフセット、所有権とスレッド安全性の明文化、panic を境界で止める。まず同期 API のみ。
-- C++: `std::streambuf` / `std::istream`、`std::span` での直接参照。ヘッダーのみの薄いラッパー。
+- C++: ヘッダーのみの薄いラッパー。**最低 C++17**（決定: 2026-12-12。GDAL・QGIS が C++17 を要求しており、利用者の環境と揃う）。
+  `std::streambuf` / `std::istream`、`std::string_view`、`std::optional` を使う。ゼロコピー参照はポインタと長さの組で提供し、
+  `std::span<const std::byte>` 版は `__cpp_lib_span` が定義されている場合（C++20 以降）にだけ有効にする。C++14 以前は C ABI を直接使う。
 - .NET: `System.IO.Stream` として公開。`SafeHandle` による寿命管理。ネイティブライブラリの各 OS 向け配布方法は着手時に決める。
 - 非同期 API は、必要性が具体的に確認できた言語から追加する。
 
