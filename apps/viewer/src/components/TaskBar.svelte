@@ -363,9 +363,6 @@
     background: var(--danger-bg);
     color: var(--danger);
   }
-  .err-kind {
-    font-weight: 500;
-  }
   pre {
     margin: 4px 0 0;
     font-family: var(--mono);

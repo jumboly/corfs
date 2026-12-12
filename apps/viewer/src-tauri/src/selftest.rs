@@ -10,6 +10,12 @@
 //! `euc-jp`, a Shift_JIS text file (if the archive has one) is classified and decodes
 //! cleanly, and settings survive a save/load round trip through IPC.
 //!
+//! Stage 2b adds the tools, driven through the real commands and task events (paths are
+//! handed over by the test-only `self_test_pick` instead of native dialogs): pack a
+//! generated tree, open the result, verify it, extract a subtree and compare it with the
+//! source, search for a known name, cancel a deliberately slowed verify part way, and
+//! check that a forged dialog token is refused.
+//!
 //! Kept apart from the app: without the variable nothing here runs, and the report
 //! command refuses to do anything. Settings and the recent list go to a throwaway
 //! directory ([`config_dir`]), so a self-test never touches the user's own.
@@ -25,7 +31,7 @@ use tauri::http::{Request, Response};
 use tauri::{AppHandle, Manager, Runtime, Webview};
 
 const ENV: &str = "CORFS_VIEWER_SELF_TEST";
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn requested() -> bool {
     std::env::var_os(ENV).is_some()
@@ -54,6 +60,70 @@ struct Expect {
     /// File name of the archive (the root breadcrumb).
     name: String,
     has_sjis: bool,
+    /// The generated tree the tools work on (inside the throwaway config directory).
+    work: std::path::PathBuf,
+    tree_files: u64,
+}
+
+/// Files of the tree the self-test packs: (path, contents). Many small files so that a
+/// slowed verify takes long enough to be cancelled part way.
+fn tree() -> Vec<(String, Vec<u8>)> {
+    let mut v = vec![
+        ("a/one.txt".to_owned(), b"one\n".to_vec()),
+        (
+            "a/b/two.bin".to_owned(),
+            (0..=255u8).cycle().take(5000).collect(),
+        ),
+        ("a/b/c/empty".to_owned(), Vec::new()),
+        (
+            "\u{5730}\u{56f3}/\u{6771}\u{4eac}.txt".to_owned(),
+            "\u{6771}\u{4eac}\n".as_bytes().to_vec(),
+        ),
+        (
+            "needle-\u{30d5}\u{30a1}\u{30a4}\u{30eb}.dat".to_owned(),
+            b"x".to_vec(),
+        ),
+    ];
+    for i in 0..300 {
+        v.push((format!("many/f{i:03}.txt"), format!("{i}").into_bytes()));
+    }
+    v
+}
+
+/// Whether `got` holds exactly the files of `want` with the same bytes (recursively).
+fn same_tree(want: &std::path::Path, got: &std::path::Path) -> bool {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<(String, Vec<u8>)>,
+    ) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if !walk(root, &p, out) {
+                    return false;
+                }
+            } else {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((rel, std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+        true
+    }
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    if !walk(want, want, &mut a) || !walk(got, got, &mut b) {
+        return false;
+    }
+    a.sort();
+    b.sort();
+    !a.is_empty() && a == b
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -145,7 +215,23 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
         kinds,
         name,
         has_sjis: sjis.is_some(),
+        work: Default::default(),
+        tree_files: 0,
     });
+    // The tree for the tools, in the throwaway directory (removed by `cleanup`).
+    let work = config_dir()
+        .ok_or_else(|| AppError::new(ErrorKind::Internal, "no self-test directory"))?
+        .join("work");
+    let files = tree();
+    for (p, data) in &files {
+        let p = work.join("src").join(p);
+        std::fs::create_dir_all(p.parent().unwrap_or(&work))?;
+        std::fs::write(p, data)?;
+    }
+    if let Some(x) = EXPECT.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        x.work = work.clone();
+        x.tree_files = files.len() as u64;
+    }
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     Ok(format!(
         r#"(async () => {{
@@ -208,12 +294,54 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
       i.onerror = () => res('error');
       i.src = T.convertFileSrc({id} + '/' + img, 'corfs');
     }});
-  }} catch (e) {{ out.error = String(e); }}
+    // ---- Stage 2b: the tools through the real commands and task events. ----
+    const ends = {{}}, events = {{}};
+    const cb = T.transformCallback((m) => {{
+      const e = m.payload;
+      (events[e.id] ||= []).push(e);
+      if (e.end) ends[e.id] = e;
+    }});
+    await T.invoke('plugin:event|listen', {{ event: 'task', target: {{ kind: 'Any' }}, handler: cb }});
+    const until = async (f, ms = 20000) => {{
+      for (let i = 0; i < ms / 20; i++) {{ const v = f(); if (v) return v; await new Promise(r => setTimeout(r, 20)); }}
+      throw new Error('timed out waiting');
+    }};
+    const end = (id) => until(() => ends[id]);
+    const pick = (role, path) => T.invoke('self_test_pick', {{ role, path }});
+    const work = {work};
+    try {{
+      await T.invoke('start_pack', {{ source: 'forged', dest: 'forged', options: {{ dedup: 'none', caseInsensitive: false }} }});
+      out.forged = 'accepted';
+    }} catch (e) {{ out.forged = e.kind; }}
+    const src = await pick('pack_source', work + '/src');
+    const dst = await pick('pack_dest', work + '/made.corfs');
+    const pid = await T.invoke('start_pack', {{ source: src.token, dest: dst.token, options: {{ dedup: 'archive', caseInsensitive: true }} }});
+    const pe = await end(pid);
+    out.pack = pe.end.outcome + ':' + (pe.end.result && pe.end.result.files);
+    out.packEvents = events[pid].length;
+    const made = await T.invoke('open_archive', {{ path: work + '/made.corfs' }});
+    const vid = await T.invoke('start_verify', {{ id: made.id }});
+    out.verify = (await end(vid)).end.outcome;
+    const parent = await pick('extract_parent', work);
+    const xid = await T.invoke('start_extract', {{ id: made.id, dir: 'A', parent: parent.token, name: 'x' }});
+    const xe = await end(xid);
+    out.extract = xe.end.outcome + ':' + (xe.end.result && xe.end.result.files);
+    const sid = await T.invoke('start_search', {{ id: made.id, scope: '', pattern: 'NEEDLE*' }});
+    const se = await end(sid);
+    out.search = events[sid].flatMap(e => e.hits.map(h => h.path)).join('|') + ':' + se.end.outcome;
+    const slow = await T.invoke('self_test_slow_verify', {{ id: made.id }});
+    await until(() => (events[slow] || []).some(e => !e.end && e.progress.files > 0));
+    out.cancelAccepted = await T.invoke('cancel_task', {{ task: slow }});
+    const ce = await end(slow);
+    out.slow = ce.end.outcome + ':' + ce.progress.files;
+    await T.invoke('close_archive', {{ id: made.id }});
+  }} catch (e) {{ out.error = String(e && e.message || e); }}
   await T.invoke('self_test_report', {{ report: JSON.stringify(out) }});
 }})();"#,
         file = q(&file),
         image = image.as_deref().map_or("null".into(), q),
         sjis = sjis.as_deref().map_or("null".into(), q),
+        work = q(&work.display().to_string()),
     ))
 }
 
@@ -265,6 +393,46 @@ pub fn self_test_report(app: AppHandle, report: String) -> AppResult<()> {
             "Shift_JIS text classified and decoded",
             !x.has_sjis || (r["sjisPreview"] == "text/shift_jis" && r["sjisClean"] == true),
         ),
+        ("forged dialog token refused", r["forged"] == "invalid_path"),
+        (
+            "pack through the task layer",
+            r["pack"] == format!("ok:{}", x.tree_files).as_str(),
+        ),
+        (
+            "pack sent progress events",
+            r["packEvents"].as_u64().is_some_and(|n| n >= 2),
+        ),
+        ("no temporary files next to the archive", {
+            let names: Vec<String> = std::fs::read_dir(&x.work)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            !names.iter().any(|n| n.ends_with(".corfs-tmp"))
+        }),
+        ("verify of the new archive", r["verify"] == "ok"),
+        // `A` in another case: the archive was made case-insensitive.
+        ("extract a subtree", r["extract"] == "ok:3"),
+        (
+            "extracted files equal the source",
+            same_tree(&x.work.join("src/a"), &x.work.join("x")),
+        ),
+        (
+            "search finds the known name",
+            r["search"] == "needle-\u{30d5}\u{30a1}\u{30a4}\u{30eb}.dat:ok",
+        ),
+        ("cancel accepted while running", r["cancelAccepted"] == true),
+        (
+            "slow verify cancelled part way",
+            r["slow"].as_str().is_some_and(|s| {
+                s.strip_prefix("cancelled:")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0 && n < x.tree_files)
+            }),
+        ),
+        ("no script error", r["error"].is_null()),
     ];
     let mut ok = true;
     for (name, pass) in checks {
