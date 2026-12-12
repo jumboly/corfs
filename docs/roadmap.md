@@ -11,7 +11,7 @@
 | 2 | 複数ファイルのまとめ読み（済） | M | なし | 下記 |
 | 3 | GDAL VSI プラグイン（段階 1 済: ローカルのアーカイブ。残り: `/vsicurl/` 等を経由したリモート、配布物） | L | なし | `docs/gdal-vsi-plan.md`、`bindings/gdal/README.md` |
 | 4 | アーカイブ同士の差分表示（済） | S | なし | 下記 |
-| 5 | ビューアー兼ユーティリティ（Tauri） | L | なし | `docs/viewer-plan.md` |
+| 5 | ビューアー兼ユーティリティ（Tauri）（段階 1 済: 読むだけのビューアー。残り: pack / verify / extract、リモート、配布） | L | なし | `docs/viewer-plan.md`、`apps/viewer/README.md` |
 | 6 | C ABI・C++・.NET ラッパー | L | なし | 下記 |
 | 7 | WASM バインディングとエッジ関数での URL 変換 | L | なし | 下記 |
 | 8 | Python（fsspec） | M | なし | 下記 |
