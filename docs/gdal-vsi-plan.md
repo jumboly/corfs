@@ -1,0 +1,93 @@
+# GDAL 仮想ファイルシステム（VSI）対応の計画
+
+状態: **計画のみ・未着手**。着手は、エントリーキー導入のフォーマット変更（`spec/format.md` 6 節）が実装・再計測された後。
+
+## 1. 目的
+
+GDAL を使うソフトウェア（`gdalinfo` / `ogr2ogr`、QGIS、Python の osgeo / rasterio / fiona など）から、
+CORFS アーカイブの中のファイルを、取り出さずに通常のパスとして開けるようにする。
+
+```shell
+ogrinfo  /vsicorfs/dataset.corfs/map/osaka/roads.shp
+gdalinfo /vsicorfs/dataset.corfs/dem/2024/tile_001.tif
+gdalinfo /vsicorfs/{/vsis3/bucket/dataset.corfs}/dem/2024/tile_001.tif
+```
+
+これは「OS 上の実ファイルパスを要求する既存ライブラリからは透過的に使えない」という制約を、GDAL 系のソフトウェアについて解消するものである。
+Shapefile のように複数ファイルで 1 データセットを成す形式は、ディレクトリとして見えること（Stat / ReadDir）が必要なので、ストリームのラッパーでは足りず VSI が要る。
+本体が無圧縮なので、GeoTIFF / COG などへの部分読み出しはアーカイブへの Range 読み出しにそのまま対応する（ZIP の圧縮エントリーと違い、シークが効く）。
+
+## 2. 方式
+
+- GDAL の **C のプラグイン API**（`VSIInstallPluginHandler` と `VSIFilesystemPluginCallbacksStruct`、`cpl_vsi.h`）を使う。
+  C++ の `VSIFilesystemHandler` を継承する方式は、GDAL のバージョンごとに C++ ABI が変わるため採らない。
+- 実装は Rust の cdylib クレート 1 つ（`bindings/gdal/`）。`corfs` に依存し、GDAL の関数は必要な十数個だけを手書きで宣言する（`gdal-sys` 等には依存しない）。
+  汎用の C ABI（`corfs-ffi`）を先に作る必要は無い。
+- 読み込ませ方は 2 通り用意する。
+  1. **ドライバープラグインとして**: `gdal_corfs.{so,dylib,dll}` を `GDAL_DRIVER_PATH` に置く。GDAL が起動時に読み込み、登録関数の中で `/vsicorfs/` を登録する。既存ソフトウェアを変更せずに使える。
+  2. **明示的な登録**: アプリケーションが `corfs_gdal_register()` を呼ぶ（自前のビルドに組み込む場合）。
+- コールバック構造体は GDAL の版ごとに末尾へフィールドが追加される。GDAL 側の確保関数で確保し、実行時の版を確認して、その版に存在するフィールドだけを設定する。
+
+## 3. パスの解釈
+
+`/vsicorfs/<アーカイブ>/<アーカイブ内パス>`。境界の決め方は `/vsizip/` に合わせる。
+
+- `<アーカイブ>` が拡張子 `.corfs` で終わる最初の位置で区切る。
+- 拡張子が無い・紛らわしい場合は `{}` で明示する: `/vsicorfs/{/data/archive}/a/b.shp`。
+- `<アーカイブ>` 自体が別の VSI パスでもよい（`/vsicurl/`、`/vsis3/`、`/vsiaz/`、`/vsigs/` など）。
+
+## 4. アーカイブの読み方（Sans-I/O の使いどころ）
+
+| `<アーカイブ>` | 読み方 |
+|---|---|
+| 通常のローカルパス | `corfs::Archive`（mmap）。ゼロコピーで GDAL のバッファへ写す |
+| それ以外（`/vsi…/`） | `corfs::remote::RemoteArchive` に、**GDAL 自身の VSI 関数（`VSIFOpenL` / `VSIFReadL` 等）で実装した `RangeSource`** を渡す |
+
+後者により、S3・Azure・GCS・認証・プロキシ・再試行・GDAL 側の設定オプションを、すべて GDAL に任せられる。
+CORFS 側に S3 署名などを実装する必要が無くなる（GDAL 経由の利用に限れば、`docs/design.md` の「S3 署名付きアクセス」の課題が解消する）。
+
+開いたアーカイブはプロセス内のレジストリ（パス → `Archive` / `RemoteArchive`、件数上限つき）で共有し、同じアーカイブへのファイルオープンのたびに mmap やヘッダー解析を繰り返さない。
+
+## 5. 実装するコールバック
+
+| コールバック | 内容 |
+|---|---|
+| open | 読み取りモードのみ。書き込み・更新モードは失敗させる |
+| stat | ファイル（サイズ）かディレクトリか。日時は 0 |
+| read_dir | 直下の名前の列挙。GDAL が渡す件数上限（`GDAL_READDIR_LIMIT_ON_OPEN`、既定 1000）で打ち切る |
+| seek / tell / read / eof / close | ハンドルごとに位置を持つ（共有インスタンスには持たせない） |
+| read_multi_range | リモートのみ。必要が実測で確認できた場合に実装 |
+
+unlink / mkdir / rename / write などは登録しない。
+
+## 6. 既知の制約（文書に明記する）
+
+- 読み取り専用。更新モードで開くドライバーや、`.aux.xml` などのサイドカーを書こうとする処理は失敗する（`GDAL_PAM_ENABLED=NO` などで回避）。
+- ファイルの日時は無い。日時で更新判定するキャッシュ機構は効かない。
+- GDAL のドライバーは、ファイルを開くとき親ディレクトリを列挙して付随ファイルを探す。数百万ファイルが並ぶディレクトリでは件数上限で打ち切られるが、
+  付随ファイルの検出に影響しうる（GDAL 側の `GDAL_DISABLE_READDIR_ON_OPEN` の扱いと同じ）。
+- アーカイブを開いている間に書き換えない、という運用条件はそのまま当てはまる。
+
+## 7. 検証
+
+開発機には GDAL 3.12.3（Homebrew）がある。Python の osgeo と QGIS は入っていない。
+
+- Shapefile 一式・GeoTIFF・タイル群を含む小さなアーカイブを作り、`ogrinfo` / `gdalinfo` / `gdal_translate` の結果が、展開したファイルに対する結果と一致することを確認する。
+- ローカルの HTTP サーバーに置いたアーカイブを `/vsicorfs/{/vsicurl/http://…}/…` で開き、リクエスト数と転送量を記録する（COG の部分読み出しが全体取得にならないこと）。
+- 複数スレッドから同じアーカイブの別ファイルを同時に開いて読む。
+- 壊れたアーカイブ・存在しないパスで、GDAL がクラッシュせずエラーを返すこと。Rust の panic が FFI 境界を越えないこと（全コールバックで捕捉）。
+- 対応する GDAL の最低バージョンは、実装時にコールバック構造体の履歴を調べて決める。
+- **未検証になる見込み**: 実際の S3 / Azure、QGIS からの利用、Windows / Linux でのビルドと読み込み。
+
+## 8. 段階
+
+1. ローカルのアーカイブ + open / stat / read_dir / read。`ogrinfo` で Shapefile が開けるところまで。
+2. GDAL の VSI を `RangeSource` にしたリモート対応、アーカイブのレジストリ。
+3. 配布物（各 OS 向けのプラグインのビルド手順、`GDAL_DRIVER_PATH` の設定方法の文書化）。
+
+GDAL 本体への取り込み（upstream）は、フォーマットの互換性保証を開始した後の話であり、ここでは扱わない。
+
+## 9. 未決事項
+
+1. ビューアー（`docs/viewer-plan.md`）との着手順。GIS 業務での効果は VSI の方が直接的なので、既定案は **VSI を先**。
+2. 配布形態。既定案はビューアーと同じく GitHub Releases への添付（未署名）。
