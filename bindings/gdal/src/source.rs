@@ -24,9 +24,9 @@ const CONTINUATION: u64 = 16 << 10;
 /// size (doubling) while a *handle* reads sequentially. Through a single shared handle
 /// the interleaved reads of several inner files (OGR alternates `.shp` and `.dbf`)
 /// looked random to GDAL and the read-ahead never grew: `ogrinfo -al` on a 650 KB
-/// Shapefile took 67 requests instead of 23 for the same files served plainly. So each
-/// read takes the idle handle whose previous read ended where this one starts, keeping
-/// one sequential stream per handle as GDAL expects. A `VSILFILE*` must not be used by
+/// Shapefile took 67 requests instead of 23 for the same files served plainly (18 with
+/// this pool). So each read takes the idle handle whose previous read ended just
+/// before it, keeping one sequential stream per handle as GDAL expects. A `VSILFILE*` must not be used by
 /// two threads at once; a taken handle belongs to one read until returned, and no lock
 /// is held during I/O, so threads reading different inner files do not wait for each
 /// other. Opening another handle costs no request with `/vsicurl/`: the object's size
