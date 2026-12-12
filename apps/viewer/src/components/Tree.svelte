@@ -11,13 +11,22 @@
     current,
     caseInsensitive,
     onnavigate,
+    oncontext,
   }: {
     root: TreeNode;
     id: ArchiveId;
     current: string;
     caseInsensitive: boolean;
     onnavigate: (path: string) => void;
+    /** Context menu for folder `path` at a viewport position; `back` refocuses the node. */
+    oncontext?: (path: string, x: number, y: number, back: () => void) => void;
   } = $props();
+
+  function context(ev: MouseEvent, n: TreeNode) {
+    ev.preventDefault();
+    const b = ev.currentTarget as HTMLElement;
+    oncontext?.(n.path, ev.clientX, ev.clientY, () => b.focus());
+  }
 
   const isCurrent = (n: TreeNode) => sameName(n.path, current, caseInsensitive);
 
@@ -33,6 +42,11 @@
     } else if (ev.key === 'ArrowLeft' && n.expanded) {
       ev.preventDefault();
       n.expanded = false;
+    } else if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
+      ev.preventDefault();
+      const b = ev.currentTarget as HTMLElement;
+      const r = b.getBoundingClientRect();
+      oncontext?.(n.path, r.left + 24, r.bottom, () => b.focus());
     }
   }
 </script>
@@ -59,6 +73,7 @@
           if (!n.expanded) n.expand(id);
         }}
         onkeydown={(e) => onkeydown(e, n)}
+        oncontextmenu={(e) => context(e, n)}
       >
         <Icon kind="dir" />
         <span class="name">{n.depth === 0 ? n.name || t.root : n.name}</span>

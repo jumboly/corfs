@@ -6,6 +6,13 @@
 import type {
   Api,
   AppError,
+  ArchiveId,
+  Picked,
+  SearchHit,
+  TaskEnd,
+  TaskEvent,
+  TaskId,
+  TaskKind,
   Cursor,
   Entry,
   FileInfo,
@@ -18,7 +25,7 @@ import type {
   SortedPage,
   TextEncoding,
 } from '../api';
-import { MAX_PAGE, SORT_LIMIT } from '../api';
+import { MAX_PAGE, SEARCH_CAP, SORT_LIMIT } from '../api';
 import { DEFAULT_LAYOUT } from '../layout';
 import { basename, extensionOf, foldAscii, join, parent } from '../paths';
 
@@ -314,6 +321,8 @@ declare global {
       /** The sample file is gone. */
       remove(): void;
       saved(): Settings | null;
+      /** How the simulated tasks and dialogs behave (see `sim`). */
+      tasks(o: Partial<typeof sim>): void;
     };
   }
 }
@@ -325,17 +334,18 @@ if (typeof window !== 'undefined') {
     replace: () => localStorage.setItem(FP_KEY, 'mock:2'),
     remove: () => localStorage.setItem(GONE_KEY, '1'),
     saved: () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null'),
+    tasks: (o) => Object.assign(sim, o),
   };
 }
 
-function opened(): OpenedArchive {
+function opened(path = SAMPLE): OpenedArchive {
   let files = 0;
   for (const d of dirsOf().values()) files += d.files.length;
   changed = false;
   return {
     id: 1,
     info: {
-      path: SAMPLE,
+      path,
       fileCount: files,
       archiveLength: 1_234_567_890,
       blockCount: 3127,
@@ -344,7 +354,7 @@ function opened(): OpenedArchive {
       rootLength: 41_234,
       indexBytes: 98_765_432,
       fingerprint: fingerprint(),
-      gdalPrefix: `/vsicorfs/${SAMPLE}`,
+      gdalPrefix: `/vsicorfs/${path}`,
     },
   };
 }
@@ -374,6 +384,168 @@ function locateKey(d: Dir, query: string, exact: boolean, limit: number): Locate
   return { index: null, page: { entries: [hit, ...rest.entries], next: rest.next } };
 }
 
+// ---- Simulated background tasks (stage 2b): progress over time, cancel, failures. ----
+
+/** Knobs for tests (`window.__mock.tasks({...})`). */
+const sim = {
+  /** Milliseconds between progress steps. */
+  tick: 100,
+  steps: 20,
+  packFiles: 1500,
+  /** Fail at the middle step with the library's message for a symlink. */
+  failPack: false,
+  /** Verify finds a damaged block at the middle step. */
+  corrupt: false,
+  failExtract: false,
+  /** What the native dialogs "return"; null = the user cancelled. */
+  pickSource: '/Users/you/data/tiles-src' as string | null,
+  pickParent: '/Users/you/Desktop' as string | null,
+  pickDestDir: '/Users/you/data' as string | null,
+};
+
+const taskHandlers = new Set<(e: TaskEvent) => void>();
+const runningTasks = new Map<TaskId, { kind: TaskKind; cancel: boolean }>();
+const tokens = new Map<string, { role: string; path: string }>();
+const packed = new Set<string>();
+let taskSeq = 0;
+
+function pickedOf(role: string, path: string): Picked {
+  const token = `tok-${++taskSeq}-${role}`;
+  tokens.set(token, { role, path });
+  return { token, path, name: basename(path) };
+}
+
+function tokenPath(token: string, role: string): string {
+  const t = tokens.get(token);
+  if (!t || t.role !== role) throw err('invalid_path', 'unknown or expired choice; choose the location again');
+  return t.path;
+}
+
+interface Sim {
+  kind: TaskKind;
+  archive: ArchiveId | null;
+  total: number | null;
+  /** Files done after `step` of `sim.steps`. */
+  files: (step: number) => number;
+  path: (step: number) => string;
+  /** An error to fail with at the middle step. */
+  fail?: AppError;
+  result: () => Record<string, unknown>;
+  note?: (outcome: 'ok' | 'cancelled' | 'failed') => Record<string, unknown> | null;
+}
+
+function simulate(x: Sim): TaskId {
+  for (const t of runningTasks.values()) {
+    if (t.kind === x.kind) throw err('busy', `a ${x.kind} task is already running`);
+  }
+  const id = ++taskSeq;
+  const state = { kind: x.kind, cancel: false };
+  runningTasks.set(id, state);
+  const started = Date.now();
+  let step = 0;
+  const emit = (end: TaskEnd | null) => {
+    const files = x.files(step);
+    const ev: TaskEvent = {
+      id,
+      kind: x.kind,
+      archive: x.archive,
+      progress: { files, bytes: files * 48_213, totalFiles: x.total, path: x.path(step) },
+      elapsedMs: Date.now() - started,
+      hits: [],
+      end,
+    };
+    for (const h of taskHandlers) h(ev);
+  };
+  const finish = (outcome: 'ok' | 'cancelled' | 'failed', error: AppError | null) => {
+    clearInterval(timer);
+    runningTasks.delete(id);
+    emit({ outcome, result: outcome === 'ok' ? x.result() : null, error, note: x.note?.(outcome) ?? null });
+  };
+  // As the real backend may: the first event arrives before the start call returns.
+  queueMicrotask(() => emit(null));
+  const timer = setInterval(() => {
+    if (state.cancel) return finish('cancelled', err('cancelled', 'cancelled'));
+    step++;
+    if (x.fail && step === Math.floor(sim.steps / 2)) return finish('failed', x.fail);
+    if (step >= sim.steps) return finish('ok', null);
+    emit(null);
+  }, sim.tick);
+  return id;
+}
+
+/** The search's matcher, as src-tauri/src/search.rs defines it (simple lowercase per
+ *  character; substring without wildcards, whole-name glob with them). */
+function nameMatcher(pattern: string): (name: string) => boolean {
+  const fold = (s: string) => [...s].map((c) => ([...c.toLowerCase()].length === 1 ? c.toLowerCase() : c)).join('');
+  const p = fold(pattern);
+  if (!/[*?]/.test(p)) return (n) => fold(n).includes(p);
+  const src = [...p].map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.+^${}()|[\]\\/-]/g, '\\$&'))).join('');
+  const re = new RegExp(`^${src}$`, 'su');
+  return (n) => re.test(fold(n));
+}
+
+function simulateSearch(scope: string, pattern: string): TaskId {
+  for (const t of runningTasks.values()) if (t.kind === 'search') t.cancel = true;
+  const id = ++taskSeq;
+  const state = { kind: 'search' as TaskKind, cancel: false };
+  runningTasks.set(id, state);
+  const started = Date.now();
+  const match = nameMatcher(pattern);
+  const s = fold(scope);
+  // Entries in the scope, lazily: folders and files of every directory below it.
+  function* entries(): Generator<SearchHit> {
+    for (const d of dirsOf().values()) {
+      const k = fold(d.path);
+      if (s !== '' && k !== s && !k.startsWith(`${s}/`)) continue;
+      for (const n of d.dirs) yield { path: join(d.path, n), kind: 'dir', len: null };
+      for (const n of d.files) yield { path: join(d.path, n), kind: 'file', len: d.len(n) };
+    }
+  }
+  const it = entries();
+  let scanned = 0;
+  let found = 0;
+  let last = '';
+  const emit = (hits: SearchHit[], end: TaskEnd | null) => {
+    const ev: TaskEvent = {
+      id,
+      kind: 'search',
+      archive: 1,
+      progress: { files: scanned, bytes: 0, totalFiles: null, path: last },
+      elapsedMs: Date.now() - started,
+      hits,
+      end,
+    };
+    for (const h of taskHandlers) h(ev);
+  };
+  const done = (end: TaskEnd) => {
+    clearInterval(timer);
+    runningTasks.delete(id);
+    emit([], end);
+  };
+  const timer = setInterval(() => {
+    if (state.cancel) return done({ outcome: 'cancelled', result: null, error: err('cancelled', 'cancelled'), note: null });
+    const hits: SearchHit[] = [];
+    for (let i = 0; i < 20_000; i++) {
+      const n = it.next();
+      if (n.done) {
+        emit(hits, null);
+        return done({ outcome: 'ok', result: { hits: found, more: false, scanned }, error: null, note: null });
+      }
+      scanned++;
+      last = n.value.path;
+      if (!match(basename(n.value.path))) continue;
+      if (found === SEARCH_CAP) {
+        emit(hits, null);
+        return done({ outcome: 'ok', result: { hits: found, more: true, scanned }, error: null, note: null });
+      }
+      found++;
+      hits.push(n.value);
+    }
+    emit(hits, null);
+  }, 50);
+  return id;
+}
+
 export const backend: Api = {
   async startupPath() {
     return new URLSearchParams(location.search).has('open') ? SAMPLE : null;
@@ -391,6 +563,8 @@ export const backend: Api = {
       return opened();
     }
     if (path === BROKEN) throw err('corrupt', 'corrupt archive: bad magic');
+    // An archive "made" by a simulated pack opens (with the sample's contents).
+    if (packed.has(path)) return opened(path);
     throw err('not_found', `${path}: No such file or directory`);
   },
   async pickArchive() {
@@ -489,5 +663,97 @@ export const backend: Api = {
   },
   async settingsSave(s) {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  },
+  async pickFolder(role) {
+    await wait(20);
+    const p = role === 'pack_source' ? sim.pickSource : sim.pickParent;
+    return p === null ? null : pickedOf(role, p);
+  },
+  async pickPackDest(name) {
+    await wait(20);
+    return sim.pickDestDir === null ? null : pickedOf('pack_dest', `${sim.pickDestDir}/${name}`);
+  },
+  async claimDroppedFolder(path) {
+    // A path without an extension stands for a folder.
+    return /\.[^/]+$/.test(basename(path)) ? null : pickedOf('pack_source', path);
+  },
+  async startPack(source, dest, options) {
+    const src = tokenPath(source, 'pack_source');
+    const dst = tokenPath(dest, 'pack_dest');
+    if (dst === SAMPLE || basename(dst).startsWith('exists')) throw err('exists', `${dst}: already exists`);
+    const n = sim.packFiles;
+    return simulate({
+      kind: 'pack',
+      archive: null,
+      total: n,
+      files: (step) => Math.round((n * step) / sim.steps),
+      path: (step) => `tiles/14/${14_550 + step}/${6_451 + ((step * 37) % 300)}.png`,
+      fail: sim.failPack
+        ? err('invalid_path', `${src}/tiles/14/link.png: not a regular file or directory (symlinks and special files are not supported)`)
+        : undefined,
+      result: () => {
+        packed.add(dst);
+        const deduped = options.dedup === 'none' ? 0 : 37;
+        return {
+          path: dst,
+          files: n,
+          dirs: 42,
+          dataBytes: (n - deduped) * 48_213,
+          dedupedFiles: deduped,
+          dedupedBytes: deduped * 48_213,
+          indexBytes: 61_440,
+          archiveBytes: (n - deduped) * 48_213 + 61_504,
+        };
+      },
+    });
+  },
+  async startVerify(id) {
+    await wait(5);
+    const total = opened().info.fileCount;
+    return simulate({
+      kind: 'verify',
+      archive: id,
+      total,
+      files: (step) => Math.round((total * step) / sim.steps),
+      path: (step) => `tiles/tile_${String(step * 9_999).padStart(6, '0')}.pbf`,
+      fail: sim.corrupt ? err('corrupt', 'index block 1534: checksum mismatch') : undefined,
+      result: () => ({ files: total }),
+    });
+  },
+  async startExtract(id, dir, parentToken, name) {
+    await wait(5);
+    const d = dirOf(dir);
+    const parentPath = tokenPath(parentToken, 'extract_parent');
+    if (name.includes('/') || name === '.' || name === '..') throw err('invalid_path', `"${name}": not a valid folder name`);
+    const out = name === '' ? parentPath : `${parentPath}/${name}`;
+    const total = dir === '' ? opened().info.fileCount : null;
+    const n = dir === '' ? opened().info.fileCount : d.files.length + d.dirs.length * 3;
+    // The app's rule: only a folder made by this extract (a new name) is removed.
+    const cleanup = name === '' ? 'kept_preexisting' : 'removed';
+    return simulate({
+      kind: 'extract',
+      archive: id,
+      total,
+      files: (step) => Math.round((n * step) / sim.steps),
+      path: (step) => join(dir, `part-${step}/file-${step * 7}.bin`),
+      fail: sim.failExtract ? err('io', `${out}/part-9/file-63.bin: No space left on device (os error 28)`) : undefined,
+      result: () => ({ files: n, out }),
+      note: (outcome) => (outcome === 'ok' ? { out } : { out, cleanup }),
+    });
+  },
+  async startSearch(_id, scope, pattern) {
+    await wait(5);
+    dirOf(scope);
+    return simulateSearch(scope, pattern);
+  },
+  async cancelTask(task) {
+    const t = runningTasks.get(task);
+    if (!t) return false;
+    t.cancel = true;
+    return true;
+  },
+  async onTask(handler) {
+    taskHandlers.add(handler);
+    return () => taskHandlers.delete(handler);
   },
 };

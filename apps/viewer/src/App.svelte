@@ -1,6 +1,26 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, toAppError, type AppError, type Entry, type FileInfo, type OpenedArchive, type Recent } from './lib/api';
+  import {
+    api,
+    toAppError,
+    type AppError,
+    type Entry,
+    type EntryKind,
+    type FileInfo,
+    type OpenedArchive,
+    type PackResult,
+    type Picked,
+    type Recent,
+    type SearchHit,
+    type TaskId,
+  } from './lib/api';
+  import { dismissTask, reduceTasks, type TaskView } from './lib/tasks';
+  import { SearchSession } from './lib/search';
+  import Dialog from './components/Dialog.svelte';
+  import ExtractDialog from './components/ExtractDialog.svelte';
+  import PackDialog from './components/PackDialog.svelte';
+  import SearchResults from './components/SearchResults.svelte';
+  import TaskBar from './components/TaskBar.svelte';
   import { basename, join, normalizeInput, parent } from './lib/paths';
   import { int, size } from './lib/format';
   import { t } from './lib/strings';
@@ -20,7 +40,12 @@
   import Tree from './components/Tree.svelte';
   import Welcome from './components/Welcome.svelte';
 
-  type Banner = { tone: 'error' | 'warn' | 'info'; text: string; detail?: string };
+  type Banner = {
+    tone: 'error' | 'warn' | 'info';
+    text: string;
+    detail?: string;
+    action?: { label: string; run: () => void };
+  };
   type Selection = { info: FileInfo };
 
   let archive = $state<OpenedArchive | null>(null);
@@ -46,6 +71,34 @@
   let fileList: FileList | undefined = $state();
   /** Drops answers to stale `stat` calls when the selection moves quickly. */
   let selectSeq = 0;
+
+  // Stage 2b: tasks, their dialogs, and search.
+  let tasks = $state<TaskView[]>([]);
+  let packDialog = $state<{ source: Picked | null } | null>(null);
+  let extractDialog = $state<{ dir: string; name: string } | null>(null);
+  let packDone = $state<PackResult | null>(null);
+  let toolsButton: HTMLButtonElement | undefined = $state();
+  /** Where focus goes when the open menu closes with Esc. */
+  let menuReturn: (() => void) | null = null;
+  let searchVersion = $state(0);
+  let searchText = $state('');
+  let searchOpen = $state(false);
+  /** The folder the search was opened from ("this folder" scope, and where Esc returns). */
+  let searchHere = $state('');
+  /** The list's selection when the search opened, restored when it closes. */
+  let beforeSearch = $state<Selection | null>(null);
+  let searchInput: HTMLInputElement | undefined = $state();
+  let results: SearchResults | undefined = $state();
+  const search = new SearchSession(
+    {
+      start: (scope, pattern) =>
+        archive ? api.startSearch(archive.id, scope, pattern) : Promise.reject({ kind: 'unknown_archive', message: '' }),
+      cancel: (id) => api.cancelTask(id),
+    },
+    () => searchVersion++,
+  );
+  const dialogOpen = $derived(packDialog !== null || extractDialog !== null || packDone !== null);
+  const verifyRunning = $derived(tasks.some((x) => x.kind === 'verify' && !x.end));
 
   const ci = $derived(archive?.info.caseInsensitive ?? false);
   const archiveName = $derived(archive ? basename(archive.info.path.replaceAll('\\', '/')) : '');
@@ -75,6 +128,8 @@
     try {
       const opened = await job;
       if (!opened) return;
+      closeSearch(false);
+      // Also stops the old archive's verify / extract (the backend cancels them first).
       if (archive) await api.closeArchive(archive.id).catch(() => {});
       archive = opened;
       banner = null;
@@ -105,6 +160,8 @@
   const pick = () => openWith(api.pickArchive());
 
   async function closeCurrent() {
+    closeSearch(false);
+    extractDialog = null;
     if (archive) await api.closeArchive(archive.id).catch(() => {});
     archive = null;
     root = null;
@@ -141,20 +198,25 @@
     if (p) go(p.dir, p.select, false);
   }
 
-  async function onselect(entry: Entry | null) {
-    const seq = ++selectSeq;
+  function onselect(entry: Entry | null) {
     history?.select(entry?.name ?? null);
-    if (!entry || !archive) {
+    void selectPath(entry ? { kind: entry.kind, path: join(dir, entry.name), len: entry.len } : null);
+  }
+
+  /** Shows `item` in the preview and details (a list row or a search result). */
+  async function selectPath(item: { kind: EntryKind; path: string; len: number | null } | null) {
+    const seq = ++selectSeq;
+    if (!item || !archive) {
       selection = null;
       return;
     }
-    const path = join(dir, entry.name);
+    const { path } = item;
     // Known at once from the row, so that a key pressed right after the click (Space,
     // copy path) acts on this entry; the rest comes with `stat`.
     selection = {
-      info: { kind: entry.kind, path, len: entry.len, offset: null, crc32c: null, preview: null, encoding: null },
+      info: { kind: item.kind, path, len: item.len, offset: null, crc32c: null, preview: null, encoding: null },
     };
-    if (entry.kind === 'dir') return;
+    if (item.kind === 'dir') return;
     try {
       const info = await api.stat(archive.id, path);
       if (seq === selectSeq) selection = { info };
@@ -235,12 +297,129 @@
       items.push({ label: t.saveAs, testid: 'menu-save', action: save });
     } else {
       items.push({ label: t.openFolder, testid: 'menu-open', action: () => navigate(join(dir, entry.name)) });
+      items.push({ label: t.extractHere, testid: 'menu-extract', action: () => openExtract(join(dir, entry.name)) });
     }
+    menuReturn = () => fileList?.focus();
     menu = { x, y, items };
   }
 
+  /** Right-click on a folder in the tree. */
+  function treeContextMenu(path: string, x: number, y: number, back: () => void) {
+    menuReturn = back;
+    menu = {
+      x,
+      y,
+      items: [
+        { label: t.openFolder, testid: 'menu-open', action: () => navigate(path) },
+        { label: t.extractHere, testid: 'menu-extract', action: () => openExtract(path) },
+      ],
+    };
+  }
+
+  function toolsMenu() {
+    if (!toolsButton) return;
+    const r = toolsButton.getBoundingClientRect();
+    menuReturn = () => toolsButton?.focus();
+    menu = {
+      x: r.left,
+      y: r.bottom + 4,
+      items: [
+        { label: t.toolPack, testid: 'tool-pack', action: () => openPack(null) },
+        'separator',
+        { label: t.toolVerify, testid: 'tool-verify', disabled: !archive || verifyRunning, action: verify },
+        { label: t.toolExtractAll, testid: 'tool-extract-all', disabled: !archive, action: () => openExtract('') },
+        {
+          label: t.toolExtractHere,
+          testid: 'tool-extract-here',
+          disabled: !archive || dir === '',
+          action: () => openExtract(dir),
+        },
+      ],
+    };
+  }
+
+  // ---- Tasks. ----
+
+  function openPack(source: Picked | null) {
+    banner = null;
+    packDialog = { source };
+  }
+
+  function openExtract(path: string) {
+    if (!archive) return;
+    const name = path === '' ? archiveName.replace(/\.corfs$/i, '') || archiveName : basename(path);
+    extractDialog = { dir: path, name };
+  }
+
+  async function verify() {
+    if (!archive) return;
+    try {
+      await api.startVerify(archive.id);
+    } catch (e) {
+      showError(toAppError(e), t.taskKinds.verify);
+    }
+  }
+
+  function cancelTask(id: TaskId) {
+    api.cancelTask(id).catch(() => {});
+  }
+
+  // ---- Search. ----
+
+  function onSearchInput(value: string) {
+    searchText = value;
+    if (value === '') {
+      closeSearch(true);
+      return;
+    }
+    if (!searchOpen) {
+      searchOpen = true;
+      searchHere = dir;
+      beforeSearch = selection;
+      search.scope = dir;
+      quickLook = false;
+    }
+    search.type(value);
+  }
+
+  /** Back to the list; `restore` puts back the selection it had (Esc, close). */
+  function closeSearch(restore: boolean) {
+    if (!searchOpen && searchText === '') return;
+    search.close();
+    searchOpen = false;
+    searchText = '';
+    selectSeq++;
+    if (restore) {
+      selection = beforeSearch;
+      fileList?.focus();
+    }
+    beforeSearch = null;
+  }
+
+  function onSearchKey(ev: KeyboardEvent) {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeSearch(true);
+    } else if (ev.key === 'ArrowDown' && searchOpen) {
+      ev.preventDefault();
+      results?.focus(true);
+    } else if (ev.key === 'Enter' && searchOpen) {
+      // Search now instead of after the pause.
+      ev.preventDefault();
+      void search.restart();
+    }
+  }
+
+  /** Enter / double-click on a result: its folder, with it selected (the list's
+   *  anchored jump finds it even in a directory of millions). */
+  function showHit(hit: SearchHit) {
+    closeSearch(false);
+    navigate(parent(hit.path), basename(hit.path));
+    fileList?.focus();
+  }
+
   function openQuickLook() {
-    if (selection?.info.kind === 'file') quickLook = true;
+    if (selection?.info.kind === 'file' && !searchOpen) quickLook = true;
   }
 
   function closeQuickLook() {
@@ -268,12 +447,15 @@
   ]);
 
   function onWindowKey(ev: KeyboardEvent) {
-    if (!archive || quickLook || menu) return;
+    if (!archive || quickLook || menu || dialogOpen) return;
     const cmd = ev.metaKey && !ev.ctrlKey;
     // Letters by physical key: with ⌥ held, `key` is a composed character on macOS.
     const code = ev.code;
     let handled = true;
-    if (cmd && !ev.shiftKey && !ev.altKey && code === 'KeyL') pathBar?.edit();
+    if (cmd && !ev.shiftKey && !ev.altKey && code === 'KeyF') {
+      searchInput?.focus();
+      searchInput?.select();
+    } else if (cmd && !ev.shiftKey && !ev.altKey && code === 'KeyL') pathBar?.edit();
     else if (cmd && !ev.shiftKey && !ev.altKey && code === 'BracketLeft') back();
     else if (cmd && !ev.shiftKey && !ev.altKey && code === 'BracketRight') forward();
     else if (ev.metaKey && ev.ctrlKey && !ev.altKey && !ev.shiftKey && code === 'KeyS') toggle('tree')();
@@ -298,15 +480,38 @@
   }
 
   // Remember where the user is, for the next launch.
+  // While searching, the selection is a search result somewhere else: the list's own
+  // selection (kept aside) is what describes the place.
   $effect(() => {
     if (!archive) return;
+    const sel = searchOpen ? beforeSearch : selection;
     saveSession({
       path: archive.info.path,
       fingerprint: archive.info.fingerprint,
       dir,
-      select: selection ? basename(selection.info.path) : (selectRequest?.name ?? null),
+      select: sel ? basename(sel.info.path) : (selectRequest?.name ?? null),
     });
   });
+
+  /** A drop: a `.corfs` file opens; a folder offers to become an archive. */
+  async function dropped(paths: string[]) {
+    const p = paths[0];
+    if (!p || dialogOpen) return;
+    if (!/\.corfs$/i.test(p)) {
+      // The backend learns of the drop from the window event; let it arrive first.
+      const claim = () => api.claimDroppedFolder(p).catch(() => null);
+      const folder = (await claim()) ?? (await new Promise((r) => setTimeout(r, 150)).then(claim));
+      if (folder) {
+        banner = {
+          tone: 'info',
+          text: t.dropFolder(folder.name),
+          action: { label: t.dropFolderOffer, run: () => openPack(folder) },
+        };
+        return;
+      }
+    }
+    openPath(p);
+  }
 
   // The archive must not change while mapped (docs/viewer-plan.md §5): poll, and
   // close it with a warning once the file on disk differs from what was opened.
@@ -327,15 +532,23 @@
 
   onMount(() => {
     let unlisten: (() => void) | null = null;
+    let unlistenTasks: (() => void) | null = null;
     api.recentList().then((r) => (recent = r)).catch(() => {});
     api
-      .onDrop(
-        (paths) => {
-          if (paths.length > 0) openPath(paths[0]);
-        },
-        (over) => (dragOver = over),
-      )
+      .onDrop(dropped, (over) => (dragOver = over && !dialogOpen))
       .then((u) => (unlisten = u))
+      .catch(() => {});
+    api
+      .onTask((ev) => {
+        search.onEvent(ev);
+        if (ev.kind === 'search') return;
+        tasks = reduceTasks(tasks, ev);
+        // Finished packing: offer to open what was made.
+        if (ev.kind === 'pack' && ev.end?.outcome === 'ok' && ev.end.result) {
+          packDone = ev.end.result as unknown as PackResult;
+        }
+      })
+      .then((u) => (unlistenTasks = u))
       .catch(() => {});
     (async () => {
       const s = await loadSettings();
@@ -357,6 +570,7 @@
     window.addEventListener('pagehide', flush);
     return () => {
       unlisten?.();
+      unlistenTasks?.();
       window.removeEventListener('pagehide', flush);
     };
   });
@@ -408,9 +622,37 @@
           </button>
         {/each}
       </div>
+      <input
+        bind:this={searchInput}
+        class="search"
+        type="search"
+        value={searchText}
+        placeholder={t.searchPlaceholder}
+        aria-label={t.searchLabel}
+        title={`${t.searchLabel}\n${t.searchHint}`}
+        spellcheck="false"
+        autocomplete="off"
+        oninput={(e) => onSearchInput(e.currentTarget.value)}
+        onkeydown={onSearchKey}
+        data-testid="search-input"
+      />
+      <button
+        class="btn quiet"
+        bind:this={toolsButton}
+        aria-haspopup="menu"
+        onclick={toolsMenu}
+        data-testid="tools">{t.tools}</button
+      >
       <button class="btn quiet" onclick={closeCurrent}>{t.close}</button>
     {:else}
       <span class="title">{t.appName}</span>
+      <button
+        class="btn quiet tools-welcome"
+        bind:this={toolsButton}
+        aria-haspopup="menu"
+        onclick={toolsMenu}
+        data-testid="tools">{t.tools}</button
+      >
     {/if}
   </header>
 
@@ -418,6 +660,18 @@
     <div class="banner {banner.tone}" role={banner.tone === 'info' ? 'status' : 'alert'} data-testid="banner">
       <span class="text">{banner.text}</span>
       {#if banner.detail}<span class="detail selectable">{banner.detail}</span>{/if}
+      {#if banner.action}
+        {@const action = banner.action}
+        <button
+          class="btn small"
+          onclick={() => {
+            const run = action.run;
+            banner = null;
+            run();
+          }}
+          data-testid="banner-action">{action.label}</button
+        >
+      {/if}
       <button class="btn quiet small" onclick={() => (banner = null)}>{t.dismiss}</button>
     </div>
   {/if}
@@ -433,7 +687,14 @@
     >
       <aside class="side" id="pane-tree" hidden={fitted.tree === 0} data-testid="pane-tree">
         <div class="tree-scroll">
-          <Tree {root} id={archive.id} current={dir} caseInsensitive={ci} onnavigate={(p) => navigate(p)} />
+          <Tree
+            {root}
+            id={archive.id}
+            current={dir}
+            caseInsensitive={ci}
+            onnavigate={(p) => navigate(p)}
+            oncontext={treeContextMenu}
+          />
         </div>
         <section class="info" aria-label={t.archive} data-testid="archive-info">
           <button
@@ -484,7 +745,22 @@
       />
 
       <section class="content">
-        <div class="list-pane">
+        {#if searchOpen}
+          <div class="list-pane">
+            <SearchResults
+              bind:this={results}
+              session={search}
+              version={searchVersion}
+              here={searchHere}
+              onselect={(h) => void selectPath(h)}
+              onnavigate={showHit}
+              onscope={(s) => search.setScope(s)}
+              onclose={() => closeSearch(true)}
+            />
+          </div>
+        {/if}
+        <!-- Kept (hidden) during a search, so that closing it returns to the same place. -->
+        <div class="list-pane" hidden={searchOpen}>
           <FileList
             bind:this={fileList}
             id={archive.id}
@@ -562,6 +838,15 @@
     <Welcome {recent} {busy} onpick={pick} onopen={openPath} />
   {/if}
 
+  {#if tasks.length > 0}
+    <TaskBar
+      {tasks}
+      oncancel={cancelTask}
+      ondismiss={(id) => (tasks = dismissTask(tasks, id))}
+      onopenarchive={openPath}
+    />
+  {/if}
+
   {#if dragOver}
     <div class="drop" aria-hidden="true"><span>{t.dropHere}</span></div>
   {/if}
@@ -590,9 +875,64 @@
     items={menu.items}
     onclose={(restore) => {
       menu = null;
-      if (restore) fileList?.focus();
+      const back = menuReturn;
+      menuReturn = null;
+      if (restore) (back ?? (() => fileList?.focus()))();
     }}
   />
+{/if}
+
+{#if packDialog}
+  <PackDialog
+    source={packDialog.source}
+    onclose={() => (packDialog = null)}
+    onstarted={() => (packDialog = null)}
+  />
+{/if}
+
+{#if extractDialog && archive}
+  <ExtractDialog
+    id={archive.id}
+    dir={extractDialog.dir}
+    defaultName={extractDialog.name}
+    onclose={() => (extractDialog = null)}
+    onstarted={() => (extractDialog = null)}
+  />
+{/if}
+
+{#if packDone}
+  {@const r = packDone}
+  <Dialog title={t.packDone} testid="pack-done" onclose={() => (packDone = null)} width={440}>
+    <p class="done-path mono selectable">{r.path}</p>
+    <dl class="stats">
+      <dt>{t.stats.files}</dt>
+      <dd class="num">{int(r.files)}</dd>
+      <dt>{t.stats.dirs}</dt>
+      <dd class="num">{int(r.dirs)}</dd>
+      <dt>{t.stats.dataBytes}</dt>
+      <dd class="num">{size(r.dataBytes)}</dd>
+      <dt>{t.stats.dedupedFiles}</dt>
+      <dd class="num">{int(r.dedupedFiles)}（{size(r.dedupedBytes)}）</dd>
+      <dt>{t.stats.indexBytes}</dt>
+      <dd class="num">{size(r.indexBytes)}</dd>
+      <dt>{t.stats.archiveBytes}</dt>
+      <dd class="num">{size(r.archiveBytes)}</dd>
+    </dl>
+    <p>{t.packOpenAsk}</p>
+    {#snippet footer()}
+      <button class="btn" onclick={() => (packDone = null)} data-testid="pack-done-later">{t.notNow}</button>
+      <button
+        class="btn primary"
+        data-autofocus
+        onclick={() => {
+          const path = r.path;
+          packDone = null;
+          openPath(path);
+        }}
+        data-testid="pack-done-open">{t.openIt}</button
+      >
+    {/snippet}
+  </Dialog>
 {/if}
 
 <style>
@@ -834,6 +1174,41 @@
     font-size: 15px;
     color: var(--accent);
     pointer-events: none;
+  }
+  .search {
+    flex: none;
+    width: 190px;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+  }
+  .search:focus-visible {
+    outline-offset: 0;
+  }
+  .tools-welcome {
+    margin-left: auto;
+  }
+  .done-path {
+    margin: 0 0 10px;
+    overflow-wrap: anywhere;
+  }
+  .stats {
+    margin: 0;
+    display: grid;
+    grid-template-columns: max-content max-content;
+    column-gap: 18px;
+    row-gap: 2px;
+  }
+  .stats dt {
+    color: var(--text-3);
+  }
+  .stats dd {
+    margin: 0;
+    text-align: right;
   }
   .toast {
     position: absolute;

@@ -1,6 +1,6 @@
 // Every user-visible string. Another language is another object of the same shape
 // (no i18n framework until one is needed).
-import type { ErrorKind, SortKey, TextEncoding } from './api';
+import type { CleanupKind, DedupChoice, ErrorKind, SortKey, TaskKind, TextEncoding } from './api';
 
 export const ja = {
   appName: 'CORFS Viewer',
@@ -123,6 +123,119 @@ export const ja = {
 
   sortKeys: { name: '名前', kind: '種類', size: 'サイズ' } satisfies Record<SortKey, string>,
 
+  // Stage 2b: tools.
+  tools: 'ツール',
+  toolPack: 'アーカイブを作成…',
+  toolVerify: 'このアーカイブを検証',
+  toolExtractAll: 'すべて取り出す…',
+  toolExtractHere: 'このフォルダーを取り出す…',
+  extractHere: 'ここを取り出す…',
+  taskKinds: { pack: '作成', verify: '検証', extract: '取り出し', search: '検索' } satisfies Record<TaskKind, string>,
+
+  choose: '選ぶ…',
+  chooseAgain: '選び直す…',
+  notChosen: '未選択',
+  cancel: 'キャンセル',
+
+  packTitle: 'アーカイブを作成',
+  packSource: '元のフォルダー',
+  packDest: '作成するファイル',
+  packDestHint: '既にあるファイルには上書きしません。',
+  packDedup: '重複の排除',
+  dedup: {
+    none: { label: 'なし', hint: 'すべてのファイルの内容をそのまま格納します。' },
+    directory: { label: 'フォルダー単位', hint: '同じフォルダーで続けて並ぶ、内容が同じファイルを 1 つにまとめます。' },
+    archive: {
+      label: '全体',
+      hint: 'アーカイブ全体で、内容が同じファイルを 1 つにまとめます（作成中のメモリーが増えます）。',
+    },
+  } satisfies Record<DedupChoice, { label: string; hint: string }>,
+  packCi: '大文字・小文字を区別しない',
+  packCiHint:
+    'パスを ASCII の大文字・小文字を区別せずに引けるようにします。元の表記はそのまま保存されます。大文字・小文字だけが違う名前があると作成できません。',
+  packStart: '作成',
+  packDone: 'アーカイブを作成しました',
+  packOpenAsk: '作成したアーカイブを開きますか？',
+  openIt: '開く',
+  notNow: '開かない',
+  stats: {
+    files: 'ファイル',
+    dirs: 'フォルダー',
+    dataBytes: 'データ',
+    dedupedFiles: '重複として省いたファイル',
+    dedupedBytes: '重複として省いた大きさ',
+    indexBytes: 'インデックス',
+    archiveBytes: 'アーカイブの大きさ',
+  },
+
+  dropFolder: (name: string) => `「${name}」はフォルダーです。`,
+  dropFolderOffer: 'このフォルダーからアーカイブを作成…',
+  dropNotArchive: (name: string) => `「${name}」は開けません。.corfs ファイルかフォルダーをドロップしてください。`,
+
+  extractTitleAll: 'すべて取り出す',
+  extractTitleDir: (dir: string) => `「${dir}」を取り出す`,
+  extractParent: '取り出し先の場所',
+  extractName: '新しいフォルダーの名前',
+  extractNameHint: '選んだ場所にこの名前のフォルダーを作って取り出します。空にすると、選んだフォルダーに直接取り出します（空のフォルダーに限ります）。',
+  extractTarget: '取り出し先',
+  extractRule:
+    '中止や失敗のときは、今回作ったフォルダーを削除します。既にあったフォルダーに取り出した場合は、途中までのファイルが残ります。',
+  extractStart: '取り出す',
+
+  taskRunning: (kind: string) => `${kind}中…`,
+  taskFiles: (done: string, total: string | null) => (total === null ? `${done} ファイル` : `${done} / ${total} ファイル`),
+  taskScanned: (n: string) => `${n} 件を確認`,
+  taskCancel: '中止',
+  taskShowDetails: '詳細を表示',
+  taskDismiss: '閉じる',
+  taskCancelled: (kind: string) => `${kind}を中止しました`,
+  taskFailed: (kind: string) => `${kind}できませんでした`,
+  taskPackOk: (files: string, size: string) => `アーカイブを作成しました（${files} ファイル、${size}）`,
+  taskVerifyOk: (files: string) => `検証しました。問題はありません（${files} ファイル）`,
+  taskExtractOk: (files: string) => `${files} ファイルを取り出しました`,
+  verifyCorruptHelp:
+    '最初に見つかった問題だけを表示しています。壊れたアーカイブは直せないため、元のファイルから作り直してください。',
+  cleanup: {
+    removed: '作りかけのフォルダーは削除しました。',
+    kept_preexisting: '既にあったフォルダーのため削除せず、途中までのファイルを残しています。',
+    kept_changed: 'フォルダーが途中で置き換えられていたため、削除していません。中身を確かめてください。',
+    remove_failed: '作りかけのフォルダーを削除できませんでした。途中までのファイルが残っている可能性があります。',
+    nothing: '',
+  } satisfies Record<CleanupKind, string>,
+  taskDetailsTitle: (kind: string) => `${kind}の詳細`,
+  taskState: '状態',
+  taskStateRunning: '実行中',
+  taskStateOk: '完了',
+  taskStateCancelled: '中止',
+  taskStateFailed: '失敗',
+  taskElapsed: '経過時間',
+  taskProgressFiles: 'ファイル',
+  taskProgressBytes: '処理した大きさ',
+  taskCurrent: '現在のパス',
+  taskLast: '最後のパス',
+  taskOutput: '出力先',
+  taskError: 'エラー',
+  elapsed: (s: string) => `${s} 秒`,
+
+  // Stage 2b: search.
+  searchPlaceholder: '名前で検索',
+  searchLabel: '名前で検索（⌘F）',
+  searchHint:
+    '名前の一部に一致します。* は任意の文字列、? は任意の 1 文字で、そのときは名前全体に一致します。大文字・小文字は区別しません。',
+  searchScopeDir: (dir: string) => (dir === '' ? 'アーカイブ全体' : `「${dir}」以下`),
+  searchScopeAll: 'アーカイブ全体',
+  searchScope: '検索する範囲',
+  searchHere: 'このフォルダー以下',
+  searchRunning: (n: string) => `${n} 件（検索中）`,
+  searchDone: (n: string) => `${n} 件`,
+  searchMore: (n: string) => `最初の ${n} 件を表示しています。これ以上あります（絞り込んでください）。`,
+  searchNone: '見つかりませんでした',
+  searchStop: '検索を止める',
+  searchClose: '検索を閉じる（Esc）',
+  searchStopped: '途中で止めました',
+  colFolder: 'フォルダー',
+  rootFolder: '（ルート）',
+
   /** Shortcut labels as macOS menus write them. */
   keys: {
     tree: '⌃⌘S',
@@ -131,6 +244,7 @@ export const ja = {
     copyPath: '⌥⌘C',
     copyGdal: '⇧⌥⌘C',
     quickLook: 'Space',
+    search: '⌘F',
   },
 
   errors: {
@@ -142,6 +256,8 @@ export const ja = {
     changed: 'アーカイブのファイルが変更されました',
     unknown_archive: 'アーカイブが開かれていません',
     cancelled: '中止しました',
+    busy: '同じ種類の処理を実行中です。終わるか中止してから、もう一度実行してください',
+    exists: '同じ名前のファイルが既にあります（上書きはしません）',
     io: '読み書きに失敗しました',
     internal: '内部エラーが発生しました',
   } satisfies Record<ErrorKind, string>,

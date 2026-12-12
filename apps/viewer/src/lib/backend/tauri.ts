@@ -1,7 +1,8 @@
 // The real backend: Tauri commands plus the `corfs:` URI scheme for file bytes.
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import type { Api, ArchiveId } from '../api';
+import type { Api, ArchiveId, TaskEvent } from '../api';
 
 // `convertFileSrc` percent-encodes the whole string (including '/') and picks the URL
 // form the platform needs (`corfs://localhost/…` or `http://corfs.localhost/…`).
@@ -43,4 +44,13 @@ export const backend: Api = {
   },
   settingsLoad: () => invoke('settings_load'),
   settingsSave: (settings) => invoke('settings_save', { settings }),
+  pickFolder: (role) => invoke('pick_folder', { role }),
+  pickPackDest: (name) => invoke('pick_pack_dest', { name }),
+  claimDroppedFolder: (path) => invoke('claim_dropped_folder', { path }),
+  startPack: (source, dest, options) => invoke('start_pack', { source, dest, options }),
+  startVerify: (id) => invoke('start_verify', { id }),
+  startExtract: (id, dir, parent, name) => invoke('start_extract', { id, dir, parent, name }),
+  startSearch: (id, scope, pattern) => invoke('start_search', { id, scope, pattern }),
+  cancelTask: (task) => invoke('cancel_task', { task }),
+  onTask: (handler) => listen<TaskEvent>('task', (e) => handler(e.payload)),
 };

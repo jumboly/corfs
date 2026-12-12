@@ -120,8 +120,89 @@ export type ErrorKind =
   | 'changed'
   | 'unknown_archive'
   | 'cancelled'
+  | 'busy'
+  | 'exists'
   | 'io'
   | 'internal';
+
+// ---- Stage 2b: background tasks (src-tauri/src/tasks.rs). ----
+
+export type TaskKind = 'pack' | 'verify' | 'extract' | 'search';
+export type TaskId = number;
+
+export interface TaskProgress {
+  /** Files done; for a search, entries scanned. */
+  files: number;
+  bytes: number;
+  /** Known for packing and for verifying / extracting a whole archive. */
+  totalFiles: number | null;
+  path: string;
+}
+
+export interface SearchHit {
+  /** Full archive path as stored. */
+  path: string;
+  kind: EntryKind;
+  len: number | null;
+}
+
+export type Outcome = 'ok' | 'cancelled' | 'failed';
+export type CleanupKind = 'removed' | 'kept_preexisting' | 'kept_changed' | 'remove_failed' | 'nothing';
+
+export interface PackResult {
+  path: string;
+  files: number;
+  dirs: number;
+  dataBytes: number;
+  dedupedFiles: number;
+  dedupedBytes: number;
+  indexBytes: number;
+  archiveBytes: number;
+}
+
+/** What an extract did about its output, whatever the outcome. */
+export interface ExtractNote {
+  out: string;
+  cleanup?: CleanupKind;
+  detail?: string;
+}
+
+export interface TaskEnd {
+  outcome: Outcome;
+  /** pack: PackResult; verify: { files }; extract: { files, out }; search: { hits, more, scanned }. */
+  result: Record<string, unknown> | null;
+  error: AppError | null;
+  note: Record<string, unknown> | null;
+}
+
+export interface TaskEvent {
+  id: TaskId;
+  kind: TaskKind;
+  archive: ArchiveId | null;
+  progress: TaskProgress;
+  elapsedMs: number;
+  /** Search results since the previous event. */
+  hits: SearchHit[];
+  /** Only on the last event of a task. */
+  end: TaskEnd | null;
+}
+
+/** A path chosen in a native dialog, held by the backend; the UI only shows `path`. */
+export interface Picked {
+  token: string;
+  path: string;
+  name: string;
+}
+
+export type DedupChoice = 'none' | 'directory' | 'archive';
+
+export interface PackOptions {
+  dedup: DedupChoice;
+  caseInsensitive: boolean;
+}
+
+/** Results shown at most (src-tauri/src/search.rs CAP). */
+export const SEARCH_CAP = 10_000;
 
 export interface AppError {
   kind: ErrorKind;
@@ -168,6 +249,24 @@ export interface Api {
   onDrop(handler: (paths: string[]) => void, hover: (over: boolean) => void): Promise<() => void>;
   settingsLoad(): Promise<Settings>;
   settingsSave(settings: Settings): Promise<void>;
+
+  /** Native folder picker; null when cancelled. */
+  pickFolder(role: 'pack_source' | 'extract_parent'): Promise<Picked | null>;
+  /** Native save dialog for a new archive (`name` suggested); null when cancelled. */
+  pickPackDest(name: string): Promise<Picked | null>;
+  /** A pack source for a folder that was just dropped onto the window; null otherwise. */
+  claimDroppedFolder(path: string): Promise<Picked | null>;
+  /** Rejects with 'exists' when the destination is there, 'busy' while a pack runs. */
+  startPack(source: string, dest: string, options: PackOptions): Promise<TaskId>;
+  startVerify(id: ArchiveId): Promise<TaskId>;
+  /** Into `parent/name`, or `parent` itself when `name` is ''. `dir` '' = the whole archive. */
+  startExtract(id: ArchiveId, dir: string, parent: string, name: string): Promise<TaskId>;
+  /** Cancels the running search, if any. */
+  startSearch(id: ArchiveId, scope: string, pattern: string): Promise<TaskId>;
+  /** False when the task already ended. */
+  cancelTask(task: TaskId): Promise<boolean>;
+  /** Progress and results of every task. Returns an unsubscribe function. */
+  onTask(handler: (e: TaskEvent) => void): Promise<() => void>;
 }
 
 export const api: Api = backend;
