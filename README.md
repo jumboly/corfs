@@ -8,13 +8,14 @@
 - フォーマット仕様: [`spec/format.md`](spec/format.md)
 - 設計と決定の理由・未着手の項目: [`docs/design.md`](docs/design.md)
 - 実測結果: [`docs/benchmark.md`](docs/benchmark.md)
+- 今後の計画: [`docs/roadmap.md`](docs/roadmap.md)
 
 ## CLI
 
 ```shell
 cargo install --path crates/corfs-cli
 
-corfs pack ./data dataset.corfs                    # --dedup none|directory|archive, --block-size <bytes>
+corfs pack ./data dataset.corfs                    # --dedup none|directory|archive, --ignore-case, --block-size <bytes>
 corfs info dataset.corfs
 corfs list dataset.corfs                           # 全パス
 corfs list dataset.corfs map/osaka                 # 直下の子のみ
@@ -25,7 +26,10 @@ corfs extract dataset.corfs ./restored             # 出力先は存在しない
 corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
 ```
 
-`extract` で常に元のファイル群へ戻せる。空ディレクトリ、シンボリックリンク、日時やパーミッションは保存されない。
+`extract` で常に元のファイル群へ戻せる（空ディレクトリを含む）。シンボリックリンク、日時やパーミッションは保存されない。
+
+`--ignore-case` で作ったアーカイブは、ASCII の大文字・小文字を区別せずに検索できる（`Map/ROADS.SHP` でも `map/roads.shp` でも同じファイル）。
+元の表記は保存され、一覧や `extract` では元の名前が得られる。全角英字などの非 ASCII 文字は区別されたままである。
 
 ## ライブラリ (Rust)
 
