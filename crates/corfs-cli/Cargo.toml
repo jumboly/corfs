@@ -11,7 +11,7 @@ name = "corfs"
 path = "src/main.rs"
 
 [dependencies]
-corfs = { path = "../corfs" }
+corfs = { path = "../corfs", features = ["http"] }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]

@@ -1,0 +1,353 @@
+//! `HttpSource` against a tiny local HTTP/1.1 server with switchable faults.
+#![cfg(feature = "http")]
+
+use corfs::remote::{HttpSource, RangeSource, RemoteArchive, RemoteOptions};
+use corfs::{ArchiveWriter, Error, WriteOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// `200` with the whole object.
+    IgnoreRange,
+    /// `Content-Range` one byte off.
+    WrongContentRange,
+    /// One byte missing, close-delimited (no `Content-Length`).
+    ShortBody,
+    /// Extra bytes with a matching `Content-Length`.
+    LongBody,
+    /// Extra bytes, close-delimited.
+    LongBodyNoLength,
+    /// Respond with `status` for the next `times` requests.
+    Status {
+        status: u16,
+        times: u32,
+    },
+    /// Never answer.
+    Stall,
+    /// Serve the current object even if `If-Match` does not match it.
+    IgnoreIfMatch,
+}
+
+struct State {
+    data: Vec<u8>,
+    etag: Option<String>,
+    fault: Fault,
+    /// `(Range, If-Match)` of every request.
+    log: Vec<(Option<String>, Option<String>)>,
+}
+
+struct Server {
+    addr: SocketAddr,
+    state: Arc<Mutex<State>>,
+}
+
+impl Server {
+    fn start(data: Vec<u8>, etag: Option<&str>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State {
+            data,
+            etag: etag.map(str::to_owned),
+            fault: Fault::None,
+            log: Vec::new(),
+        }));
+        let s = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let s = s.clone();
+                std::thread::spawn(move || handle(stream, &s));
+            }
+        });
+        Server { addr, state }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/x.corfs", self.addr)
+    }
+
+    fn set(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.state.lock().unwrap());
+    }
+
+    fn take_log(&self) -> Vec<(Option<String>, Option<String>)> {
+        std::mem::take(&mut self.state.lock().unwrap().log)
+    }
+
+    /// Short timeouts so the stall test is fast.
+    fn source(&self) -> HttpSource {
+        HttpSource::with_timeouts(
+            &self.url(),
+            Duration::from_secs(2),
+            Duration::from_millis(300),
+        )
+        .unwrap()
+    }
+}
+
+/// One request per connection (`Connection: close`) keeps the server trivial.
+fn handle(stream: TcpStream, state: &Mutex<State>) {
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let (mut range, mut if_match) = (None, None);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            match k.to_ascii_lowercase().as_str() {
+                "range" => range = Some(v.trim().to_owned()),
+                "if-match" => if_match = Some(v.trim().to_owned()),
+                _ => {}
+            }
+        }
+    }
+    let (status, headers, body) = {
+        let mut st = state.lock().unwrap();
+        st.log.push((range.clone(), if_match.clone()));
+        respond(&mut st, range, if_match)
+    };
+    if status == 0 {
+        std::thread::sleep(Duration::from_secs(5));
+        return;
+    }
+    let mut w = stream;
+    let mut head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = w.write_all(head.as_bytes());
+    let _ = w.write_all(&body);
+}
+
+type Response = (u16, Vec<(&'static str, String)>, Vec<u8>);
+
+fn respond(st: &mut State, range: Option<String>, if_match: Option<String>) -> Response {
+    let fault = st.fault;
+    let mut headers = Vec::new();
+    if let Some(tag) = &st.etag {
+        headers.push(("ETag", tag.clone()));
+    }
+    if fault == Fault::Stall {
+        return (0, headers, vec![]);
+    }
+    if let Fault::Status { status, times } = fault {
+        if times > 0 {
+            st.fault = Fault::Status {
+                status,
+                times: times - 1,
+            };
+            headers.push(("Content-Length", "0".into()));
+            return (status, headers, vec![]);
+        }
+    }
+    if let (Some(im), Some(tag)) = (&if_match, &st.etag) {
+        if fault != Fault::IgnoreIfMatch && im != tag {
+            headers.push(("Content-Length", "0".into()));
+            return (412, headers, vec![]);
+        }
+    }
+    let total = st.data.len();
+    if fault == Fault::IgnoreRange {
+        headers.push(("Content-Length", total.to_string()));
+        return (200, headers, st.data.clone());
+    }
+    let parsed = range.as_deref().and_then(|r| {
+        let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
+        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+    });
+    let Some((a, b)) = parsed.filter(|&(a, b)| a <= b && b < total) else {
+        headers.push(("Content-Range", format!("bytes */{total}")));
+        headers.push(("Content-Length", "0".into()));
+        return (416, headers, vec![]);
+    };
+    let mut body = st.data[a..=b].to_vec();
+    let shown_a = if fault == Fault::WrongContentRange {
+        a + 1
+    } else {
+        a
+    };
+    headers.push(("Content-Range", format!("bytes {shown_a}-{b}/{total}")));
+    match fault {
+        Fault::ShortBody => {
+            body.pop();
+        }
+        Fault::LongBody | Fault::LongBodyNoLength => body.extend_from_slice(b"EXTRA"),
+        _ => {}
+    }
+    if !matches!(fault, Fault::ShortBody | Fault::LongBodyNoLength) {
+        headers.push(("Content-Length", body.len().to_string()));
+    }
+    (206, headers, body)
+}
+
+fn data(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 + 3) as u8).collect()
+}
+
+fn remote_err(r: corfs::Result<Vec<u8>>) -> String {
+    match r {
+        Err(Error::Remote(s)) => s,
+        other => panic!("expected Error::Remote, got {other:?}"),
+    }
+}
+
+#[test]
+fn serves_exact_ranges_and_sends_if_match() {
+    let srv = Server::start(data(1000), Some("\"v1\""));
+    let s = srv.source();
+    assert_eq!(s.read_range(0, 64).unwrap(), data(1000)[..64]);
+    assert_eq!(s.read_range(990, 10).unwrap(), data(1000)[990..]);
+    assert_eq!(s.read_range(5, 0).unwrap(), Vec::<u8>::new());
+    let log = srv.take_log();
+    assert_eq!(log.len(), 2, "no request for an empty range");
+    assert_eq!(log[0], (Some("bytes=0-63".into()), None));
+    assert_eq!(
+        log[1],
+        (Some("bytes=990-999".into()), Some("\"v1\"".into()))
+    );
+    // Past the end: 416 is a client error, not retried.
+    assert!(remote_err(s.read_range(995, 10)).contains("416"));
+    assert_eq!(srv.take_log().len(), 1);
+}
+
+#[test]
+fn weak_etag_is_compared_but_not_sent() {
+    let srv = Server::start(data(100), Some("W/\"w\""));
+    let s = srv.source();
+    s.read_range(0, 10).unwrap();
+    s.read_range(10, 10).unwrap();
+    assert!(srv.take_log().iter().all(|(_, im)| im.is_none()));
+    srv.set(|st| st.etag = Some("W/\"other\"".into()));
+    assert!(remote_err(s.read_range(0, 10)).contains("changed"));
+}
+
+#[test]
+fn bad_responses_fail_without_retry() {
+    for fault in [
+        Fault::IgnoreRange,
+        Fault::WrongContentRange,
+        Fault::ShortBody,
+        Fault::LongBody,
+        Fault::LongBodyNoLength,
+        Fault::Status {
+            status: 404,
+            times: u32::MAX,
+        },
+        Fault::Status {
+            status: 403,
+            times: u32::MAX,
+        },
+    ] {
+        let srv = Server::start(data(100), None);
+        srv.set(|st| st.fault = fault);
+        let s = srv.source();
+        let why = remote_err(s.read_range(10, 20));
+        assert_eq!(srv.take_log().len(), 1, "{fault:?}: {why}");
+    }
+}
+
+#[test]
+fn transient_errors_are_retried_at_most_twice() {
+    for (status, times, ok) in [
+        (500, 1, true),
+        (503, 2, true),
+        (429, 1, true),
+        (500, u32::MAX, false),
+    ] {
+        let srv = Server::start(data(100), None);
+        srv.set(|st| st.fault = Fault::Status { status, times });
+        let r = srv.source().read_range(0, 10);
+        assert_eq!(r.is_ok(), ok, "{status} x{times}: {r:?}");
+        let expected = if ok { times as usize + 1 } else { 3 };
+        assert_eq!(srv.take_log().len(), expected, "{status} x{times}");
+    }
+}
+
+#[test]
+fn stalled_response_times_out() {
+    let srv = Server::start(data(100), None);
+    srv.set(|st| st.fault = Fault::Stall);
+    let t = Instant::now();
+    remote_err(srv.source().read_range(0, 10));
+    // Three 300 ms attempts plus 200 + 400 ms of backoff.
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert_eq!(srv.take_log().len(), 3);
+}
+
+#[test]
+fn changed_object_is_detected() {
+    // ETag changes and the server honours If-Match: 412, not retried.
+    let srv = Server::start(data(100), Some("\"v1\""));
+    let s = srv.source();
+    s.read_range(0, 10).unwrap();
+    srv.set(|st| st.etag = Some("\"v2\"".into()));
+    assert!(remote_err(s.read_range(0, 10)).contains("412"));
+    assert_eq!(srv.take_log().len(), 2);
+
+    // ETag changes and the server ignores If-Match: the response ETag gives it away.
+    let srv = Server::start(data(100), Some("\"v1\""));
+    let s = srv.source();
+    s.read_range(0, 10).unwrap();
+    srv.set(|st| {
+        st.etag = Some("\"v2\"".into());
+        st.fault = Fault::IgnoreIfMatch;
+    });
+    assert!(remote_err(s.read_range(0, 10)).contains("changed"));
+
+    // No ETag at all: only the total length can tell.
+    let srv = Server::start(data(100), None);
+    let s = srv.source();
+    s.read_range(0, 10).unwrap();
+    srv.set(|st| st.data = data(101));
+    assert!(remote_err(s.read_range(0, 10)).contains("changed"));
+}
+
+#[test]
+fn bad_urls_are_rejected() {
+    assert!(HttpSource::new("ftp://example.com/x").is_err());
+    assert!(HttpSource::new("not a url").is_err());
+}
+
+#[test]
+fn remote_archive_over_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.corfs");
+    let mut w = ArchiveWriter::create(
+        &path,
+        WriteOptions {
+            block_size: 64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let files: Vec<(String, Vec<u8>)> = (0..30)
+        .map(|i| (format!("d{}/f{i:02}", i % 3), data(i * 5)))
+        .collect();
+    let mut sorted = files.clone();
+    sorted.sort();
+    for (p, d) in &sorted {
+        w.add(p, &mut d.as_slice()).unwrap();
+    }
+    w.finish().unwrap();
+    let srv = Server::start(std::fs::read(&path).unwrap(), Some("\"a\""));
+    let a = RemoteArchive::open(srv.source(), RemoteOptions::default()).unwrap();
+    assert_eq!(srv.take_log().len(), 2);
+    assert_eq!(a.file_count(), 30);
+    for (p, d) in &files {
+        assert_eq!(a.get(p).unwrap().as_ref(), Some(d), "{p}");
+    }
+    assert_eq!(a.read_dir("d1").unwrap().len(), 10);
+    // Replacing the object mid-session is reported, not mixed in.
+    srv.set(|st| st.etag = Some("\"b\"".into()));
+    assert!(matches!(a.get("d2/f29"), Err(Error::Remote(_))));
+}

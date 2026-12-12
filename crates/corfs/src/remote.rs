@@ -1,0 +1,452 @@
+//! Reading an archive through byte-range requests (e.g. HTTP Range), fetching only
+//! the header, the root table, the index blocks a lookup needs, and file data.
+//!
+//! Unlike the local [`Archive`](crate::Archive), every index block is CRC-checked on
+//! each fetch (spec §7), and [`RemoteArchive::get`] checks file data too: bytes cross a
+//! network and possibly caches, so corruption is more likely than on a local disk.
+
+#[cfg(feature = "http")]
+mod http;
+
+#[cfg(feature = "http")]
+pub use http::HttpSource;
+
+use crate::{DirEntry, Error, Metadata, Result};
+use corfs_core::{crc32c, DirWalk, Extent, Header, Table, HEADER_LEN, MAX_BLOCK_LEN};
+use std::collections::HashMap;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+/// The one abstraction: something that can return a byte range of an immutable object.
+pub trait RangeSource: Send + Sync {
+    /// Must return exactly `len` bytes starting at `offset`, or an error. Must never return more or fewer.
+    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteOptions {
+    /// Upper bound on the bytes of index blocks kept in memory (LRU).
+    pub block_cache_bytes: usize,
+    /// Refuse archives whose root table is larger (the root stays in memory while open).
+    pub max_root_bytes: u64,
+}
+
+impl Default for RemoteOptions {
+    fn default() -> Self {
+        RemoteOptions {
+            block_cache_bytes: 64 << 20,
+            max_root_bytes: 256 << 20,
+        }
+    }
+}
+
+/// An archive read through a [`RangeSource`].
+///
+/// `Clone` is cheap (an `Arc`), and the value is `Send + Sync`. Only the header and
+/// the root table are fetched at open; index blocks are fetched on demand and kept
+/// in a bounded LRU cache, so a lookup costs at most two range requests.
+#[derive(Clone)]
+pub struct RemoteArchive {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    source: Box<dyn RangeSource>,
+    header: Header,
+    root: Vec<u8>,
+    cache: BlockCache,
+}
+
+impl RemoteArchive {
+    /// Two requests: the header, then the root table (CRC-checked against the header).
+    pub fn open(source: impl RangeSource + 'static, opts: RemoteOptions) -> Result<RemoteArchive> {
+        let source: Box<dyn RangeSource> = Box::new(source);
+        let header = Header::parse(&read_exact(&*source, 0, HEADER_LEN as u64)?)?;
+        // Checked before fetching so that a corrupt or hostile header cannot make us
+        // download and hold an arbitrarily large root.
+        if header.root.length > opts.max_root_bytes {
+            return Err(Error::Remote(format!(
+                "root table is {} bytes, over the limit of {}",
+                header.root.length, opts.max_root_bytes
+            )));
+        }
+        let root = read_exact(&*source, header.root.offset, header.root.length)?;
+        if crc32c(&root) != header.root.crc32c {
+            return Err(Error::Corrupt {
+                at: "root table".into(),
+                cause: corfs_core::Error::ChecksumMismatch,
+            });
+        }
+        Table::parse(&root)?;
+        Ok(RemoteArchive {
+            inner: Arc::new(Inner {
+                source,
+                header,
+                root,
+                cache: BlockCache::new(opts.block_cache_bytes),
+            }),
+        })
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.inner.header
+    }
+
+    pub fn file_count(&self) -> u64 {
+        self.inner.header.file_count
+    }
+
+    /// Number of index blocks (root table entries).
+    pub fn block_count(&self) -> usize {
+        self.root().map_or(0, |r| r.len())
+    }
+
+    /// Whole file contents, CRC-checked against the index entry.
+    pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let Some(e) = self.lookup(path.as_bytes())? else {
+            return Ok(None);
+        };
+        // The range check against `archive_length` comes first, so a corrupt length
+        // fails here instead of turning into a huge allocation.
+        e.check_within(self.inner.header.archive_length)?;
+        let data = read_exact(&*self.inner.source, e.offset, e.length)?;
+        if crc32c(&data) != e.crc32c {
+            return Err(Error::Corrupt {
+                at: path.to_owned(),
+                cause: corfs_core::Error::ChecksumMismatch,
+            });
+        }
+        Ok(Some(data))
+    }
+
+    /// `""` is the root directory. Directories exist only as prefixes of file paths.
+    pub fn metadata(&self, path: &str) -> Result<Option<Metadata>> {
+        if path.is_empty() {
+            return Ok(Some(Metadata::Dir));
+        }
+        if let Some(e) = self.lookup(path.as_bytes())? {
+            return Ok(Some(Metadata::File { len: e.length }));
+        }
+        let mut q = Vec::with_capacity(path.len() + 1);
+        q.extend_from_slice(path.as_bytes());
+        q.push(b'/');
+        // See `Table::has_prefix`: at most one block is needed (and the lookup above
+        // usually fetched it already).
+        let root = self.root()?;
+        if root.has_prefix(&q)? {
+            return Ok(Some(Metadata::Dir));
+        }
+        if let Some(b) = root.floor(&q)? {
+            if Table::parse(&self.block(b)?)?.has_prefix(&q)? {
+                return Ok(Some(Metadata::Dir));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Immediate children of `dir` in key order. A missing directory lists nothing.
+    pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
+        let root = self.root()?;
+        let mut walk = DirWalk::new(&root, dir.as_bytes())?;
+        let mut out = Vec::new();
+        while let Some(b) = walk.next_block() {
+            let bytes = self.block(b)?;
+            walk.feed(&root, &Table::parse(&bytes)?, |name, extent| {
+                out.push(DirEntry {
+                    name: name.to_owned(),
+                    kind: extent.map_or(Metadata::Dir, |e| Metadata::File { len: e.length }),
+                });
+            })?;
+        }
+        Ok(out)
+    }
+
+    pub fn open_file(&self, path: &str) -> Result<Option<RemoteFile>> {
+        let Some(e) = self.lookup(path.as_bytes())? else {
+            return Ok(None);
+        };
+        e.check_within(self.inner.header.archive_length)?;
+        Ok(Some(RemoteFile {
+            archive: self.clone(),
+            start: e.offset,
+            len: e.length,
+            pos: 0,
+        }))
+    }
+
+    fn root(&self) -> Result<Table<'_>> {
+        Ok(Table::parse(&self.inner.root)?)
+    }
+
+    fn lookup(&self, key: &[u8]) -> Result<Option<Extent>> {
+        let Some(b) = self.root()?.floor(key)? else {
+            return Ok(None);
+        };
+        Ok(Table::parse(&self.block(b)?)?.get(key)?)
+    }
+
+    /// Index block `i`, from the cache or fetched and fully checked (spec §7: remote
+    /// readers check every block they fetch).
+    fn block(&self, i: usize) -> Result<Arc<Vec<u8>>> {
+        let e = self.root()?.extent(i)?;
+        self.inner.cache.get_or_load(i, || {
+            let at = || format!("index block {i}");
+            let corrupt = |cause| Error::Corrupt { at: at(), cause };
+            if e.length > MAX_BLOCK_LEN {
+                return Err(corrupt(corfs_core::Error::Corrupt(
+                    "index block larger than 16 MiB",
+                )));
+            }
+            e.check_within(self.inner.header.archive_length)
+                .map_err(corrupt)?;
+            let bytes = read_exact(&*self.inner.source, e.offset, e.length)?;
+            if crc32c(&bytes) != e.crc32c {
+                return Err(corrupt(corfs_core::Error::ChecksumMismatch));
+            }
+            Table::parse(&bytes).map_err(corrupt)?;
+            Ok(Arc::new(bytes))
+        })
+    }
+}
+
+/// One range request that enforces the [`RangeSource`] contract, so a misbehaving
+/// source becomes an error rather than a wrong answer. Empty ranges are never requested.
+fn read_exact(source: &dyn RangeSource, offset: u64, len: u64) -> Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    // A buffer this size could never be returned on this target (e.g. 32-bit wasm).
+    if usize::try_from(len).is_err() {
+        return Err(corfs_core::Error::Corrupt("extent does not fit in memory").into());
+    }
+    let bytes = source.read_range(offset, len)?;
+    if bytes.len() as u64 != len {
+        return Err(Error::Remote(format!(
+            "range source returned {} bytes for a {len}-byte request",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// An open remote file with its own position. Each [`read_at`](Self::read_at) (and so
+/// each `Read::read`) is one range request, so wrap it in a `BufReader` for small reads.
+/// Partial reads are not CRC-checked; use [`RemoteArchive::get`] for a verified read.
+pub struct RemoteFile {
+    archive: RemoteArchive,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl RemoteFile {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reads up to `buf.len()` bytes at `offset` within the file; `Ok(0)` at or past the end.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let left = self.len.saturating_sub(offset);
+        let n = left.min(buf.len() as u64);
+        if n == 0 {
+            return Ok(0);
+        }
+        // Cannot overflow: start + len was checked against archive_length at open_file.
+        let bytes = read_exact(&*self.archive.inner.source, self.start + offset, n)?;
+        let dst = buf
+            .get_mut(..bytes.len())
+            .ok_or(corfs_core::Error::Truncated)?;
+        dst.copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+}
+
+impl Read for RemoteFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.read_at(self.pos, buf).map_err(io::Error::other)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for RemoteFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let (base, delta) = match to {
+            SeekFrom::Start(p) => (p, 0),
+            SeekFrom::End(d) => (self.len, d),
+            SeekFrom::Current(d) => (self.pos, d),
+        };
+        self.pos = base.checked_add_signed(delta).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek before start or overflow")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+/// Byte-bounded LRU of index blocks with single-flight loading.
+///
+/// The lock is never held while loading, so one slow fetch does not block lookups
+/// that hit the cache. Concurrent requests for a block being loaded wait for that
+/// load instead of issuing their own.
+struct BlockCache {
+    cap: usize,
+    state: Mutex<CacheState>,
+    loaded: Condvar,
+}
+
+#[derive(Default)]
+struct CacheState {
+    slots: HashMap<usize, Slot>,
+    bytes: usize,
+    clock: u64,
+}
+
+enum Slot {
+    Loading,
+    Ready { data: Arc<Vec<u8>>, last_use: u64 },
+}
+
+impl BlockCache {
+    fn new(cap: usize) -> Self {
+        BlockCache {
+            cap,
+            state: Mutex::default(),
+            loaded: Condvar::new(),
+        }
+    }
+
+    // The state is updated in small steps that leave it consistent, so a panic in
+    // another thread (poisoning) does not make it unusable.
+    fn lock(&self) -> MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get_or_load(
+        &self,
+        key: usize,
+        load: impl FnOnce() -> Result<Arc<Vec<u8>>>,
+    ) -> Result<Arc<Vec<u8>>> {
+        let mut st = self.lock();
+        loop {
+            st.clock += 1;
+            let now = st.clock;
+            match st.slots.get_mut(&key) {
+                Some(Slot::Ready { data, last_use }) => {
+                    *last_use = now;
+                    return Ok(Arc::clone(data));
+                }
+                Some(Slot::Loading) => {
+                    st = self.loaded.wait(st).unwrap_or_else(PoisonError::into_inner);
+                }
+                // After a failed load the slot is gone, so a waiter ends up here and
+                // retries the load itself instead of hanging or inheriting the error.
+                None => break,
+            }
+        }
+        st.slots.insert(key, Slot::Loading);
+        drop(st);
+        let mut pending = Pending {
+            cache: self,
+            key,
+            data: None,
+        };
+        let data = load()?;
+        pending.data = Some(Arc::clone(&data));
+        Ok(data)
+    }
+}
+
+/// Settles a `Loading` slot on drop, so that an error or a panic in the loader still
+/// wakes the waiters; failures are not cached.
+struct Pending<'a> {
+    cache: &'a BlockCache,
+    key: usize,
+    data: Option<Arc<Vec<u8>>>,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let cap = self.cache.cap;
+        let mut st = self.cache.lock();
+        st.slots.remove(&self.key);
+        // A block larger than the whole cache is returned but not kept.
+        if let Some(data) = self.data.take().filter(|d| d.len() <= cap) {
+            st.clock += 1;
+            st.bytes += data.len();
+            let last_use = st.clock;
+            st.slots.insert(self.key, Slot::Ready { data, last_use });
+            while st.bytes > cap {
+                // O(n) scan: entries are index blocks, so there are few of them.
+                let victim = st
+                    .slots
+                    .iter()
+                    .filter_map(|(k, s)| match s {
+                        Slot::Ready { last_use, .. } => Some((*last_use, *k)),
+                        Slot::Loading => None,
+                    })
+                    .min();
+                let Some((_, k)) = victim else { break };
+                if let Some(Slot::Ready { data, .. }) = st.slots.remove(&k) {
+                    st.bytes -= data.len();
+                }
+            }
+        }
+        drop(st);
+        self.cache.loaded.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(n: usize) -> Result<Arc<Vec<u8>>> {
+        Ok(Arc::new(vec![0; n]))
+    }
+
+    fn cached(c: &BlockCache) -> (Vec<usize>, usize) {
+        let st = c.lock();
+        let mut keys: Vec<usize> = st.slots.keys().copied().collect();
+        keys.sort();
+        (keys, st.bytes)
+    }
+
+    #[test]
+    fn lru_bound_and_eviction() {
+        let c = BlockCache::new(100);
+        c.get_or_load(1, || block(40)).unwrap();
+        c.get_or_load(2, || block(40)).unwrap();
+        c.get_or_load(1, || panic!("cached")).unwrap(); // 2 is now least recent
+        c.get_or_load(3, || block(40)).unwrap();
+        assert_eq!(cached(&c), (vec![1, 3], 80));
+        // Larger than the cache: returned, not kept, nothing evicted.
+        assert_eq!(c.get_or_load(4, || block(101)).unwrap().len(), 101);
+        assert_eq!(cached(&c), (vec![1, 3], 80));
+        // Exactly the cap evicts everything else.
+        c.get_or_load(5, || block(100)).unwrap();
+        assert_eq!(cached(&c), (vec![5], 100));
+    }
+
+    #[test]
+    fn failure_is_not_cached() {
+        let c = BlockCache::new(100);
+        let err = c.get_or_load(1, || Err(Error::Remote("boom".into())));
+        assert!(err.is_err());
+        assert_eq!(cached(&c), (vec![], 0));
+        assert_eq!(c.get_or_load(1, || block(3)).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn panicking_loader_releases_the_slot() {
+        let c = BlockCache::new(100);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.get_or_load(1, || panic!("loader panicked"))
+        }));
+        assert!(r.is_err());
+        assert_eq!(c.get_or_load(1, || block(3)).unwrap().len(), 3);
+    }
+}

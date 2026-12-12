@@ -135,3 +135,56 @@ fn broken_pipe_is_quiet() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Serves `data` with `Range` support on 127.0.0.1, one request per connection.
+fn serve(data: Vec<u8>) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut range = None;
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                    let (a, b) = v.trim().split_once('-').unwrap();
+                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                }
+                line.clear();
+            }
+            let (a, b) = range.unwrap();
+            let body = &data[a..=b];
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"1\"\r\n\
+                 Content-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\n\r\n",
+                data.len(),
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    format!("http://{addr}/x.corfs")
+}
+
+#[test]
+fn info_list_cat_over_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    let ar = tmp.path().join("t.corfs");
+    ok(corfs(&[&"pack", &src, &ar, &"--block-size", &"64"]));
+    let url = serve(fs::read(&ar).unwrap());
+
+    assert_eq!(ok(corfs(&[&"info", &url])), ok(corfs(&[&"info", &ar])));
+    assert_eq!(
+        ok(corfs(&[&"list", &url])),
+        "a.txt\nd/sub/z\nd/x\nd/y\n日本/語\n"
+    );
+    assert_eq!(ok(corfs(&[&"list", &url, &"d"])), "sub/\nx\ny\n");
+    assert_eq!(ok(corfs(&[&"list", &url, &""])), "a.txt\nd/\n日本/\n");
+    fail(corfs(&[&"list", &url, &"nope"]));
+    assert_eq!(ok(corfs(&[&"cat", &url, &"a.txt"])), "hello\n");
+    assert!(fail(corfs(&[&"cat", &url, &"missing"])).contains("missing"));
+}

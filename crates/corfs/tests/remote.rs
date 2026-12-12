@@ -1,0 +1,472 @@
+//! `RemoteArchive` against an in-memory `RangeSource` with a request log and fault hooks.
+
+use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
+use corfs::{Archive, ArchiveWriter, Error, Metadata, Result, WriteOptions};
+use corfs_core::{Header, Table};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
+
+#[derive(Default)]
+struct Mem {
+    data: Vec<u8>,
+    log: Mutex<Vec<(u64, u64)>>,
+    /// The next request at each of these offsets fails.
+    fail_once: Mutex<HashSet<u64>>,
+    delay: Duration,
+    /// Breaks the `RangeSource` contract by returning one byte too many.
+    overlong: bool,
+}
+
+#[derive(Clone)]
+struct Src(Arc<Mem>);
+
+impl RangeSource for Src {
+    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        assert!(len > 0, "zero-length range requested");
+        self.0.log.lock().unwrap().push((offset, len));
+        std::thread::sleep(self.0.delay);
+        if self.0.fail_once.lock().unwrap().remove(&offset) {
+            return Err(Error::Remote("injected failure".into()));
+        }
+        let end = offset.checked_add(len).unwrap() + u64::from(self.0.overlong);
+        let r = usize::try_from(offset).unwrap()..usize::try_from(end).unwrap();
+        self.0
+            .data
+            .get(r)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| Error::Remote("out of range".into()))
+    }
+}
+
+impl Src {
+    fn new(data: Vec<u8>) -> Src {
+        Src(Arc::new(Mem {
+            data,
+            ..Default::default()
+        }))
+    }
+
+    fn take_log(&self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut *self.0.log.lock().unwrap())
+    }
+}
+
+type Model = BTreeMap<String, Vec<u8>>;
+
+fn model() -> Model {
+    let mut m = Model::new();
+    for i in 0..60u32 {
+        let dir = ["", "a/", "a/b/", "c/", "日本/"][i as usize % 5];
+        // Every 7th file is empty, so some blocks hold an empty file.
+        let len = if i % 7 == 0 {
+            0
+        } else {
+            (i * 13 % 90) as usize + 1
+        };
+        let data = (0..len).map(|j| (i as usize * 31 + j) as u8).collect();
+        m.insert(format!("{dir}f{i:02}"), data);
+    }
+    m
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    bytes: Vec<u8>,
+    local: Archive,
+    model: Model,
+    header: Header,
+    /// `(first key, offset, length)` of every index block.
+    blocks: Vec<(String, u64, u64)>,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.corfs");
+    let model = model();
+    let opts = WriteOptions {
+        block_size: 64,
+        ..Default::default()
+    };
+    let mut w = ArchiveWriter::create(&path, opts).unwrap();
+    for (p, d) in &model {
+        w.add(p, &mut d.as_slice()).unwrap();
+    }
+    w.finish().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let header = Header::parse(&bytes).unwrap();
+    let r = &header.root;
+    let root = Table::parse(&bytes[r.offset as usize..(r.offset + r.length) as usize]).unwrap();
+    let mut blocks = Vec::new();
+    let mut c = root.cursor(0).unwrap();
+    while let Some((k, e)) = c.next().unwrap() {
+        blocks.push((String::from_utf8(k.to_vec()).unwrap(), e.offset, e.length));
+    }
+    assert!(blocks.len() >= 10, "want many small blocks");
+    Fixture {
+        local: Archive::open(&path).unwrap(),
+        _tmp: tmp,
+        bytes,
+        model,
+        header,
+        blocks,
+    }
+}
+
+impl Fixture {
+    fn block_of(&self, path: &str) -> usize {
+        self.blocks
+            .iter()
+            .rposition(|(k, ..)| k.as_str() <= path)
+            .unwrap()
+    }
+
+    fn block_requests(&self, log: &[(u64, u64)], b: usize) -> usize {
+        let (_, o, l) = self.blocks[b];
+        log.iter().filter(|&&r| r == (o, l)).count()
+    }
+
+    fn dirs(&self) -> BTreeSet<String> {
+        let mut d = BTreeSet::from([String::new()]);
+        for p in self.model.keys() {
+            let mut at = 0;
+            while let Some(i) = p[at..].find('/') {
+                d.insert(p[..at + i].to_owned());
+                at += i + 1;
+            }
+        }
+        d
+    }
+}
+
+fn open(src: &Src) -> RemoteArchive {
+    RemoteArchive::open(src.clone(), RemoteOptions::default()).unwrap()
+}
+
+#[test]
+fn agrees_with_local_archive() {
+    let f = fixture();
+    let src = Src::new(f.bytes.clone());
+    let a = open(&src);
+    assert_eq!(a.file_count(), f.model.len() as u64);
+    assert_eq!(a.block_count(), f.blocks.len());
+    for (p, d) in &f.model {
+        assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
+        assert_eq!(a.metadata(p).unwrap(), f.local.metadata(p).unwrap(), "{p}");
+        let mut file = a.open_file(p).unwrap().unwrap();
+        assert_eq!(file.len(), d.len() as u64);
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!(&got, d, "{p}");
+    }
+    for d in f.dirs() {
+        assert_eq!(a.metadata(&d).unwrap(), Some(Metadata::Dir), "{d}");
+        assert_eq!(
+            a.read_dir(&d).unwrap(),
+            f.local.read_dir(&d).unwrap(),
+            "{d}"
+        );
+    }
+    for p in ["", "zz", "a/b/c", "a/f0", "f", "日", "a/b/f01/x", "0", "~"] {
+        assert_eq!(
+            a.get(p).unwrap().is_some(),
+            f.local.get(p).unwrap().is_some()
+        );
+        assert_eq!(a.metadata(p).unwrap(), f.local.metadata(p).unwrap(), "{p}");
+        if !p.is_empty() {
+            assert_eq!(a.read_dir(p).unwrap(), f.local.read_dir(p).unwrap(), "{p}");
+        }
+    }
+    assert!(a.open_file("missing").unwrap().is_none());
+    assert!(a.read_dir("/bad").is_err());
+}
+
+#[test]
+fn remote_file_read_seek() {
+    let f = fixture();
+    let a = open(&Src::new(f.bytes.clone()));
+    let (p, d) = f.model.iter().max_by_key(|(_, d)| d.len()).unwrap();
+    let mut file = a.open_file(p).unwrap().unwrap();
+    let n = d.len() as u64;
+    assert_eq!(file.seek(SeekFrom::End(-3)).unwrap(), n - 3);
+    let mut buf = [0u8; 10];
+    assert_eq!(file.read(&mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], &d[d.len() - 3..]);
+    assert_eq!(file.read(&mut buf).unwrap(), 0);
+    file.seek(SeekFrom::Start(2)).unwrap();
+    file.seek(SeekFrom::Current(3)).unwrap();
+    file.read_exact(&mut buf[..4]).unwrap();
+    assert_eq!(&buf[..4], &d[5..9]);
+    assert!(file.seek(SeekFrom::Current(-100)).is_err());
+    file.seek(SeekFrom::Start(n + 10)).unwrap();
+    assert_eq!(file.read(&mut buf).unwrap(), 0);
+    assert_eq!(file.read_at(1, &mut buf).unwrap(), 10);
+    assert_eq!(&buf, &d[1..11]);
+    assert_eq!(file.read_at(n - 2, &mut buf).unwrap(), 2);
+    assert_eq!(file.read_at(n, &mut buf).unwrap(), 0);
+    assert_eq!(file.read_at(u64::MAX, &mut buf).unwrap(), 0);
+}
+
+#[test]
+fn request_counts() {
+    let f = fixture();
+    let src = Src::new(f.bytes.clone());
+    let a = open(&src);
+    let r = f.header.root;
+    assert_eq!(src.take_log(), vec![(0, 64), (r.offset, r.length)]);
+
+    // Pick a non-empty file and an empty file in different blocks.
+    let (file, _) = f.model.iter().find(|(_, d)| !d.is_empty()).unwrap();
+    let fb = f.block_of(file);
+    let (empty, _) = f
+        .model
+        .iter()
+        .find(|(p, d)| d.is_empty() && f.block_of(p) != fb)
+        .unwrap();
+
+    a.get(file).unwrap().unwrap();
+    let log = src.take_log();
+    assert_eq!(log.len(), 2, "cold file: block + data");
+    assert_eq!(f.block_requests(&log, fb), 1);
+    a.get(file).unwrap().unwrap();
+    assert_eq!(src.take_log().len(), 1, "warm file: data only");
+    a.open_file(file).unwrap().unwrap();
+    assert_eq!(src.take_log().len(), 0, "open_file of a warm file");
+
+    assert_eq!(a.get(empty).unwrap(), Some(vec![]));
+    assert_eq!(src.take_log().len(), 1, "cold empty file: block only");
+    assert_eq!(a.get(empty).unwrap(), Some(vec![]));
+    assert_eq!(src.take_log().len(), 0, "warm empty file: nothing");
+
+    // Missing path: one block at most.
+    assert!(a.get("a/b/zzz").unwrap().is_none());
+    assert!(src.take_log().len() <= 1);
+
+    let fresh = open(&src);
+    src.take_log();
+    for d in ["a", "a/b", "c", "日本"] {
+        assert_eq!(fresh.metadata(d).unwrap(), Some(Metadata::Dir));
+        assert!(
+            src.take_log().len() <= 1,
+            "metadata of a directory: at most one block"
+        );
+    }
+
+    let fresh = open(&src);
+    src.take_log();
+    let first = fresh.read_dir("").unwrap();
+    assert!(!src.take_log().is_empty());
+    assert_eq!(fresh.read_dir("").unwrap(), first);
+    assert_eq!(
+        src.take_log(),
+        vec![],
+        "repeated read_dir is served from the cache"
+    );
+}
+
+#[test]
+fn cache_is_bounded_lru() {
+    let f = fixture();
+    let src = Src::new(f.bytes.clone());
+    // The two largest blocks exactly fill the cache; any third one forces an eviction.
+    let mut by_len: Vec<usize> = (0..f.blocks.len()).collect();
+    by_len.sort_by_key(|&b| std::cmp::Reverse(f.blocks[b].2));
+    let (x, y, z) = (by_len[0], by_len[1], by_len[2]);
+    let cap = (f.blocks[x].2 + f.blocks[y].2) as usize;
+    let a = RemoteArchive::open(
+        src.clone(),
+        RemoteOptions {
+            block_cache_bytes: cap,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // `metadata` of a block's first key touches just that block (no data request).
+    let touch = |b: usize| {
+        src.take_log();
+        a.metadata(&f.blocks[b].0).unwrap().unwrap();
+        f.block_requests(&src.take_log(), b)
+    };
+    assert_eq!(touch(x), 1);
+    assert_eq!(touch(y), 1);
+    assert_eq!(touch(x), 0);
+    assert_eq!(touch(z), 1); // evicts y, the least recently used
+    assert_eq!(touch(x), 0);
+    assert_eq!(touch(z), 0);
+    assert_eq!(touch(y), 1); // evicts x (z was used after x)
+    assert_eq!(touch(z), 0);
+    assert_eq!(touch(x), 1);
+
+    // A zero-byte cache still works; it just fetches every time.
+    let a = RemoteArchive::open(
+        src.clone(),
+        RemoteOptions {
+            block_cache_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..3 {
+        src.take_log();
+        a.metadata(&f.blocks[x].0).unwrap().unwrap();
+        assert_eq!(f.block_requests(&src.take_log(), x), 1);
+    }
+}
+
+#[test]
+fn concurrent_cold_lookups_fetch_the_block_once() {
+    let f = fixture();
+    let src = Src(Arc::new(Mem {
+        data: f.bytes.clone(),
+        delay: Duration::from_millis(30),
+        ..Default::default()
+    }));
+    let a = open(&src);
+    src.take_log();
+    // The block with the most files, all looked up at once.
+    let b = (0..f.blocks.len())
+        .max_by_key(|&b| f.model.keys().filter(|p| f.block_of(p) == b).count())
+        .unwrap();
+    let paths: Vec<String> = f
+        .model
+        .keys()
+        .filter(|p| f.block_of(p) == b)
+        .cloned()
+        .collect();
+    assert!(paths.len() >= 2);
+    let n = 8;
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|i| {
+            let (a, barrier) = (a.clone(), barrier.clone());
+            let p = paths[i % paths.len()].clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                a.get(&p).unwrap().unwrap()
+            })
+        })
+        .collect();
+    for (i, h) in handles.into_iter().enumerate() {
+        assert_eq!(h.join().unwrap(), f.model[&paths[i % paths.len()]]);
+    }
+    assert_eq!(f.block_requests(&src.take_log(), b), 1);
+}
+
+#[test]
+fn failed_block_fetch_is_retried_not_cached() {
+    let f = fixture();
+    let src = Src::new(f.bytes.clone());
+    let a = open(&src);
+    let (p, d) = f.model.iter().find(|(_, d)| !d.is_empty()).unwrap();
+    let b = f.block_of(p);
+    src.take_log();
+    src.0.fail_once.lock().unwrap().insert(f.blocks[b].1);
+    assert!(matches!(a.get(p), Err(Error::Remote(_))));
+    assert_eq!(f.block_requests(&src.take_log(), b), 1);
+    assert_eq!(a.get(p).unwrap().as_ref(), Some(d));
+    assert_eq!(f.block_requests(&src.take_log(), b), 1, "fetched again");
+    assert_eq!(a.get(p).unwrap().as_ref(), Some(d));
+    assert_eq!(f.block_requests(&src.take_log(), b), 0, "now cached");
+}
+
+#[test]
+fn waiters_of_a_failed_fetch_do_not_hang() {
+    let f = fixture();
+    let src = Src(Arc::new(Mem {
+        data: f.bytes.clone(),
+        delay: Duration::from_millis(30),
+        ..Default::default()
+    }));
+    let a = open(&src);
+    let (p, d) = f.model.iter().find(|(_, d)| !d.is_empty()).unwrap();
+    src.0
+        .fail_once
+        .lock()
+        .unwrap()
+        .insert(f.blocks[f.block_of(p)].1);
+    let n = 6;
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|_| {
+            let (a, barrier, p) = (a.clone(), barrier.clone(), p.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                a.get(&p)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    // Exactly one load failed; the waiters retried it themselves.
+    assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+    for r in results.into_iter().flatten() {
+        assert_eq!(r.as_ref(), Some(d));
+    }
+}
+
+#[test]
+fn root_size_limit_and_contract_violations() {
+    let f = fixture();
+    let src = Src::new(f.bytes.clone());
+    let opts = RemoteOptions {
+        max_root_bytes: f.header.root.length - 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        RemoteArchive::open(src.clone(), opts),
+        Err(Error::Remote(_))
+    ));
+    assert_eq!(src.take_log(), vec![(0, 64)], "the root is not fetched");
+
+    let liar = Src(Arc::new(Mem {
+        data: f.bytes.clone(),
+        overlong: true,
+        ..Default::default()
+    }));
+    assert!(matches!(
+        RemoteArchive::open(liar, RemoteOptions::default()),
+        Err(Error::Remote(_))
+    ));
+
+    // Truncated object: the header promises more than exists.
+    let short = Src::new(f.bytes[..f.bytes.len() - 1].to_vec());
+    assert!(RemoteArchive::open(short, RemoteOptions::default()).is_err());
+    assert!(RemoteArchive::open(Src::new(vec![0; 10]), RemoteOptions::default()).is_err());
+}
+
+/// Flips every single byte of the served archive in turn: each operation must
+/// return an error or the correct answer, never panic, and `get` never wrong data.
+#[test]
+fn single_byte_corruption_is_never_silent() {
+    let f = fixture();
+    let dirs = f.dirs();
+    let expected_dirs: BTreeMap<&String, _> = dirs
+        .iter()
+        .map(|d| (d, f.local.read_dir(d).unwrap()))
+        .collect();
+    let mut detected = 0;
+    for i in 0..f.bytes.len() {
+        let mut bytes = f.bytes.clone();
+        bytes[i] ^= 0xA5;
+        let Ok(a) = RemoteArchive::open(Src::new(bytes), RemoteOptions::default()) else {
+            detected += 1;
+            continue;
+        };
+        let mut seen = false;
+        for (p, d) in &f.model {
+            match a.get(p) {
+                Ok(got) => assert_eq!(got.as_ref(), Some(d), "byte {i}, {p}"),
+                Err(_) => seen = true,
+            }
+        }
+        for (d, want) in &expected_dirs {
+            match a.read_dir(d) {
+                Ok(got) => assert_eq!(&got, want, "byte {i}, dir {d}"),
+                Err(_) => seen = true,
+            }
+        }
+        detected += usize::from(seen);
+    }
+    // The standard layout has no unreferenced bytes, so every flip is noticed.
+    assert_eq!(detected, f.bytes.len());
+}
