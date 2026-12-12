@@ -1,0 +1,32 @@
+[package]
+name = "corfs-compare"
+version = "0.0.0"
+description = "Benchmark of CORFS against plain files, ZIP, SQLite and PMTiles (docs/benchmark-compare.md)"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+# rusqlite 0.44 needs 1.89 (zip and pmtiles 1.88), above the workspace's 1.85.
+rust-version = "1.89"
+
+# Not a member of the root workspace (see the root Cargo.toml): an empty table makes
+# this crate its own workspace root, with its own Cargo.lock and target dir, so the
+# compared libraries reach neither `corfs` nor its CI.
+[workspace]
+
+[dependencies]
+corfs = { path = "../../crates/corfs" }
+# Only for `crc32c`: the "get + CRC-32C" variant of a read.
+corfs-core = { path = "../../crates/corfs-core" }
+# Stored-only ZIP64, as in `corfs-benchmarks`.
+zip = { version = "8", default-features = false }
+# `bundled`: a known SQLite version rather than whatever the system has.
+# `blob`: incremental BLOB I/O (`sqlite3_blob_open`). The default `cache` is not needed
+# (statements are kept by hand) and the default wasm feature does nothing here.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "blob"] }
+# `write` for the writer and `iter` for `entries()`; neither pulls in tokio. The
+# default `file-async-tokio` and the `mmap-async-tokio` backend would, so the reader
+# is used through its synchronous API only.
+pmtiles = { version = "0.28", default-features = false, features = ["write", "iter"] }
+# The mmap configuration of PMTiles: a mapped file handed to the reader as `Bytes`.
+bytes = "1.10"
+memmap2 = "0.9"
