@@ -14,8 +14,9 @@
 - GDAL VSI プラグイン（`bindings/gdal/`）: 段階 1〜3 完了。CI は Linux（GDAL 3.4 / 3.13）・macOS（arm64 / x86_64）・Windows で成功。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
   CI は無い（ローカルでのテストと実アプリの自己診断のみ）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
-- 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 の手順 1〜4 完了
-  （SQLite・PMTiles・ZIP・通常ファイルとの構築、同じバイト列の確認、容量の表）。時間の計測（手順 5〜6）は未実施。Phase 2・3 は未着手。
+- 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
+  （データセット A での SQLite・PMTiles・ZIP・通常ファイルとの比較: 容量、構築、オープン、読み出し、一覧、マルチスレッド）。
+  Phase 2（大規模インデックス、キャッシュミス時の検索、部分読み出し、重複排除）と Phase 3（リモートの計数、地理的な局所性）は未着手。
 - リポジトリ: https://github.com/jumboly/corfs （公開）。作業ブランチは `dev`。`main` は初期コミットのままで、`dev` の内容は未反映。
 
 **利用者の判断・作業を待っているもの**（こちらからは進めない）
@@ -30,7 +31,6 @@
 
 **計測の積み残し**（時間の計測は、利用者に声をかけてから実施する）
 
-- 他形式との比較の Phase 1 手順 5〜6（SQLite の予備測定と本測定。コマンドは `docs/benchmark-compare.md` の再現手順）。
 - `pack_dir` の事前カウントの所要時間（順位 1 で追加）。
 - 1 億エントリー同士の `corfs diff`（順位 4 の完了条件。コマンドは 4 節）。
 - 進捗コールバックを使わない経路が遅くなっていないこと（ビューアー段階 2 のライブラリ追加）。
