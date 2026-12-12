@@ -5,6 +5,8 @@
 //! test can replace a file between requests. Directories are 404: a "dumb" server
 //! without listings, which is the common case for object stores behind plain HTTP.
 //! Every request is logged (method, path, Range, status, body bytes sent).
+//! Optionally it requires HTTP basic authentication, or redirects a path prefix
+//! (`302`), as hosting and CDNs commonly do.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -18,6 +20,8 @@ pub struct Req {
     /// Request target as sent (with any query string).
     pub path: String,
     pub range: Option<String>,
+    /// The `Authorization` header, if sent.
+    pub auth: Option<String>,
     pub status: u16,
     /// Body bytes actually written.
     pub sent: u64,
@@ -39,6 +43,10 @@ struct Shared {
     root: PathBuf,
     log: Mutex<Vec<Req>>,
     fault: Mutex<Fault>,
+    /// Expected `Authorization` header value; requests without it get `401`.
+    auth: Mutex<Option<String>>,
+    /// (from, to) path prefixes: a request under `from` is answered `302` to `to`.
+    redirect: Mutex<Option<(String, String)>>,
     stop: AtomicBool,
 }
 
@@ -55,6 +63,8 @@ impl Server {
             root: root.to_owned(),
             log: Mutex::new(Vec::new()),
             fault: Mutex::new(Fault::None),
+            auth: Mutex::new(None),
+            redirect: Mutex::new(None),
             stop: AtomicBool::new(false),
         });
         let s = Arc::clone(&shared);
@@ -89,6 +99,37 @@ impl Server {
     pub fn set_fault(&self, f: Fault) {
         *self.shared.fault.lock().unwrap() = f;
     }
+
+    /// Requires HTTP basic authentication with these credentials from now on.
+    pub fn require_basic_auth(&self, user: &str, password: &str) {
+        let token = base64(format!("{user}:{password}").as_bytes());
+        *self.shared.auth.lock().unwrap() = Some(format!("Basic {token}"));
+    }
+
+    /// Answers requests whose path starts with `from` with `302 Found` to the same path
+    /// with `from` replaced by `to` (query string kept).
+    pub fn redirect(&self, from: &str, to: &str) {
+        *self.shared.redirect.lock().unwrap() = Some((from.into(), to.into()));
+    }
+}
+
+/// RFC 4648 base64 with padding (for the basic-auth header).
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 impl Drop for Server {
@@ -119,6 +160,7 @@ fn serve(s: &Shared, conn: TcpStream) -> std::io::Result<()> {
         };
         let (method, target) = (method.to_owned(), target.to_owned());
         let mut range = None;
+        let mut auth = None;
         let mut close = false;
         loop {
             let mut h = String::new();
@@ -133,17 +175,39 @@ fn serve(s: &Shared, conn: TcpStream) -> std::io::Result<()> {
                 let v = v.trim();
                 if k.eq_ignore_ascii_case("range") {
                     range = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    auth = Some(v.to_owned());
                 } else if k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close") {
                     close = true;
                 }
             }
         }
         let fault = *s.fault.lock().unwrap();
-        let (status, sent, keep) = respond(s, &mut out, &method, &target, range.as_deref(), fault)?;
+        let expected = s.auth.lock().unwrap().clone();
+        let redirect = s.redirect.lock().unwrap().clone();
+        let (status, sent, keep) = if expected.is_some() && auth != expected {
+            write!(
+                out,
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"corfs\"\r\nContent-Length: 0\r\n\r\n"
+            )?;
+            (401, 0, true)
+        } else if let Some(to) = redirect
+            .as_ref()
+            .and_then(|(from, to)| Some(format!("{to}{}", target.strip_prefix(from.as_str())?)))
+        {
+            write!(
+                out,
+                "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
+            )?;
+            (302, 0, true)
+        } else {
+            respond(s, &mut out, &method, &target, range.as_deref(), fault)?
+        };
         s.log.lock().unwrap().push(Req {
             method,
             path: target,
             range,
+            auth,
             status,
             sent,
         });

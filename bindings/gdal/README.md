@@ -15,28 +15,92 @@ gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/tile_001.tif
 
 ## 状態
 
-- 段階 1（ローカルのアーカイブ）と段階 2（別の GDAL 仮想ファイルシステムの上にあるアーカイブ）。読み取り専用。
-- 検証した環境は **macOS aarch64 + GDAL 3.12.3（Homebrew）のみ**。リモートは **ローカルの HTTP テストサーバーと `/vsimem/` でのみ** 確かめた
-  （実際の S3 / Azure / GCS、プロキシ、認証付きの HTTP は未検証）。
-- 対応する GDAL は 3.0 以上（使う C API とコールバック構造体の各フィールドが揃う版。コールバック構造体の履歴から決めた）。
-  3.12.3 以外では動かしていない。3.0 未満では登録せず、エラーを出す。
+- 段階 1（ローカルのアーカイブ）、段階 2（別の GDAL 仮想ファイルシステムの上にあるアーカイブ）、段階 3（Linux / macOS / Windows 向けのビルドと配布物）。読み取り専用。
+- **実際に動かしたのは macOS aarch64 + GDAL 3.12.3（Homebrew）だけ**。Linux・Windows・macOS x86_64 と、GDAL 3.12 以外は
+  CI（`.github/workflows/gdal-plugin.yml`）に書いたが **まだ一度も実行していない**（下の対応表）。
+- リモートは、ローカルの HTTP テストサーバー（Range・basic 認証・リダイレクト）、`/vsimem/`、S3 の **モック**（moto。HTTP と自己署名の HTTPS）で確かめた。
+  実際の AWS S3 / Azure / GCS、プロキシは未検証。
+- 対応する GDAL は 3.0 以上（使う C API とコールバック構造体の各フィールドが揃う版。コールバック構造体の履歴から決め、その表を単体テストにした）。
+  3.0 未満では登録せず、エラーを出す。
+
+### 対応表
+
+| OS / 配布物 | GDAL | 状態 |
+|---|---|---|
+| macOS arm64（`gdal_corfs.dylib`、arm64 のみの配布物） | Homebrew 3.12.3 | **この開発機でテスト済み**（`cargo test` 全件、配布物を展開して `ogrinfo`） |
+| macOS universal（arm64 + x86_64）の配布物 | Homebrew（CI 時点の版） | CI のみ・未実行（ここでは x86_64 の target が無く作っていない） |
+| macOS x86_64（universal の x86_64 側） | conda-forge（`macos-15-intel`） | CI のみ・未実行 |
+| Linux x86_64（`gdal_corfs.so`、glibc 2.35 以上） | Ubuntu 22.04 の apt（3.4） | CI のみ・未実行 |
+| Linux x86_64 | conda-forge（最新） | CI のみ・未実行 |
+| Linux aarch64 | — | 配布物なし（`cargo check` が通ることだけ確認） |
+| Windows x86_64（`gdal_corfs.dll`） | conda-forge（最新） | CI のみ・未実行（ここでは `cargo check` / `clippy` まで） |
+| Windows x86_64 | OSGeo4W / QGIS の GDAL | 未検証（CI でも試していない） |
+| QGIS（各 OS） | 同梱の GDAL | 未検証 |
+| Python osgeo / rasterio / fiona / pyogrio | 各自の GDAL | 未検証（libgdal を `RTLD_LOCAL` で読んだ状態はテスト済み: `tests/local_load.rs`） |
+
+## GDAL の見つけ方
+
+プラグインは GDAL 本体をリンクしない。読み込まれたプロセス（gdalinfo、QGIS、Python …）に既にある GDAL の関数を、
+登録時に実行時に探して使う（`src/ffi.rs`）。どの OS でも 1 つのバイナリが、どの配布元の GDAL 3.0 以上とも組み合わせられるようにするため。
+
+- **Windows**: DLL は未解決のシンボルを持てない。インポートライブラリにリンクすると DLL 名に縛られるが、GDAL の DLL 名は配布元で違う
+  （OSGeo4W と QGIS のインストーラーは `bin\gdal313.dll` のように版付き、conda-forge・vcpkg・GISInternals は `gdal.dll`、
+  rasterio などの wheel は `gdal-<ハッシュ>.dll`）。そこで読み込み済みのモジュールを列挙し（`K32EnumProcessModules`）、
+  `GDALVersionInfo` を公開している最初のものから `GetProcAddress` で関数を得る。GDAL 自身のドライバープラグインは配布元ごとにビルドされ
+  その DLL にリンクしているが、配布元の外で作る本プラグインではそれができない。
+- **Linux / macOS**: まずプロセスの大域スコープ（`dlsym(RTLD_DEFAULT)`）、無ければ読み込み済みの全イメージ（`dl_iterate_phdr` /
+  `_dyld_get_image_name` を `RTLD_NOLOAD` で開き直す）から探す。段階 2 まではリンク時の未解決シンボル（macOS の `-undefined dynamic_lookup`）で
+  済ませていたが、libgdal が `RTLD_LOCAL` で読まれていると（Python の `ctypes`、Python 拡張モジュールの依存として読まれた libgdal）
+  シンボルが見えず、**macOS + GDAL 3.12.3 でプロセスが SIGSEGV で落ちた**（実測）。今の方式では読める（`tests/local_load.rs`）。
+  GDAL は Unix でプラグインを `dlopen(RTLD_LAZY)` で開くので、Linux でも同じ状況では最初の呼び出しで落ちていたはず。
+- GDAL の関数は C の呼び出し規約。`CPL_STDCALL` の付く関数（`GDALVersionInfo` など）は MSVC では `__stdcall` だが、
+  x86_64 / arm64 では C と同じなので区別しない。32 ビット Windows はビルドを拒否する。
+- **1 つのプロセスに別々の libgdal が複数あるとき**（例: Python で `osgeo` と rasterio の wheel を両方 import）は、最初に見つかったものを使う。
+  それがプラグインを読み込んだ GDAL とは限らない。プラグインの登録はプロセスで 1 回なので、2 つ目の GDAL には `/vsicorfs/` が登録されない。
+  呼び出し元の GDAL を移植性のある方法で特定する手段は無い。
 
 ## ビルドと導入
 
-GDAL 本体はリンクしない。読み込んだ側のプロセス（gdalinfo、QGIS など）にある libgdal のシンボルを実行時に使う。
+### 配布物を作る
 
 ```shell
 cd bindings/gdal
-cargo build --release
-mkdir -p ~/gdal-plugins
-cp target/release/libcorfs_gdal.dylib ~/gdal-plugins/gdal_corfs.dylib   # Linux: libcorfs_gdal.so → gdal_corfs.so
-export GDAL_DRIVER_PATH=~/gdal-plugins
+./package.sh                                          # このマシン向け → dist/corfs-gdal-<版>-<os>-<arch>.tar.gz
+./package.sh aarch64-apple-darwin x86_64-apple-darwin # macOS universal（lipo で結合し ad-hoc 署名）
 ```
 
-GDAL は `GDAL_DRIVER_PATH` の各ディレクトリ（その下に `3.12` のような版のディレクトリがあればそちら）から、
-名前が `gdal_` で始まり拡張子が `so` / `dylib` / `dll` のファイルを読み込み、`GDALRegister_<残りの名前>` を呼ぶ（3.12.3 で確認）。
-したがってファイル名は `gdal_corfs.<拡張子>` でなければならない（`libcorfs_gdal.dylib` のままでは読まれない）。
+中身は `gdal_corfs.<so|dylib|dll>`（GDAL が探す名前に変えたもの）、`INSTALL.txt`、`THIRD-PARTY.txt`（静的に組み込まれた crate とライセンス）。
+Windows では Git Bash から実行し、`.zip` を作る。リポジトリに `LICENSE*` ファイルがまだ無いため、ライセンス文は同梱されない（警告を出す）。
+
+- macOS: 依存は `/usr/lib/libSystem.B.dylib` と `/usr/lib/libiconv.2.dylib`（Rust の標準ライブラリが使う）だけで、libgdal を参照しない（`otool -L`）。
+  `MACOSX_DEPLOYMENT_TARGET=11.0` を明示（Apple silicon の最初の macOS）。最低 macOS 11。
+  QGIS 4 の macOS 版は universal（arm64 + x86_64）、LTR は arm64 のみのビルドなので、両方を含む universal で配る。
+- Linux: `ubuntu-22.04` でビルドするので **glibc 2.35 以上**が必要（CI で最新のシンボル版を表示する）。manylinux のような古い glibc 向けのビルドはしない。
+  GDAL への依存は無い（`readelf -d` の NEEDED は C ライブラリ類のみのはず。CI で表示）。
+- Windows: GDAL の DLL 名に依存しない。Rust の既定どおり `VCRUNTIME140.dll` と UCRT を使う（QGIS・conda には含まれる）。
+
+### 置き場所と `GDAL_DRIVER_PATH`
+
+GDAL は `GDAL_DRIVER_PATH` の各ディレクトリ（区切りは Unix が `:`、Windows が `;`。その下に `3.12` のような版のディレクトリがあればそちら）から、
+名前が `gdal_` で始まり拡張子が `so` / `dylib` / `dll` のファイルを読み込み、`GDALRegister_<残りの名前>` を呼ぶ（3.12.3 で確認。GDAL の
+`gdaldrivermanager.cpp` も同じ）。したがってファイル名は `gdal_corfs.<拡張子>` でなければならない。
 読み込まれたかは `CPL_DEBUG=ON gdalinfo --version` の `Auto register …gdal_corfs… using GDALRegister_corfs` で確認できる。
+未設定のときの既定は GDAL のビルド時のディレクトリ（`<prefix>/lib/gdalplugins`）。そこに置いてもよいが、パッケージ管理の領域なので `GDAL_DRIVER_PATH` を勧める。
+
+- **コマンドラインツール**（Linux / macOS）: `export GDAL_DRIVER_PATH=~/gdal-plugins`。
+- **conda**: 環境の有効化スクリプトが `GDAL_DRIVER_PATH` を `$CONDA_PREFIX/lib/gdalplugins`（Windows は `%CONDA_PREFIX%\Library\lib\gdalplugins`）に設定する。
+  そこに置くか、有効化の後で自分のディレクトリを足す。
+- **OSGeo4W（Windows）**: `etc\ini\gdal.bat` が `GDAL_DRIVER_PATH=%OSGEO4W_ROOT%\apps\gdal\lib\gdalplugins` を設定する。そこへ置くのが簡単（未検証）。
+- **QGIS（未検証）**: QGIS は利用者が設定した `GDAL_DRIVER_PATH` を尊重する。「設定 → オプション → システム → 環境」で
+  `GDAL_DRIVER_PATH` を追加し、QGIS を再起動する（GDAL のドライバー登録は初めて GDAL を使うときなので、この設定の後になる）。
+  Windows の QGIS は OSGeo4W 製なので上の `apps\gdal\lib\gdalplugins` に置く方法もある。
+  macOS の QGIS 4 は hardened runtime で署名され、`com.apple.security.cs.disable-library-validation` を持つので（qgis/qgis-notarize の entitlements）、
+  ad-hoc 署名の本プラグインを読み込めるはず。ブラウザで落とした場合は隔離属性を外す（`xattr -d com.apple.quarantine gdal_corfs.dylib`）。
+  ターミナルから起動した QGIS は、シェルの `GDAL_DRIVER_PATH` も引き継ぐ。
+- **Python（未検証）**: `import` の前に `os.environ["GDAL_DRIVER_PATH"]` を設定するか、`gdal.SetConfigOption("GDAL_DRIVER_PATH", …)` の後に
+  `gdal.AllRegister()` を呼ぶ。**rasterio / fiona / pyogrio の wheel は自前の libgdal（`libgdal-<ハッシュ>.so`、`gdal-<ハッシュ>.dll` などに改名）を同梱**しており、
+  その GDAL もプラグインを探すが、同じプロセスに別の libgdal（osgeo など）もあると上の「複数あるとき」の制約に当たる。
+- 未署名である: macOS は隔離属性、Windows はダウンロードした DLL の「ブロックの解除」（`Unblock-File`）が要ることがある（`INSTALL.txt`）。
 
 自前のアプリケーションに組み込む場合は、ライブラリを読み込んで `corfs_gdal_register()`（成功で 0）を呼ぶ。何度呼んでもよい。
 
@@ -56,7 +120,10 @@ GDAL は `GDAL_DRIVER_PATH` の各ディレクトリ（その下に `3.12` の�
 - 逆向きの入れ子も GDAL の側でそのまま使える: アーカイブ内の ZIP を `/vsizip//vsicorfs/a.corfs/x.zip/inner.shp` で開ける
   （HTTP 上のアーカイブでも確認した）。
 - `pack --ignore-case` で作ったアーカイブは、どの表記でも開ける（一覧は格納時の表記）。
-- `\` は区切りとして扱わない。
+- `\` は区切りとして扱わない（アーカイブ内の名前に `\` を含められるため）。
+- **Windows のパス**: `/` で区切って書く。`/vsicorfs/C:/data/a.corfs/dir/x.shp`、`{}` を使うなら `/vsicorfs/{C:/data/archive}/dir/x.shp`。
+  `.corfs` で終わる要素までがアーカイブなので、アーカイブ部分だけなら `\` でも通る（`/vsicorfs/C:\data\a.corfs/dir/x.shp`、`/vsicorfs/{C:\data\archive}/dir/x.shp`）が、
+  アーカイブ内のパスは必ず `/`。GDAL が付随ファイルの名前を作るときは `/vsi` のパスに `/` を使うので、`.shx` / `.dbf` も見つかる（GDAL の `CPLFormFilename` による。Windows では未確認）。
 
 ## 制約
 
@@ -87,8 +154,25 @@ ogrinfo  /vsicorfs//vsicurl/https://example.com/data/dataset.corfs/map/osaka    
 AWS_REGION=ap-northeast-1 gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/tile_001.tif
 ```
 
-**実際の S3 / Azure / GCS では試していない。** 確かめたのはローカルの HTTP テストサーバー（`tests/common/http.rs`）上の `/vsicurl/` と、`/vsimem/` だけ。
-`/vsis3/` などは GDAL が `VSIFOpenL` / `VSIFReadL` の下で処理するので同じ経路を通るはずだが、未確認である。
+**実際の S3 / Azure / GCS では試していない。** 確かめたのは、ローカルの HTTP テストサーバー（`tests/common/http.rs`）上の `/vsicurl/`、`/vsimem/`、
+そしてローカルの **S3 モック**（moto 5.2.7 の `moto_server`、`tests/s3.rs`）上の `/vsis3/` である。
+
+### S3 モック・認証・リダイレクト（実測、GDAL 3.12.3）
+
+- **`/vsis3/`（モック）**: `AWS_S3_ENDPOINT=127.0.0.1:<port>`、`AWS_HTTPS=NO`、`AWS_VIRTUAL_HOSTING=FALSE`、ダミーの鍵、空の `AWS_CONFIG_FILE` /
+  `AWS_SHARED_CREDENTIALS_FILE`。`ogrinfo -al`（Shapefile）と `gdalinfo -checksum`（COG）の出力は平置きのオブジェクトと一致した。
+  これで GDAL の S3 の経路（署名付き要求、S3 の一覧 API、エラー応答）の上でプラグインが動くことは確かめたが、**モックであって AWS ではない**。
+  moto は署名を検証しない（誤った鍵でも通る）一方、署名の無い要求は `403` で拒む。したがって「署名して送っている」ことは分かるが「署名が正しい」ことは分からない。
+  - 要求数（コールドなプロセス 1 回ずつ。moto のアクセスログから）: `ogrinfo -al` 平置き 6 / CORFS 5、`gdalinfo -checksum`（1000×700 の COG）平置き 7 / CORFS 9。
+    S3 では GDAL が一覧 API（`GET /bucket/?delimiter=/&prefix=…`）で付随ファイルの有無を 1 回で知るので、素の HTTP サーバーのときのような
+    「付随ファイルを 1 つずつ HEAD」は起きず、CORFS の要求数の利点はほぼ無い（先頭と索引の読み取りの分、COG では多い）。
+  - 署名なし（`AWS_NO_SIGN_REQUEST=YES`）→ `cannot stat archive /vsis3/…: HTTP response code: 403`（「無い」ではなく状態コードを伝える）。存在しないキー → `No such file or directory`。
+- **HTTPS・自己署名の証明書**（moto の `-s`）: 既定では `CURL error: SSL certificate problem: self signed certificate` で失敗し、
+  `GDAL_HTTP_UNSAFESSL=YES` で読める（`gdalinfo -checksum` が平置きと一致）。
+- **HTTP basic 認証**（テストサーバーが `401` を返す）: 認証情報なし・誤りは `HTTP response code: 401` で失敗。`GDAL_HTTP_USERPWD=user:pass` で読め、
+  出力は認証なしのときと一致。curl は最初から認証ヘッダーを付けて送るので要求数は増えない（`ogrinfo -al` で 18）。
+- **リダイレクト**（`/moved/a.corfs` → `302` → `/a.corfs`）: 読め、出力は一致。ただし GDAL の `/vsicurl/` は通常の HTTP のリダイレクト先を覚えないので、
+  **すべての要求が 302 を経由し、要求数が倍**になった（`ogrinfo -al` で 18 → 36、うち 302 が 18）。リダイレクトを挟む配信では、最終 URL を直接指定する方がよい。
 
 ### 読み方と、その理由（実測）
 
@@ -182,10 +266,11 @@ AWS_REGION=ap-northeast-1 gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/til
 
 ## 未実装
 
-- 実際の S3 / Azure / GCS、認証付き HTTP、プロキシ経由での確認。
-- Windows（`gdal.dll` のインポートライブラリが要る）。Linux はビルド手順だけ用意し、未検証。
-- QGIS、Python（osgeo / rasterio / fiona）からの利用は未検証。
-- 配布物（段階 3）。
+- 実際の S3 / Azure / GCS、プロキシ経由での確認。
+- Linux・Windows・macOS x86_64 での実行（CI に書いたが未実行。上の対応表）。OSGeo4W の GDAL との組み合わせ。
+- QGIS、Python（osgeo / rasterio / fiona / pyogrio）からの利用。
+- 配布物の公開（GitHub Releases。利用者の指示で行う）。その前に、リポジトリにライセンス文（`LICENSE-*`）を置き、配布物に含める必要がある
+  （組み込まれる crate はすべて Apache-2.0 を選べるので、Apache-2.0 の全文で足りる見込み）。macOS の署名・公証は保留（隔離属性を外す手順で回避）。
 
 ## テスト
 
@@ -194,9 +279,23 @@ cd bindings/gdal
 cargo test
 ```
 
-パス解析とレジストリの単体テストは GDAL 無しで動く。`tests/cli.rs`（GDAL のコマンドを実行）と `tests/api.rs`（libgdal を `dlopen` して C API を直接呼ぶ）は
-GDAL（`gdalinfo`、`gdal-config` など）が必要で、`gdalinfo` が見つからなければ `SKIPPED …` と表示して何もしない。
+パス解析・レジストリ・コールバック構造体の版ごとのフィールド（GDAL 3.0 / 3.2 / 3.7 / 3.10 / 3.12 のヘッダーの履歴との照合）の単体テストは GDAL 無しで動く。
+`tests/cli.rs`（GDAL のコマンドを実行）、`tests/api.rs`（libgdal を読み込んで C API を直接呼ぶ）、`tests/local_load.rs`（libgdal を `RTLD_LOCAL` で読む。Unix のみ）は
+GDAL が必要で、`gdalinfo` が見つからなければ `SKIPPED …` と表示して何もしない。**`CORFS_GDAL_REQUIRE=1` なら飛ばさずに失敗する**（CI で設定）。
+libgdal の場所は `CORFS_GDAL_LIB` で指定できる（無ければ `gdal-config --prefix` の `lib/`、それも無ければ動的ローダーの探索。Windows は `gdalinfo.exe` の隣の `gdal*.dll`）。
 `tests/remote.rs` と `tests/api.rs` の HTTP を使うテストは、`tests/common/http.rs` のテスト用 HTTP サーバー（127.0.0.1 のみ。外部ネットワークは使わない）を立てる。
 GDAL が curl 無しでビルドされていれば（`gdalinfo --build` に `CURL_ENABLED=YES` が無ければ）`SKIPPED …` と表示して飛ばす。
-`cargo test --test remote -- --nocapture` で上のリクエスト数の表を表示し、`CORFS_TEST_LOG=1` を付けると各リクエストも表示する。
+`tests/s3.rs` は `moto_server`（`pip install "moto[server]"`）を `CORFS_MOTO_SERVER` か PATH から探し、無ければ `SKIPPED …`（`CORFS_GDAL_REQUIRE` に関係なく。
+`CORFS_MOTO_SERVER` を指定したときは必須）。アップロードに `curl` コマンドを使う。
+GDAL 3.11 より前（`gdal` コマンドが無い）では、`gdal vsi list` / `gdal vsi copy` を使う確認だけを `NOTE …` と表示して省く。
+`cargo test --test remote -- --nocapture` で上のリクエスト数の表を表示し、`CORFS_TEST_LOG=1` を付けると各リクエストも表示する（`tests/s3.rs` も同じ）。
 このクレートはルートの workspace に含めていない（GDAL の無い環境の `cargo test --workspace` を壊さないため）。
+
+### CI（`.github/workflows/gdal-plugin.yml`、未実行）
+
+`bindings/gdal/**`・`crates/**`・ワークフロー自身の変更と手動実行で動く。lint（fmt・clippy。GDAL 不要）、Linux（Ubuntu 22.04 の apt の GDAL 3.4 と、
+conda-forge の最新。前者で配布物を作り、moto を入れて S3 のテストも必須にする）、macOS（arm64 + Homebrew で universal の配布物、Intel + conda-forge）、
+Windows（conda-forge）。各ジョブで `cargo test` と `package.sh` を実行し、配布物をワークフローの成果物として上げる。公開の手順は書いていない（コメントの下書きのみ）。
+
+ここでは Windows 向けに `CARGO_FEATURE_PURE=1 cargo clippy --target x86_64-pc-windows-msvc --all-targets` まで通している
+（`CARGO_FEATURE_PURE=1` は blake3 のアセンブリ（`ml64.exe` が要る）を避けるための、確認専用の回避策。CI の Windows では不要）。

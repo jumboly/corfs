@@ -1,32 +1,34 @@
 //! Shared helpers for the tests that need an installed GDAL. They are skipped (with a
-//! message on the terminal) when `gdalinfo` is not on PATH.
+//! message on the terminal) when `gdalinfo` is not on PATH, unless
+//! `CORFS_GDAL_REQUIRE=1` (set in CI), which turns every skip into a failure.
 #![allow(dead_code)]
 
+pub mod dl;
 pub mod http;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// `true` if the GDAL command-line tools can be run. Otherwise says so on stderr,
-/// bypassing the test harness's output capture so the skip is visible.
-pub fn gdal_available(test: &str) -> bool {
-    let ok = Command::new("gdalinfo")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !ok {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED {test}: gdalinfo not found on PATH (these tests need GDAL)"
-        );
+/// Reports a skipped test on stderr (bypassing the harness's capture so it is seen)
+/// and returns `false`; panics instead with `CORFS_GDAL_REQUIRE=1`, so that a CI job
+/// whose GDAL setup broke cannot pass by skipping everything.
+pub fn skip(test: &str, why: &str) -> bool {
+    if std::env::var("CORFS_GDAL_REQUIRE").as_deref() == Ok("1") {
+        panic!("{test}: {why}; not skipped because CORFS_GDAL_REQUIRE=1");
     }
-    ok
+    let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {why}");
+    false
 }
 
-/// `true` if GDAL is installed and was built with curl (`/vsicurl/`); otherwise the
-/// skip is reported like [`gdal_available`]'s.
+/// `true` if the GDAL command-line tools can be run; else [`skip`].
+pub fn gdal_available(test: &str) -> bool {
+    gdal_version().is_some() || skip(test, "gdalinfo not found on PATH (these tests need GDAL)")
+}
+
+/// `true` if GDAL is installed and was built with curl (`/vsicurl/`); else [`skip`].
 pub fn curl_available(test: &str) -> bool {
     if !gdal_available(test) {
         return false;
@@ -35,13 +37,56 @@ pub fn curl_available(test: &str) -> bool {
         .arg("--build")
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("CURL_ENABLED=YES"));
+    ok || skip(test, "this GDAL has no /vsicurl/ (built without curl)")
+}
+
+/// `GDAL_VERSION_NUM` of the `gdalinfo` on PATH (e.g. 3120300), `None` if there is none.
+pub fn gdal_version() -> Option<i64> {
+    static V: OnceLock<Option<i64>> = OnceLock::new();
+    *V.get_or_init(|| {
+        let o = Command::new("gdalinfo").arg("--version").output().ok()?;
+        // "GDAL 3.12.3 \"Chicoutimi\", released 2025/..."
+        let text = String::from_utf8_lossy(&o.stdout);
+        let v = text.split_whitespace().nth(1)?.trim_end_matches(',');
+        let mut n = v.split('.').map(|p| p.parse::<i64>().unwrap_or(0));
+        let (a, b, c) = (n.next()?, n.next().unwrap_or(0), n.next().unwrap_or(0));
+        Some(a * 1_000_000 + b * 10_000 + c * 100)
+    })
+}
+
+/// The `gdal` command (GDAL 3.11+), used for `gdal vsi list` / `gdal vsi copy`. Older
+/// GDALs only have the classic tools; checks that need it are left out there, with a
+/// note (the listing itself is also covered in-process by `tests/api.rs`).
+pub fn has_gdal_cli(test: &str) -> bool {
+    let ok = Command::new("gdal")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
     if !ok {
         let _ = writeln!(
             std::io::stderr(),
-            "SKIPPED {test}: this GDAL has no /vsicurl/ (built without curl)"
+            "NOTE {test}: no `gdal` command (GDAL < 3.11); its checks are left out"
         );
     }
     ok
+}
+
+/// A temporary directory's path in the form GDAL is given. On Unix the real path
+/// (macOS's temp dir is behind the `/var` → `/private/var` symlink); on Windows as is,
+/// because `canonicalize` there returns a `\\?\C:\…` verbatim path.
+pub fn real_dir(p: &Path) -> PathBuf {
+    if cfg!(windows) {
+        p.to_owned()
+    } else {
+        p.canonicalize().unwrap()
+    }
+}
+
+/// Whether GDAL's output says that a path does not exist. Newer GDALs say "No such
+/// file or directory"; older ones (seen in 3.4's gdalinfo) "does not exist in the file
+/// system".
+pub fn says_missing(s: &str) -> bool {
+    s.contains("No such file") || s.contains("does not exist in the file system")
 }
 
 /// The plugin as cargo built it for this test run.
@@ -102,9 +147,17 @@ pub struct Run {
 }
 
 impl Run {
-    /// Exited normally with a non-zero code (not killed by a signal = no crash).
+    /// Exited normally with a non-zero code (not killed by a signal = no crash). On
+    /// Windows a crash is an exit code too (e.g. 0xC0000005, access violation), so those
+    /// are told apart by value: NTSTATUS error codes have the top two bits set.
     pub fn failed_cleanly(&self) -> bool {
-        matches!(self.code, Some(c) if c != 0)
+        matches!(self.code, Some(c) if c != 0 && (c as u32) < 0xC000_0000)
+    }
+
+    /// stderr then stdout: where a tool prints why it failed differs between tools and
+    /// GDAL versions (older `ogrinfo` prints "FAILURE: Unable to open …" on stdout).
+    pub fn messages(&self) -> String {
+        format!("{}{}", self.stderr, self.stdout)
     }
 }
 

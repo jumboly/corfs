@@ -4,6 +4,7 @@
 
 mod common;
 
+use common::dl;
 use common::http;
 use common::*;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -27,7 +28,8 @@ struct Gdal {
     curl_clear_cache: unsafe extern "C" fn(),
     last_error_msg: unsafe extern "C" fn() -> *const c_char,
     error_reset: unsafe extern "C" fn(),
-    ferror: unsafe extern "C" fn(*mut c_void) -> c_int,
+    /// `VSIFErrorL`, GDAL 3.10+.
+    ferror: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
 }
 
 struct Env {
@@ -48,62 +50,41 @@ fn env(test: &str) -> Option<&'static Env> {
     e.as_ref()
 }
 
-/// Symbol `name` of `h` as a function pointer of type `F`.
-///
-/// SAFETY: `F` must be a function pointer type with the symbol's real signature.
-unsafe fn sym<F: Copy>(h: *mut c_void, name: &CStr) -> F {
-    assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
-    let p = unsafe { libc::dlsym(h, name.as_ptr()) };
-    assert!(!p.is_null(), "{name:?} not found");
-    unsafe { std::mem::transmute_copy(&p) }
-}
-
 fn load() -> Env {
-    let prefix = std::process::Command::new("gdal-config")
-        .arg("--prefix")
-        .output()
-        .expect("gdal-config");
-    let prefix = String::from_utf8(prefix.stdout).unwrap();
-    let lib = Path::new(prefix.trim())
-        .join("lib")
-        .join(format!("libgdal{}", std::env::consts::DLL_SUFFIX));
+    let lib = dl::libgdal_path();
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().canonicalize().unwrap();
+    let dir = real_dir(tmp.path());
     let plugins = plugin_dir(&dir);
     // SAFETY: test-only FFI. Each symbol is looked up by name and transmuted to the
-    // signature declared in GDAL's headers; RTLD_GLOBAL makes libgdal's symbols visible
-    // to the plugin, which resolves them at load time instead of linking libgdal.
+    // signature declared in GDAL's headers. Loaded with RTLD_GLOBAL, as a program linked
+    // to libgdal has it (`tests/local_load.rs` covers RTLD_LOCAL).
     unsafe {
-        let c = CString::new(lib.to_str().unwrap()).unwrap();
-        let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
-        assert!(!h.is_null(), "dlopen {}", lib.display());
+        let h = dl::open(&lib, true);
         let set_config: unsafe extern "C" fn(*const c_char, *const c_char) =
-            sym(h, c"CPLSetConfigOption");
-        let all_register: unsafe extern "C" fn() = sym(h, c"GDALAllRegister");
+            h.sym(c"CPLSetConfigOption");
+        let all_register: unsafe extern "C" fn() = h.sym(c"GDALAllRegister");
         let p = CString::new(plugins.to_str().unwrap()).unwrap();
         set_config(c"GDAL_DRIVER_PATH".as_ptr(), p.as_ptr());
         all_register();
-        // The library GDAL just loaded; dlopen of the same path returns that instance.
+        // The library GDAL just loaded.
         let plugin = plugins.join(format!("gdal_corfs{}", std::env::consts::DLL_SUFFIX));
-        let pc = CString::new(plugin.to_str().unwrap()).unwrap();
-        let ph = libc::dlopen(pc.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
-        assert!(!ph.is_null(), "GDAL did not load the plugin");
+        let ph = dl::loaded(&plugin).expect("GDAL did not load the plugin");
         let gdal = Gdal {
-            open: sym(h, c"VSIFOpenL"),
-            read: sym(h, c"VSIFReadL"),
-            seek: sym(h, c"VSIFSeekL"),
-            tell: sym(h, c"VSIFTellL"),
-            eof: sym(h, c"VSIFEofL"),
-            close: sym(h, c"VSIFCloseL"),
-            from_mem: sym(h, c"VSIFileFromMemBuffer"),
-            open_count: sym(ph, c"corfs_gdal_archive_open_count"),
-            stat: sym(h, c"VSIStatL"),
-            read_dir: sym(h, c"VSIReadDir"),
-            csl_destroy: sym(h, c"CSLDestroy"),
-            curl_clear_cache: sym(h, c"VSICurlClearCache"),
-            last_error_msg: sym(h, c"CPLGetLastErrorMsg"),
-            error_reset: sym(h, c"CPLErrorReset"),
-            ferror: sym(h, c"VSIFErrorL"),
+            open: h.sym(c"VSIFOpenL"),
+            read: h.sym(c"VSIFReadL"),
+            seek: h.sym(c"VSIFSeekL"),
+            tell: h.sym(c"VSIFTellL"),
+            eof: h.sym(c"VSIFEofL"),
+            close: h.sym(c"VSIFCloseL"),
+            from_mem: h.sym(c"VSIFileFromMemBuffer"),
+            open_count: ph.sym(c"corfs_gdal_archive_open_count"),
+            stat: h.sym(c"VSIStatL"),
+            read_dir: h.sym(c"VSIReadDir"),
+            csl_destroy: h.sym(c"CSLDestroy"),
+            curl_clear_cache: h.sym(c"VSICurlClearCache"),
+            last_error_msg: h.sym(c"CPLGetLastErrorMsg"),
+            error_reset: h.sym(c"CPLErrorReset"),
+            ferror: h.try_sym(c"VSIFErrorL"),
         };
         // A failed request is one request (see tests/remote.rs).
         set_config(c"GDAL_HTTP_MAX_RETRY".as_ptr(), c"0".as_ptr());
@@ -357,8 +338,10 @@ fn stat(g: &Gdal, path: &str) -> Option<(bool, u64)> {
     if unsafe { (g.stat)(p.as_ptr(), &mut st) } != 0 {
         return None;
     }
+    // `as`: `st_mode`'s type differs between platforms (u16 on macOS and Windows).
+    #[allow(clippy::unnecessary_cast)]
     Some((
-        st.st_mode & libc::S_IFMT == libc::S_IFDIR,
+        st.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFDIR as u32,
         st.st_size as u64,
     ))
 }
@@ -473,10 +456,12 @@ fn repeated_opens_of_a_url_cost_no_requests() {
     let log = srv.take_log();
     eprintln!("5 opens + reads of one URL: {log:?}");
     // One HEAD (size) and one ranged GET (the first 16 KiB chunk), whatever the
-    // number of opens; besides, GDAL tries once to list the parent directory (`GET /`).
+    // number of opens; besides, GDAL may try once to list the parent directory
+    // (`GET /`; seen with 3.12).
     let heads = log.iter().filter(|r| r.method == "HEAD").count();
     let ranged = log.iter().filter(|r| r.range.is_some()).count();
-    assert_eq!((heads, ranged, log.len()), (1, 1, 3), "{log:?}");
+    assert_eq!((heads, ranged), (1, 1), "{log:?}");
+    assert!(log.len() <= 3, "{log:?}");
 }
 
 /// The eof/position script against an archive behind `/vsicurl/`.
@@ -659,7 +644,10 @@ fn truncated_transfer_during_a_read() {
         assert_eq!((g.seek)(f, 1 << 20, libc::SEEK_SET), 0);
         let n = (g.read)(b.as_mut_ptr().cast(), 1, b.len(), f);
         assert!(n < b.len(), "{n}");
-        assert_eq!((g.ferror)(f), 1);
+        match g.ferror {
+            Some(ferror) => assert_eq!(ferror(f), 1),
+            None => eprintln!("NOTE: no VSIFErrorL in this GDAL (< 3.10); error flag not checked"),
+        }
         let msg = last_error(g);
         assert!(msg.contains("remote read failed"), "{msg}");
         eprintln!("truncated transfer -> {n} bytes; {msg}");

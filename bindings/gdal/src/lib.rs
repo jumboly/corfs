@@ -21,6 +21,7 @@ use corfs::{Archive, Metadata};
 use ffi::*;
 use registry::{Registry, Stamp};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::Write as _;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -28,16 +29,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 const PREFIX: &CStr = c"/vsicorfs/";
-
-/// Oldest GDAL with everything this plugin needs: `VSIInstallPluginHandler`,
-/// `VSIAllocFilesystemPluginCallbacksStruct`, and a `read_dir` that receives the
-/// caller's limit all appeared in GDAL 3.0. Later fields (buffering 3.2, error/clear_err
-/// 3.10) are set only when present. Only 3.12.3 has actually been tested.
-const MIN_VERSION_NUM: i64 = 3_00_00_00;
-/// `GDAL_COMPUTE_VERSION(3,2,0)`: `nBufferSize` / `nCacheSize` / `sibling_files`.
-const V3_2: i64 = 3_02_00_00;
-/// `GDAL_COMPUTE_VERSION(3,10,0)`: `error` / `clear_err`.
-const V3_10: i64 = 3_10_00_00;
 
 static REGISTRY: Registry = Registry::new(registry::CAPACITY);
 static REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -66,14 +57,16 @@ pub extern "C" fn corfs_gdal_archive_open_count() -> usize {
 }
 
 fn register() -> bool {
-    // SAFETY: GDALVersionInfo returns a pointer to a NUL-terminated string owned by
-    // GDAL (thread-local buffer), valid until the next call on this thread.
-    let version = unsafe {
-        let p = GDALVersionInfo(c"VERSION_NUM".as_ptr());
-        (!p.is_null())
-            .then(|| CStr::from_ptr(p).to_str().ok()?.trim().parse::<i64>().ok())
-            .flatten()
-    };
+    let loaded = ffi::load();
+    if let Err(LoadError::NoGdal) = loaded {
+        // Without GDAL there is no error handler to report through.
+        let _ = writeln!(
+            std::io::stderr(),
+            "corfs-gdal: no GDAL library found in this process; /vsicorfs/ was not registered"
+        );
+        return false;
+    }
+    let version = ffi::version_info(c"VERSION_NUM").and_then(|v| v.trim().parse::<i64>().ok());
     let Some(version) = version.filter(|&v| v >= MIN_VERSION_NUM) else {
         report(
             CPLE_NOT_SUPPORTED,
@@ -84,11 +77,21 @@ fn register() -> bool {
         );
         return false;
     };
+    if let Err(LoadError::Missing(name)) = loaded {
+        report(
+            CPLE_NOT_SUPPORTED,
+            &format!(
+                "corfs-gdal: this GDAL ({version}) has no {name}; /vsicorfs/ was not registered"
+            ),
+        );
+        return false;
+    }
+    let fields = Fields::of(version);
     // SAFETY: the struct is allocated by the running GDAL with its own size and zeroed.
     // We write only fields that exist in that version (fields are appended, never moved;
-    // see `PluginCallbacks`), through raw pointers so no reference to the possibly
-    // longer Rust mirror is ever formed. GDAL copies the struct when installing it,
-    // so freeing our copy afterwards is correct (cpl_vsil_plugin.cpp, 3.0 and 3.12).
+    // see `PluginCallbacks` and `Fields`), through raw pointers so no reference to the
+    // possibly longer Rust mirror is ever formed. GDAL copies the struct when installing
+    // it, so freeing our copy afterwards is correct (cpl_vsil_plugin.cpp, 3.0 and 3.12).
     unsafe {
         let cb = VSIAllocFilesystemPluginCallbacksStruct();
         if cb.is_null() {
@@ -112,14 +115,14 @@ fn register() -> bool {
         // Not a write callback in effect: drivers flush read handles too (the
         // Shapefile driver on close), and without it GDAL reports an error each time.
         (&raw mut (*cb).flush).write(Some(cb_flush));
-        if version >= V3_2 {
+        if fields.buffering {
             // No GDAL-side buffering: reads are copies out of the mmap already, so a
             // cache would only add another copy. Zero is also what GDAL allocates;
             // written anyway so the decision is explicit.
             (&raw mut (*cb).n_buffer_size).write(0);
             (&raw mut (*cb).n_cache_size).write(0);
         }
-        if version >= V3_10 {
+        if fields.error {
             // Without these GDAL logs a debug line per call and ClearErr would not
             // reset our end-of-file flag.
             (&raw mut (*cb).error).write(Some(cb_error));
@@ -145,22 +148,7 @@ fn register() -> bool {
 /// shows errors (stderr for the CLI tools, the message log in QGIS).
 fn report(err_no: c_int, msg: &str) {
     let msg = CString::new(msg.replace('\0', "?")).unwrap_or_default();
-    // SAFETY: a constant "%s" format with one NUL-terminated string argument.
-    unsafe { CPLError(CE_FAILURE, err_no, c"%s".as_ptr(), msg.as_ptr()) }
-}
-
-fn set_errno(e: c_int) {
-    // SAFETY: the C library's thread-local errno location is always valid to write.
-    #[cfg(target_vendor = "apple")]
-    unsafe {
-        *libc::__error() = e
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        *libc::__errno_location() = e
-    }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-    let _ = e;
+    cpl_error(CE_FAILURE, err_no, &msg);
 }
 
 /// Runs a callback body so that a panic becomes an error return instead of unwinding
@@ -316,7 +304,7 @@ fn vsi_stat(path: &str) -> Result<Stamp, Option<String>> {
         if saved.0 == VSIE_NONE {
             VSIErrorReset();
         } else {
-            VSIError(saved.0, c"%s".as_ptr(), saved.1.as_ptr());
+            vsi_error(saved.0, &saved.1);
         }
     }
     if rc != 0 {
@@ -329,14 +317,15 @@ fn vsi_stat(path: &str) -> Result<Stamp, Option<String>> {
             || msg.ends_with(" 410");
         return Err((!missing).then(|| msg.into_owned()));
     }
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+    if file_type(&st) != S_IFREG {
         return Err(None);
     }
     Ok(Stamp {
-        len: u64::try_from(st.st_size).map_err(|_| None)?,
+        // `as i64`: the field's type differs between platforms (i64 everywhere today).
+        len: u64::try_from(st.st_size as i64).map_err(|_| None)?,
         // 0 = unknown (e.g. no Last-Modified header): then only the length can tell a
         // replaced object apart.
-        mtime: u64::try_from(st.st_mtime)
+        mtime: u64::try_from(st.st_mtime as i64)
             .ok()
             .filter(|&s| s > 0)
             .map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
@@ -420,15 +409,12 @@ unsafe extern "C" fn cb_stat(
                 if buf.is_null() {
                     return -1;
                 }
-                let (mode, size) = match m {
-                    Metadata::File { len } => (libc::S_IFREG | 0o444, len),
-                    Metadata::Dir => (libc::S_IFDIR | 0o555, 0),
+                let (dir, size) = match m {
+                    Metadata::File { len } => (false, len),
+                    Metadata::Dir => (true, 0),
                 };
                 // SAFETY: GDAL passes a valid, writable VSIStatBufL (checked non-null).
-                unsafe {
-                    (*buf).st_mode = mode;
-                    (*buf).st_size = i64::try_from(size).unwrap_or(i64::MAX);
-                }
+                unsafe { set_stat(buf, dir, size) };
                 0
             }
             Err(f) => {

@@ -25,7 +25,7 @@ impl Fixture {
 /// results are compared against.
 fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = real_dir(tmp.path());
     let plugins = plugin_dir(&root);
     let src = root.join("src");
     fs::create_dir_all(src.join("dir/sub")).unwrap();
@@ -96,6 +96,9 @@ fn shapefile(cwd: &Path, dst: &Path) {
     assert!(dst.with_extension("cpg").exists());
 }
 
+/// Stands for "GDAL says the path does not exist", whose wording varies by version.
+const MISSING: &str = "<missing>";
+
 fn pack(src: &Path, dst: &Path, case_insensitive: bool) {
     let opts = corfs::WriteOptions {
         case_insensitive,
@@ -141,11 +144,10 @@ fn plugin_is_loaded_from_gdal_driver_path() {
     // Without the plugin GDAL does not know the prefix.
     let r = run(None, &f.root, "gdalinfo", &[path], &[]);
     assert!(r.failed_cleanly());
-    assert!(
-        r.stderr.contains("No such file or directory"),
-        "{}",
-        r.stderr
-    );
+    assert!(says_missing(&r.messages()), "{}", r.messages());
+    if !has_gdal_cli("plugin_is_loaded_from_gdal_driver_path") {
+        return;
+    }
     // The listing of a directory: names only, files first, then subdirectories.
     let out = ok(
         Some(&f.plugins),
@@ -289,8 +291,11 @@ fn writing_into_the_archive_fails_cleanly() {
             r.code,
             r.stderr
         );
-        assert!(!r.stderr.is_empty(), "{prog} {args:?}: no message");
-        eprintln!("{prog} {args:?} -> {}", r.stderr.trim());
+        assert!(
+            !r.messages().trim().is_empty(),
+            "{prog} {args:?}: no message"
+        );
+        eprintln!("{prog} {args:?} -> {}", r.messages().trim());
     }
     // Updating an existing dataset in place.
     let r = run(
@@ -306,7 +311,7 @@ fn writing_into_the_archive_fails_cleanly() {
         &[],
     );
     assert!(r.failed_cleanly(), "{:?}\n{}{}", r.code, r.stdout, r.stderr);
-    eprintln!("ogrinfo -update -> {}", r.stderr.trim());
+    eprintln!("ogrinfo -update -> {}", r.messages().trim());
     assert_eq!(fs::read(f.root.join("a.corfs")).unwrap(), before);
 }
 
@@ -351,13 +356,13 @@ fn broken_inputs_fail_with_a_message() {
         (
             "missing archive",
             "/vsicorfs/missing.corfs/raster/strip.tif",
-            Some("No such file"),
+            Some(MISSING),
         ),
         // GDAL stats without asking for an error message, then reports its own.
         (
             "missing inner path",
             "/vsicorfs/a.corfs/raster/nope.tif",
-            Some("No such file"),
+            Some(MISSING),
         ),
         (
             "not an archive",
@@ -383,7 +388,7 @@ fn broken_inputs_fail_with_a_message() {
             // Supported since stage 2; this one simply does not exist.
             "missing archive behind /vsi",
             "/vsicorfs/{/vsimem/x.corfs}/raster/strip.tif",
-            Some("No such file"),
+            Some(MISSING),
         ),
     ];
     for (what, path, msg) in cases {
@@ -395,14 +400,14 @@ fn broken_inputs_fail_with_a_message() {
                 r.code,
                 r.stderr
             );
-            assert!(!r.stderr.is_empty(), "{what} ({prog}): no message");
-            if let Some(m) = msg {
-                assert!(r.stderr.contains(m), "{what} ({prog}): {}", r.stderr);
+            let m = r.messages();
+            assert!(!m.trim().is_empty(), "{what} ({prog}): no message");
+            match msg {
+                Some(MISSING) => assert!(says_missing(&m), "{what} ({prog}): {m}"),
+                Some(want) => assert!(m.contains(want), "{what} ({prog}): {m}"),
+                None => {}
             }
-            eprintln!(
-                "{what} ({prog}) -> {}",
-                r.stderr.trim().replace('\n', " | ")
-            );
+            eprintln!("{what} ({prog}) -> {}", m.trim().replace('\n', " | "));
         }
     }
 }
@@ -427,6 +432,9 @@ fn case_insensitive_archive() {
         assert!(out.contains("Feature Count: 4"), "{out}");
         // Sidecars (.shx/.dbf/.prj/.cpg) were found in another case too.
         assert!(out.contains("大阪駅") && out.contains("WGS 84"), "{out}");
+    }
+    if !has_gdal_cli("case_insensitive_archive") {
+        return;
     }
     // Listings keep the stored spelling.
     let out = ok(

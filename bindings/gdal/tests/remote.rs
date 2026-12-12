@@ -45,8 +45,14 @@ impl Site {
     }
 
     fn run(&self, prog: &str, args: &[&str]) -> (Run, Vec<Req>) {
+        self.run_with(prog, args, &[])
+    }
+
+    /// [`Site::run`] with more environment variables.
+    fn run_with(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> (Run, Vec<Req>) {
         self.srv.take_log();
-        let r = run(Some(&self.plugins), &self.root, prog, args, ENV);
+        let env: Vec<_> = ENV.iter().chain(env).copied().collect();
+        let r = run(Some(&self.plugins), &self.root, prog, args, &env);
         (r, self.srv.take_log())
     }
 
@@ -116,7 +122,7 @@ fn shapefile(root: &Path, dst: &Path, n: usize, seed: usize) {
 /// `a.corfs` (a 6-7 MB archive).
 fn site(big: bool) -> Site {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = real_dir(tmp.path());
     let plugins = plugin_dir(&root);
     let www = root.join("www");
     let plain = www.join("plain");
@@ -379,6 +385,9 @@ fn request_counts_in_a_big_directory() {
         ),
     ];
     print("Request counts in a directory of 5,000 files", &rows);
+    if !has_gdal_cli("request_counts_in_a_big_directory") {
+        return;
+    }
     // Listing the directory through CORFS works and is complete.
     let (out, _) = s.ok("gdal", &["vsi", "list", &s.corfs("big")]);
     assert_eq!(
@@ -439,6 +448,9 @@ fn path_forms_and_chaining() {
         ],
     );
     assert!(log.iter().any(|r| r.path == "/a.corfs?x=1"), "{log:?}");
+    if !has_gdal_cli("path_forms_and_chaining") {
+        return;
+    }
 
     // Chaining the other way: a ZIP inside the archive, opened with /vsizip/.
     let zsrc = s.root.join("zsrc");
@@ -520,14 +532,17 @@ fn server_failures_are_clean_errors() {
                 r.code,
                 r.stderr
             );
-            assert!(!r.stderr.is_empty(), "{what} ({prog}): no message");
-            if let Some(m) = msg {
-                assert!(r.stderr.contains(m), "{what} ({prog}): {}", r.stderr);
+            let m = r.messages();
+            assert!(!m.trim().is_empty(), "{what} ({prog}): no message");
+            match msg {
+                Some("No such file") => assert!(says_missing(&m), "{what} ({prog}): {m}"),
+                Some(want) => assert!(m.contains(want), "{what} ({prog}): {m}"),
+                None => {}
             }
             eprintln!(
                 "{what} ({prog}, {} requests) -> {}",
                 log.len(),
-                r.stderr.trim().replace('\n', " | ")
+                m.trim().replace('\n', " | ")
             );
         }
     };
@@ -585,5 +600,76 @@ fn server_failures_are_clean_errors() {
             s.srv.url("plain/dir/roads.dbf")
         ),
         Some("not a readable CORFS archive"),
+    );
+}
+
+/// An archive behind a redirect (`302` to another path, as CDNs and hosting do) and
+/// behind HTTP basic authentication (`GDAL_HTTP_USERPWD`): GDAL handles both, the
+/// plugin only sees the bytes. Output identical to the direct, open access.
+#[test]
+fn redirect_and_basic_auth() {
+    if !curl_available("redirect_and_basic_auth") {
+        return;
+    }
+    let s = site(false);
+    let args = ["-al"];
+    let direct = s.corfs("dir/roads.shp");
+    let want = s.ok("ogrinfo", &[&args[..], &[&direct]].concat()).0;
+    let want = without(&want, &direct);
+
+    // Redirect: /moved/a.corfs -> /a.corfs.
+    s.srv.redirect("/moved/", "/");
+    let moved = format!(
+        "/vsicorfs/{{/vsicurl/{}}}/dir/roads.shp",
+        s.srv.url("moved/a.corfs")
+    );
+    let (got, log) = s.ok("ogrinfo", &[&args[..], &[&moved]].concat());
+    assert_eq!(without(&got, &moved), want);
+    let redirects = log.iter().filter(|r| r.status == 302).count();
+    eprintln!(
+        "redirect: {} requests ({redirects} answered 302), {} bytes",
+        log.len(),
+        totals(&log).1
+    );
+    assert!(redirects >= 1, "{log:?}");
+
+    // Basic authentication: refused without credentials, a clean error with the status.
+    s.srv.require_basic_auth("corfs", "s3cret");
+    let (r, _) = s.run("ogrinfo", &["-so", &direct]);
+    assert!(r.failed_cleanly(), "{}", r.messages());
+    assert!(r.messages().contains("401"), "{}", r.messages());
+    eprintln!(
+        "no credentials -> {}",
+        r.messages().trim().replace('\n', " | ")
+    );
+    let (r, _) = s.run_with(
+        "ogrinfo",
+        &["-so", &direct],
+        &[("GDAL_HTTP_USERPWD", "corfs:wrong")],
+    );
+    assert!(
+        r.failed_cleanly() && r.messages().contains("401"),
+        "{}",
+        r.messages()
+    );
+    // With them: the same output, and every request carried them.
+    let (r, log) = s.run_with(
+        "ogrinfo",
+        &[&args[..], &[&direct]].concat(),
+        &[("GDAL_HTTP_USERPWD", "corfs:s3cret")],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.messages());
+    assert_eq!(without(&r.stdout, &direct), want);
+    // curl may first try without credentials and retry after the 401 challenge; then
+    // only the retries are answered. What matters: nothing unauthenticated got data.
+    assert!(
+        log.iter().all(|r| r.status == 401 || r.auth.is_some()),
+        "{log:?}"
+    );
+    eprintln!(
+        "basic auth: {} requests ({} answered 401), {} bytes",
+        log.len(),
+        log.iter().filter(|r| r.status == 401).count(),
+        totals(&log).1
     );
 }

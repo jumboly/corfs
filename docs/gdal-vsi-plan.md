@@ -1,8 +1,9 @@
 # GDAL 仮想ファイルシステム（VSI）対応の計画
 
-状態: **段階 1・段階 2 実装済み**（ローカルのアーカイブと、`/vsicurl/`・`/vsis3/` など別の GDAL 仮想ファイルシステム上のアーカイブ。`bindings/gdal/`。
-使い方・実測・制約は `bindings/gdal/README.md`）。検証は macOS aarch64 + GDAL 3.12.3、リモートはローカルの HTTP テストサーバーと `/vsimem/` のみ。
-配布（段階 3）は未着手。
+状態: **段階 1〜3 実装済み**（ローカルのアーカイブと、`/vsicurl/`・`/vsis3/` など別の GDAL 仮想ファイルシステム上のアーカイブ、
+Linux / macOS / Windows 向けの配布物と CI。`bindings/gdal/`。使い方・実測・制約・対応表は `bindings/gdal/README.md`）。
+実行して確かめたのは macOS aarch64 + GDAL 3.12.3 のみ（リモートはローカルの HTTP テストサーバー、`/vsimem/`、S3 モック）。
+Linux・Windows・macOS x86_64 は CI（`.github/workflows/gdal-plugin.yml`）に書いたが **未実行**。
 
 ## 1. 目的
 
@@ -24,6 +25,7 @@ Shapefile のように複数ファイルで 1 データセットを成す形式�
 - GDAL の **C のプラグイン API**（`VSIInstallPluginHandler` と `VSIFilesystemPluginCallbacksStruct`、`cpl_vsi.h`）を使う。
   C++ の `VSIFilesystemHandler` を継承する方式は、GDAL のバージョンごとに C++ ABI が変わるため採らない。
 - 実装は Rust の cdylib クレート 1 つ（`bindings/gdal/`）。`corfs` に依存し、GDAL の関数は必要な十数個だけを手書きで宣言する（`gdal-sys` 等には依存しない）。
+  GDAL はリンクせず、読み込まれたプロセスにある GDAL から実行時に関数を探す（段階 3 で全 OS をこの方式にした。理由は段階 3 の項）。
   汎用の C ABI（`corfs-ffi`）を先に作る必要は無い。
 - 読み込ませ方は 2 通り用意する。
   1. **ドライバープラグインとして**: `gdal_corfs.{so,dylib,dll}` を `GDAL_DRIVER_PATH` に置く。GDAL が起動時に読み込み、登録関数の中で `/vsicorfs/` を登録する。既存ソフトウェアを変更せずに使える。
@@ -79,7 +81,7 @@ unlink / mkdir / rename / write などは登録しない。
 - 複数スレッドから同じアーカイブの別ファイルを同時に開いて読む。
 - 壊れたアーカイブ・存在しないパスで、GDAL がクラッシュせずエラーを返すこと。Rust の panic が FFI 境界を越えないこと（全コールバックで捕捉）。
 - 対応する GDAL の最低バージョンは、実装時にコールバック構造体の履歴を調べて決める。
-- **未検証になる見込み**: 実際の S3 / Azure、QGIS からの利用、Windows / Linux でのビルドと読み込み。
+- **未検証になる見込み**: 実際の S3 / Azure、QGIS からの利用、Windows / Linux でのビルドと読み込み（段階 3 で CI に書いたが未実行）。
 
 ## 8. 段階
 
@@ -130,7 +132,29 @@ unlink / mkdir / rename / write などは登録しない。
 `RemoteFile` はアーカイブ内の位置を公開しないので、`read_multi_range` を GDAL の `VSIFReadMultiRangeL` にそのまま渡せず、範囲をまとめて `read_at` を呼ぶ形にした。
 開くときの先頭の読み取り量（64 KiB）は `RemoteOptions` で変えられない（1 ファイルの小さな読み出しでは転送量の大半になる）。
 
-**残り**: 段階 3 の配布。実際の S3 / Azure / GCS（認証・プロキシ）での確認。Linux・Windows でのビルドと読み込み。QGIS・Python からの利用の確認。
+**段階 3 で実装したもの**:
+
+- **GDAL の関数の見つけ方を全 OS で実行時の探索にした**（`src/ffi.rs` に集約。他のコードは OS に依存しない）。
+  Windows の DLL は未解決シンボルを持てず、インポートライブラリにリンクすると GDAL の DLL 名に縛られる。その名前は配布元で違う
+  （OSGeo4W / QGIS は `gdal313.dll` のような版付き、conda-forge・vcpkg・GISInternals は `gdal.dll`、Python の wheel は `gdal-<ハッシュ>.dll`）。
+  配布元ごと・版ごとにバイナリを作る案（a）は組み合わせが増え続けるので採らず、読み込み済みモジュールから `GDALVersionInfo` を公開するものを探し
+  `GetProcAddress` で十数個の関数を得る案（b）にした。1 つのバイナリが GDAL 3.0 以上のどれとも組み合わせられる。
+  Linux / macOS も同じ形にした（大域スコープ → 読み込み済みイメージの順に探す）。段階 2 までのリンク時の解決（`-undefined dynamic_lookup`）では、
+  libgdal が `RTLD_LOCAL` で読まれている（Python の `ctypes`、拡張モジュールの依存として読まれた場合）とシンボルが見えず、macOS でプロセスが SIGSEGV で落ちることを
+  実測で確認したため（今は読める。`tests/local_load.rs`）。`build.rs` は不要になり削除した。
+  既知の限界: 別々の libgdal が 1 プロセスに複数あると最初に見つかったものを使う（呼び出し元を移植性のある方法で特定できない）。
+- `package.sh`（POSIX sh。Windows は Git Bash）: リリースビルド → `gdal_corfs.<so|dylib|dll>` に改名 → `corfs-gdal-<版>-<os>-<arch>.{tar.gz,zip}`
+  （`INSTALL.txt`、組み込まれた crate とライセンスの一覧を同梱）。macOS は arm64 + x86_64 の universal（QGIS 4 の macOS 版が universal のため）、
+  `MACOSX_DEPLOYMENT_TARGET=11.0`。Linux は Ubuntu 22.04 でビルドし glibc 2.35 以上。
+- CI（`.github/workflows/gdal-plugin.yml`）: Linux（apt の GDAL 3.4 と conda-forge の最新）、macOS（arm64 + Homebrew、Intel + conda-forge）、
+  Windows（conda-forge。QGIS の OSGeo4W との違いは DLL 名だけで、上の方式はそれに依存しない）。テストが GDAL を見つけられないとき
+  `CORFS_GDAL_REQUIRE=1` で失敗させる。公開の手順は入れていない。**一度も実行していない。**
+- テストの追加: コールバック構造体のフィールドと版の対応（3.0〜3.12 のヘッダー履歴との照合）、`RTLD_LOCAL` の libgdal、HTTP basic 認証とリダイレクト、
+  S3 モック（moto）上の `/vsis3/`（HTTP と自己署名 HTTPS）。テストの OS 依存（`dlopen`・`struct stat`・`canonicalize` の `\\?\`・`gdal` コマンドの有無・
+  GDAL の版によるメッセージの違い）を吸収した。Windows での実行は推測のまま（README の対応表）。
+
+**残り**: CI の初回実行と、そこで出る修正（特に GDAL 3.4 と Windows）。実際の S3 / Azure / GCS（認証・プロキシ）での確認。QGIS・Python からの利用の確認
+（利用者が macOS の QGIS で試す予定）。公開前に、リポジトリにライセンス文を置き配布物に含めること。公開（GitHub Releases）は利用者の指示で行う。
 
 GDAL 本体への取り込み（upstream）は、フォーマットの互換性保証を開始した後の話であり、ここでは扱わない。
 
