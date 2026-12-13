@@ -1199,6 +1199,8 @@ fn spec_examples_parse() {
     let spec =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/collection.md"))
             .unwrap();
+    // A Windows checkout may have CRLF line ends.
+    let spec = spec.replace("\r\n", "\n");
     let mut n = 0;
     for block in spec.split("```json\n").skip(1) {
         let block = block.split("```").next().unwrap();
