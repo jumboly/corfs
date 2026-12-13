@@ -1,3 +1,6 @@
+mod expand;
+mod zip;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use corfs::diff::Change;
 use corfs::remote::{HttpSource, RemoteOptions};
@@ -36,6 +39,16 @@ enum Cmd {
         /// Show progress on stderr
         #[arg(long)]
         progress: bool,
+        /// Store the contents of containers of these kinds instead of the containers:
+        /// `tokyo/roads.zip` becomes the directory `tokyo/roads`, nested containers
+        /// included. Chosen by extension (any case); the contents must match. Not
+        /// reversible: extracting gives the expanded tree
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "KINDS")]
+        expand: Vec<expand::Kind>,
+        /// Encoding of ZIP entry names that are not UTF-8, e.g. cp932 (a WHATWG
+        /// encoding label). Without it such a name is an error
+        #[arg(long, value_name = "ENCODING")]
+        zip_encoding: Option<String>,
     },
     /// Show archive summary (ARCHIVE may be an http(s):// URL)
     Info { archive: PathBuf },
@@ -88,6 +101,16 @@ enum DedupArg {
     Archive,
 }
 
+impl From<DedupArg> for Dedup {
+    fn from(d: DedupArg) -> Dedup {
+        match d {
+            DedupArg::None => Dedup::None,
+            DedupArg::Directory => Dedup::Directory,
+            DedupArg::Archive => Dedup::Archive,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cmd = Cli::parse().cmd;
     // `diff` follows diff(1): 1 means "different", so trouble has to be 2.
@@ -117,34 +140,34 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             block_size,
             ignore_case,
             progress,
+            expand,
+            zip_encoding,
         } => {
-            let dedup = match dedup {
-                DedupArg::None => Dedup::None,
-                DedupArg::Directory => Dedup::Directory,
-                DedupArg::Archive => Dedup::Archive,
-            };
             let opts = WriteOptions {
-                dedup,
+                dedup: dedup.into(),
                 block_size,
                 case_insensitive: ignore_case,
                 // `pack_dir` sizes the root reservation itself.
                 ..WriteOptions::default()
             };
-            let s = if progress {
-                let mut m = Meter::default();
-                let r = corfs::pack_dir_with_progress(&src_dir, &archive, opts, |p| m.update(p));
-                m.finish();
-                r?
-            } else {
-                corfs::pack_dir(&src_dir, &archive, opts)?
+            let encoding = match zip_encoding {
+                Some(_) if !expand.contains(&expand::Kind::Zip) => {
+                    return Err(Error::InvalidInput(
+                        "--zip-encoding applies to --expand zip only".into(),
+                    ));
+                }
+                Some(label) => Some(expand::encoding(&label)?),
+                None => None,
             };
-            writeln!(out, "files:         {}", s.files)?;
-            writeln!(out, "dirs:          {}", s.dirs)?;
-            writeln!(out, "data bytes:    {}", s.data_bytes)?;
-            writeln!(out, "deduped files: {}", s.deduped_files)?;
-            writeln!(out, "deduped bytes: {}", s.deduped_bytes)?;
-            writeln!(out, "index bytes:   {}", s.index_bytes)?;
-            writeln!(out, "archive bytes: {}", s.archive_bytes)?;
+            let s = with_progress(progress, |p| {
+                if expand.is_empty() {
+                    corfs::pack_dir_with_progress(&src_dir, &archive, opts, p)
+                } else {
+                    let mut source = expand::Expand::new(&src_dir, &archive, &expand, encoding)?;
+                    corfs::pack_source(&mut source, &archive, opts, p)
+                }
+            })?;
+            print_stats(&mut out, &s)?;
         }
         Cmd::Info { archive } => {
             let a = open(&archive)?;
@@ -263,6 +286,31 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
     }
     out.flush()?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_stats(out: &mut impl Write, s: &corfs::Stats) -> Result<()> {
+    writeln!(out, "files:         {}", s.files)?;
+    writeln!(out, "dirs:          {}", s.dirs)?;
+    writeln!(out, "data bytes:    {}", s.data_bytes)?;
+    writeln!(out, "deduped files: {}", s.deduped_files)?;
+    writeln!(out, "deduped bytes: {}", s.deduped_bytes)?;
+    writeln!(out, "index bytes:   {}", s.index_bytes)?;
+    writeln!(out, "archive bytes: {}", s.archive_bytes)?;
+    Ok(())
+}
+
+/// Runs `run` with a progress callback: `--progress`'s meter, or one that does nothing.
+fn with_progress<T>(
+    on: bool,
+    run: impl FnOnce(&mut dyn FnMut(&Progress<'_>) -> ControlFlow<()>) -> Result<T>,
+) -> Result<T> {
+    if !on {
+        return run(&mut |_| ControlFlow::Continue(()));
+    }
+    let mut m = Meter::default();
+    let r = run(&mut |p| m.update(p));
+    m.finish();
+    r
 }
 
 /// Prints each change of `corfs diff`; returns the counts of added, removed, modified

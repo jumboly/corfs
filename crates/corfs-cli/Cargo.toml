@@ -13,6 +13,16 @@ path = "src/main.rs"
 [dependencies]
 corfs = { path = "../corfs", features = ["http"] }
 clap = { version = "4", features = ["derive"] }
+corfs-core = { path = "../corfs-core" }
+# `--expand zip`: the inflater and the checksum of ZIP entries. The ZIP structure itself
+# is read by `src/zip.rs` (see there for why not the `zip` crate).
+flate2 = "1"
+crc32fast = "1"
+# `--zip-encoding`: names of ZIP entries written without UTF-8 (e.g. cp932).
+encoding_rs = "0.8"
+# Nested containers are copied out to temporary files, removed on drop.
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
+# Writes the ZIP files the tests expand: an implementation independent of `src/zip.rs`.
+zip = { version = "7", default-features = false, features = ["deflate-flate2"] }
