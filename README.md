@@ -5,7 +5,7 @@
 
 > Don't make the algorithm more complicated. Make the data easier to access.
 
-> 状態: 開発初期。フォーマット (version 1) はドラフトで、互換性保証はまだ無い。CI で Linux x86_64・macOS arm64・Windows x86_64（MSVC）のテストが通過（ライブラリ・CLI、C / C++ / .NET のラッパー。データはすべて合成）。Rust 1.85 でビルドできることも CI で確認。
+> 状態: 開発初期。フォーマット (version 1) はドラフトで、互換性保証はまだ無い。CI で Linux x86_64・macOS arm64・Windows x86_64（MSVC）のテストが通過（ライブラリ・CLI、C / C++ / .NET のラッパー、Python パッケージ。データはすべて合成）。Rust 1.85 でビルドできることも CI で確認。
 
 - フォーマット仕様: [`spec/format.md`](spec/format.md)
 - 設計と決定の理由・未着手の項目: [`docs/design.md`](docs/design.md)
@@ -123,6 +123,13 @@ let bytes = fs.get("map/kinki/osaka/roads.shp")?;                      // 最も
   次に使うときに開き直して照合する（LRU）。このときの `get`・`get_many` は mmap でも**複製したバイト列**を返す（読み出しの結果は同じ。`get_borrows()` でどちらか分かる）。
   LRU でゼロコピーが要るなら `open_file(path)` の `File::as_bytes()`（`File` が自分のアーカイブを開いたまま保つ。上限は「コレクションが保持する数」で、`File` が保つ分はそれを超えうる）。
   常に借用にしたければ、上限をアーカイブの数以上にする。
+
+## Python
+
+[`bindings/python`](bindings/python/README.md) は、仕様だけから書いた純 Python の読み出し専用パッケージ（必須の依存なし、Python 3.10 以降、PyPI には未公開）。
+`corfs.Archive.open_mapped` / `open_unmapped` / `open_url` / `open_remote` とコレクション用の `open_collection_*` で開き、`stat`・`get`・`open_file`・`list` で読む。
+fsspec があれば `corfs://` のファイルシステムになり、S3 などの上のアーカイブを範囲読み出しで pandas などから読める
+（`pip install "git+https://github.com/jumboly/corfs#subdirectory=bindings/python"`）。
 
 ## 運用上の前提
 

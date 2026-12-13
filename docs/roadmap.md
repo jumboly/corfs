@@ -22,6 +22,9 @@
 - 言語ラッパー（順位 6）: C ABI（`bindings/c/`、手書きのヘッダー `corfs.h`）、C++17 のヘッダーのみのラッパー（`bindings/cpp/`）、
   .NET（`bindings/dotnet/`、`netstandard2.0` + `net8.0`）を実装済み。読み出しの同期 API のみ。
   CI（`ci.yml`、`dotnet.yml`）は Linux x86_64（GCC）・macOS arm64（Apple clang）・Windows x86_64（MSVC）と、.NET 8 / 10 ランタイム・.NET Framework（`net48`）で成功。
+- Python（順位 8、`bindings/python/`）: 仕様だけから書いた純 Python の読み出し専用パッケージを実装した（2026-12-13）。必須の依存なし、Python 3.10 以降。
+  `Archive.open_mapped` / `open_unmapped` / `open_url` / `open_remote` と `open_collection_*`、fsspec の `corfs://`（エントリーポイントで登録）。
+  CI（`python.yml`）は Linux・macOS・Windows × Python 3.10・3.14 で、任意の依存なし／`fsspec`・`crc32c` ありの両方。詳細は 8 節。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
   CI は無い（ローカルでのテストと実アプリの自己診断のみ）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
@@ -85,7 +88,7 @@
 | 5 | ビューアー兼ユーティリティ（Tauri）（段階 1・2・3a 済。残り: 段階 3b = 地図プレビュー、段階 4 = 配布） | L | なし | `docs/viewer-plan.md`、`apps/viewer/README.md` |
 | 6 | C ABI・C++・.NET ラッパー（済。残り: 複数 OS のネイティブライブラリを集めた NuGet パッケージと公開、非同期 API、他言語） | L | なし | 下記、`bindings/c/README.md`、`bindings/cpp/README.md`、`bindings/dotnet/README.md` |
 | 7 | WASM バインディングとエッジ関数での URL 変換 | L | なし | 下記 |
-| 8 | Python（fsspec） | M | なし | 下記 |
+| 8 | Python（fsspec）（済。残り: PyPI への公開、必要になれば PyO3） | M | なし | 下記、`bindings/python/README.md` |
 | 9 | 入れ物を展開してのパッキング（ZIP・CORFS・PMTiles・MBTiles・tar）（第 1 段階 = ZIP・CORFS と `merge` は済。残り: PMTiles・MBTiles、tar） | L | なし | 下記 |
 | 10 | CORFS コレクション（複数アーカイブを 1 つとして読む）（仕様・読み出し側・CLI は済。残り: GDAL プラグイン、大規模なマニフェスト） | L | マニフェスト形式を新設（単一アーカイブは不変） | 下記、`spec/collection.md`、`docs/tile-collection.md`（以前の地図タイル向けの構想。検討の記録） |
 | 11 | OS レベルのマウント | L | なし | `docs/mount-plan.md` |
@@ -155,16 +158,45 @@
 - **ブラウザー**: MapLibre GL JS のカスタムプロトコルの実装例。
 - **検証の制約**: 実際のエッジ環境へのデプロイは外部公開と費用を伴うので、ローカルのエミュレーターまでを自律範囲とする。
 
-## 8. Python（fsspec）
+## 8. Python（fsspec）（済）
 
-- **何を**: fsspec の `AbstractFileSystem` 実装。pandas / GeoPandas / xarray / Dask などから `corfs://` で読めるようにする。
-- **実装方法の選択**: (a) 仕様から書く純 Python リーダー（依存なし・配布が容易・仕様の独立実装にもなる）、(b) Rust を PyO3 で包む（速いが配布物が OS ごとに必要）。
-  まず (a) で作り、性能が問題になった箇所だけ (b) を検討する。
-- **Python 専用のラッパーは別に作らない**: fsspec 実装がそのまま Python の読み出し API になる（`fs.open()` はファイルオブジェクトを返し、`ls` / `info` / `cat` も揃う）。
-  fsspec を使わない利用者向けには、同じパッケージの下位クラス（アーカイブを開く・パスを引く・バイト列を返す）を公開すれば足りる。
-- **Python からの作成・検証**: 当面は CLI（`corfs pack` / `verify`）を呼ぶ。Python から直接アーカイブを作る需要、または純 Python の検索速度（見込み: 1 回あたり数十 µs）が
-  ローカルの大量読み出しで問題になった場合に、順位 6 の C ABI ではなく PyO3 で Rust を包む。
-- **完了条件**: ゴールデンファイルを純 Python 実装で読めること。fsspec の標準的な操作（`open` / `ls` / `info` / `cat`）が通ること。
+- **作ったもの**（2026-12-13）: `bindings/python/`（パッケージ名・import 名 `corfs`、ビルドは `flit_core`、`py.typed`）。当初の方針 (a) のとおり、
+  仕様（`spec/format.md`・`spec/collection.md`）だけから書いた純 Python の独立実装で、Rust の実装コードは読んでいない（仕様の検証を兼ねた。結果は下記）。
+  - 下位の API: `Archive.open_mapped`（`mmap`）・`open_unmapped`（`os.pread`。Windows はロック付きの seek + read）・`open_url`（`urllib` の Range。206・`Content-Range`・長さ・
+    長さの変化を検査し、Range 非対応のサーバーはエラー）・`open_remote`（`RangeSource` = `read_range`・`read_head`・`size` の小さなプロトコル）。
+    `stat`・`get`・`stored_path`・`open_file`（`io.RawIOBase`、`read_at`、mmap では `getbuffer()` がゼロコピーの `memoryview`）・`list`（種類・再開・逐次）・`read_dir`。
+    コレクションは `open_collection_mapped` / `_unmapped` / `_url` / `_remote`（同じ `Archive`）。例外は種類別（`NotFoundError`・`CorruptError`・`UnsupportedVersionError`・
+    `CorfsIOError`・`RemoteError`・`UnsupportedError`・`CollectionError`）で、近い組み込みの例外も継承する。
+  - fsspec: `corfs.fs.CorfsFileSystem`（`fsspec.specs` のエントリーポイント）。`zip` と同じく `fo=`・`target_protocol`・`target_options`・連結 URL。入れ物はそのファイルシステムの
+    `cat_file` の範囲で読み、`.json` で終わる名前（大小無視）はマニフェスト。書き込み系は `UnsupportedError`。
+- **決めたこと**:
+  - ファイル本体の CRC は既定で検査する（`get` と全体の読み出し。mmap でも）。CRC-32C は `crc32c` / `google-crc32c` があれば使い、無ければ純 Python
+    （開発機で約 15〜19 MiB/s。4 KB の `get` が約 0.22 ms になる）。省くなら `verify_files=False`（ヘッダー・ルート・インデックスブロックは常に検査）。正しさを性能より優先した。
+  - インデックスブロックは mmap では検査しない（Rust と同じ。仕様 7 節の推奨）。それ以外は取得のたびに検査し、上限つきのキャッシュ（既定 64 MiB、コレクションで共有）に置く。
+  - 寿命は参照カウント: `Archive`・`CorfsFile`・コレクションのスロットが下の資源を共有し、最後の 1 つが手放したときに閉じる（使用中のスレッドや開いているファイルから資源を奪わない）。
+    `getbuffer()` のビューはマップを保持し、閉じた後も有効（解放済みのメモリを読まない）。
+  - コレクションで開いたままにする数は Rust と同じ考え方（既定 128。異なるアーカイブの数がそれ以下なら閉じない、超えれば LRU）。開くのはアーカイブごとに 1 回（ロック）。
+  - fsspec 経由のローカルのファイルは位置指定読み出し（安全側。`mapped=True` で mmap）。
+  - 一覧するパスがディレクトリでなければ `NotFoundError`（CLI・C++・.NET と同じ）。全件走査（`entries()`）は作らなかった（大小無視のアーカイブでディレクトリの表記が配下より後に並ぶため。`list` で辿れる）。
+- **テスト**（pytest、208 件、実行して成功。CI では各 OS・版で 2 回）: 乱数の木を `corfs pack`（重複排除 3 種、ブロックサイズ、大小無視）で作り、mmap・位置指定・HTTP（テスト内の Range 対応サーバー）・
+  fsspec のメモリ上のファイルの 4 通りで全パスの `stat`・`get`・`open_file`（シーク・部分読み出し）・`stored_path`・全ディレクトリの `read_dir`・`list`（種類、全項目からの再開、2 件ずつ）を元の木と比べる。
+  深いパス、長い名前（パスの上限近く）、複数ブロックにまたがるディレクトリ、空のアーカイブ・ファイル・ディレクトリ、大小違いの検索を含む（ZIP を `--expand zip` で展開させて、OS の名前の制限を避けた）。
+  Rust の golden fixtures（`golden.rs` のモデル）。コレクション: 分割と全体の一致（4 通り × 大小区別・無視）、差し替え・入れ子・土台なし・同じアーカイブを複数の行・`corfs merge` での再統合・空の配下・
+  行が作る名前の混ぜ込み・仕様 11.1 の例、不正なマニフェスト 60 種余り（11.3 を含む）、未知の版、欠けた・合わないアーカイブ、上限（1・2・5・128）、単一フライト、URL のクエリの引き継ぎ。
+  壊れた入力: 切り詰め、fixtures のビット反転（CRC を付け直して奥まで届かせるものを含む）、種を固定した変異 400 回（確保の最大を `tracemalloc` で 64 MiB 未満に）、手で作った不正なヘッダー・キー領域。
+  CRC の純 Python と C 拡張の一致。ruff と mypy（strict）。
+- **計数**（リクエスト数。時間ではない）: Rust の記録と同じになった。単一のアーカイブ: 開く 1（ルートが先頭 64 KiB にあるとき。無ければ 2）、未キャッシュの `get` 2、キャッシュ済み 1、
+  ファイルの `stat` 1、`open_file` は追加の読み出しなし。コレクション（10 節と同じ構成を Python のテストで作った）: 開く 0、初めてのアーカイブの 1 枚目 3、同じアーカイブの 2 枚目 1、
+  土台の 1 枚目 3、持ち主が開いている親の一覧 0、土台を開いていない親の一覧 2、領域の一覧 2、行が作るディレクトリの `stat` 0、行の無い配下 0。転送量はデータが違うので近い値（28,102 B など）。
+- **仕様の検証で分かったこと**（仕様だけで実装でき、Rust の実装と結果が食い違った箇所は無かった。曖昧だった点）:
+  - `spec/format.md` 3 節: 未知のフラグをどの種類の誤りとするか、64 バイトに満たないアーカイブでバージョンを先に見るかが書かれていなかった（Rust は 12 バイトの版 2 を「短すぎる」、
+    Python は「未対応の版」）。受理・拒否は同じなので、誤りの種類は助言である旨を 3 節に 1 文足した。
+  - 一覧するパスがディレクトリでない場合、`spec/collection.md` 7.2 は「一覧は空」だが、CLI・C ABI・各ラッパーは「ディレクトリが無い」誤りにしている（Python も合わせた）。
+  - 再開（`after`）は単一のアーカイブについて `spec/format.md` に定めが無く、`spec/collection.md` 7.3 の定義を使った。大小無視では名前 `""` の後ろに何も無い（`fold(c) FE > FE` が成り立たない）。
+  - マニフェストとみなす名前の規則（`.json` で終わる）は仕様に無く、CLI は大小を無視し、URL ではクエリより前を見る。Python の fsspec もこれに合わせた。
+- **未検証**: 実際の S3・GCS・HTTP サーバー・CDN（テストはローカルの HTTP サーバーと fsspec のメモリ上のファイル）、fsspec の HTTP（aiohttp）経由、PyPy・free-threaded 版、
+  大きなアーカイブでの性能（時間は開発機での短い参考値だけ。`bindings/python/README.md`）。
+- **残り**: PyPI への公開（利用者の指示があってから）。純 Python の検索速度（開発機で 1 回 10〜15 µs）がローカルの大量読み出しで問題になれば、PyO3 で Rust を包む（当初の方針どおり）。
 
 ## 9. 入れ物を展開してのパッキング（ZIP・CORFS・PMTiles・MBTiles・tar）（第 1 段階は済）
 
