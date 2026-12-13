@@ -11,8 +11,11 @@
 **状態**
 
 - 基盤（`crates/`）: フォーマット（ドラフト）、作成・読み出し（ローカル / リモート）・検証・取り出し・差分・CLI。CI は Linux / macOS / Windows と Rust 1.85 で成功。
-- 読み出し API を整理した（動作・リクエスト数は不変）: ローカルとリモートを 1 つの `Archive`（`open` / `open_remote`、`is_local()`）にまとめ、
-  パスの情報は `Stat`、一覧は `read_dir` と `list` に統一。全走査（`entries`・`verify`・取り出し・差分）はローカル専用で、リモートでは `Error::Unsupported`。
+- 読み出し API を整理した（動作・リクエスト数は不変）: ローカルとリモートを 1 つの `Archive` にまとめ、
+  パスの情報は `Stat`、一覧は `read_dir` と `list` に統一。全走査（`entries`・`verify`・取り出し・差分）は単一の mmap のアーカイブ専用で、それ以外では `Error::Unsupported`。
+  開く関数は開き方を名前に出す（2026-12-13）: `open_mapped` / `open_unmapped` / `open_remote`（C `corfs_archive_open_mapped`、C++ `archive::open_mapped`、.NET `CorfsArchive.OpenMapped`）。
+  旧名の別名は残していない。C ABI の版は 1 のまま（最初に公開する時点の形を版 1 とする）。
+  機能の出し分けは `can_scan()`（全件走査）・`is_mapped()`（ゼロコピー）・`collection_rows()`（`is_local()` は廃止）。
 - ネットワークファイルシステム上のアーカイブを mmap せず位置指定読み出しで開く経路を追加した（`remote::FileSource`、C `corfs_archive_open_unmapped`、C++ / .NET の `open_unmapped`）。
   実際の NFS・SMB での動作・障害時の振る舞い・性能は未検証（「基盤の小さな宿題」）。
 - GDAL VSI プラグイン（`bindings/gdal/`）: 段階 1〜3 完了。CI は Linux（GDAL 3.4 / 3.13）・macOS（arm64 / x86_64）・Windows で成功。
@@ -24,8 +27,9 @@
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
   （データセット A での SQLite・PMTiles・ZIP・通常ファイルとの比較: 容量、構築、オープン、読み出し、一覧、マルチスレッド）。
   Phase 2（大規模インデックス、キャッシュミス時の検索、部分読み出し、重複排除）と Phase 3（リモートの計数、地理的な局所性）は未着手。
-- CORFS コレクション（順位 10）: 方針を決めた（2026-12-13）。複数のアーカイブを 1 つとして読むまとまりで、マニフェストにサブツリー単位の置き場所の表を書き、
-  分割・地域単位の更新・並列生成したタイルの束ね・再統合を賄う。ファイル単位の重ね合わせは採らない。未着手。前提の順位 9 の第 1 段階は済んだので、次はマニフェストの仕様から書く。
+- CORFS コレクション（順位 10）: 読み出し側を実装した（2026-12-13）。仕様は `spec/collection.md`（ドラフト・未凍結）。
+  `Archive::open_collection_mapped` / `_unmapped` / `_remote` / `_url` が同じ `Archive` を返し、C ABI・C++・.NET・ビューアーからも開ける（GDAL プラグインは未対応）。
+  詳細・計数・未検証のことは 10 節。マニフェストを作る道具（CLI）は無い（手で書くか、利用側の生成処理で書く）。
 - 入れ物を展開してのパッキング（順位 9）: 第 1 段階（ZIP と CORFS）を実装した（2026-12-13）。`corfs pack --expand zip,corfs`（`--zip-encoding`）と、
   パスを保って複数のアーカイブを結合する `corfs merge`（`corfs::merge`）。走査は基盤の `PackSource` / `pack_source` に一般化し、`pack_dir` はその上の実装（出力は不変）。
   PMTiles・MBTiles（第 2 段階）と tar（第 3 段階）は未着手。
@@ -52,7 +56,8 @@
 **基盤の小さな宿題**
 
 - キャンセルを表すエラーを専用の種類にする（現状は `Error::is_cancelled()` で判定。ビューアー側は種類の追加に耐えるよう修正済み）。
-- リモートのオープンで先頭を読む量（64 KiB）と、ブロックキャッシュ予算の共有を設定可能にする（GDAL プラグインと Tile Collection の検討で必要性が挙がり、順位 10 の CORFS コレクションの読み出し側で必要になる。実装は必要になってから）。
+- リモートのオープンで先頭を読む量と、ブロックキャッシュ予算の共有。**実装済み（2026-12-13、順位 10 で）**: `RemoteOptions::open_prefix_bytes`（既定 64 KiB、コレクションの既定
+  `RemoteOptions::for_collection()` は 16 KiB）。予算の共有はコレクション内の全アーカイブで 1 つ（`block_cache_bytes`）。コレクション以外のアーカイブ同士で共有する公開 API は無い（GDAL プラグインで要るなら足す）。
 - `corfs` のエラーで、シンボリックリンク・非 UTF-8 名・大文字小文字の衝突が同じ種類になっており、利用側が区別できない（ビューアーからの指摘）。
 - 取り出しでサブツリーの総ファイル数が分からない（進捗が不確定表示になる）。
 - `Error::Remote` が文字列だけで、404・Range 非対応・タイムアウト・接続不可を種類で区別できない（ビューアー段階 3a は文言で分類している）。
@@ -60,7 +65,7 @@
   - 使い分け: ローカルディスクは mmap（`Archive::open_mapped`）、ネットワークファイルシステムは位置指定読み出し。
   - どちらで開くかは利用側が明示的に選ぶ。ライブラリは置き場所を自動判定しない（割り当てドライブやマウントはパスから確実に見分けられず、誤判定するとクラッシュしうる側に倒れるため）。
   - 作ったもの: `corfs::remote::FileSource`（feature 不要。Unix は `read_exact_at`、Windows は `seek_read` の繰り返し）を `Archive::open_remote` で使う。
-    `Archive` に専用のコンストラクターは足していない（1 行で書けるため）。C ABI `corfs_archive_open_unmapped`、C++ `archive::open_unmapped`、.NET `CorfsArchive.OpenUnmapped`。
+    当初は `Archive` に専用のコンストラクターを足さなかったが、開き方を名前で選ばせるため `Archive::open_unmapped` を足した（2026-12-13）。C ABI `corfs_archive_open_unmapped`、C++ `archive::open_unmapped`、.NET `CorfsArchive.OpenUnmapped`。
     読み出しの仕組み（ブロックキャッシュ・CRC・単一フライト）はリモートと共通。全走査（`entries`・`verify`・取り出し・差分）は `Unsupported` のまま。
   - テストはローカルディスク上のファイルでのみ（mmap と結果が一致すること、存在しない・切り詰めた・開いた後に壊した・切り詰めたファイル、複数スレッド、読み出し回数）。
     CI の Linux・macOS・Windows（`seek_read` の経路）と .NET のワークフローで成功。
@@ -81,7 +86,7 @@
 | 7 | WASM バインディングとエッジ関数での URL 変換 | L | なし | 下記 |
 | 8 | Python（fsspec） | M | なし | 下記 |
 | 9 | 入れ物を展開してのパッキング（ZIP・CORFS・PMTiles・MBTiles・tar）（第 1 段階 = ZIP・CORFS と `merge` は済。残り: PMTiles・MBTiles、tar） | L | なし | 下記 |
-| 10 | CORFS コレクション（複数アーカイブを 1 つとして読む）（方針決定・未着手） | L | マニフェスト形式を新設（単一アーカイブは不変） | 下記、`docs/tile-collection.md`（以前の地図タイル向けの構想。検討の記録） |
+| 10 | CORFS コレクション（複数アーカイブを 1 つとして読む）（仕様・読み出し側は済。残り: マニフェストを作る道具、GDAL プラグイン、大規模なマニフェスト） | L | マニフェスト形式を新設（単一アーカイブは不変） | 下記、`spec/collection.md`、`docs/tile-collection.md`（以前の地図タイル向けの構想。検討の記録） |
 | 11 | OS レベルのマウント | L | なし | `docs/mount-plan.md` |
 
 ## 1. 1 リクエストでのオープン（済）
@@ -217,7 +222,43 @@
 
 ## 10. CORFS コレクション（複数アーカイブを 1 つとして読む）
 
-状態: 未着手（方針は 2026-12-13 に合意）。
+状態: 仕様（`spec/collection.md`、ドラフト）と読み出し側を実装済み（2026-12-13）。方針は同日に合意。
+
+- **実装したもの**（2026-12-13）:
+  - 基盤: `Archive` の backend にコレクションを足した（利用側のコードは変わらない）。入口は `Archive::open_collection_mapped(path)`・`open_collection_unmapped(path)`・
+    `open_collection_remote(manifest_bytes, 参照から RangeSource を作る関数, RemoteOptions)`・`open_collection_url(url)`（feature `http`）。
+    `corfs::collection::{Manifest, Row, resolve_url, MAX_MANIFEST_LEN}` を公開。エラーは `Error::Collection`（不正なマニフェスト、欠けた・行と合わないアーカイブ）、
+    未知の版は `Error::Corrupt` + `UnsupportedVersion`。全件走査はコレクションでは `Error::Unsupported`。設計の要点は `docs/design.md` 5 節。
+  - JSON は自前の厳密なパーサー（依存を足していない）。ファジングのターゲット `manifest`（4 ワーカーで 4 分、約 680 万回、クラッシュなし）。
+  - アーカイブは初めて使うときに開き（単一フライト）、閉じない（上限なし。異なるアーカイブの数まで）。リモートのアーカイブはブロックキャッシュの予算を共有し、先読みは 16 KiB。
+  - C ABI `corfs_collection_open_mapped` / `_unmapped` / `_url`（`corfs_archive_info` はファイル数と大きさに `CORFS_UNKNOWN`）、C++ `archive::open_collection_*`、
+    .NET `CorfsArchive.OpenCollection*`（`FileCount`・`Length` は `null`）、ビューアー（`.json` を開く。`docs/viewer-plan.md`）。
+- **テスト**（実行して成功）: 7 節の境界（行が勝つ、空の配下、入れ子、同じアーカイブを複数の行が指す、ルートの行が無い、行が 0 個、名前の衝突、大小無視の表記、種類の指定と再開）。
+  ランダムな木を分割したコレクション（入れ子・アーカイブの共有・上位に古い中身が残る／残らない）と木全体の単一アーカイブが、全パスの `stat`・`get`・`get_many`・`stored_path`・
+  `open_file`・`read_dir`・`list`（種類・再開・2 件ずつのページ送り）で一致すること（mmap・位置指定・リモートの 3 通り × 大小区別・無視）。
+  差し替え（上位に古い中身が残る配下に行を足す。行のパスが上位でファイルの場合と、新しいアーカイブにその配下が無い場合を含む）を、別に組み立てた期待の木と比べる。
+  ルートの行が無い構成、`corfs merge` で 2 つの領域を再統合して行の指す先だけを変えても結果が変わらないこと、欠けた・大きさ・CRC・大小モードが合わない・CORFS でないアーカイブ
+  （初めて使うときの誤り、行が作るディレクトリは引き続き答える、後から置けば開ける）、不正なマニフェスト 50 種余り（仕様 11.3 節の例を含む）、未知の版、仕様中の例が読めること、
+  URL での相対解決（クエリの引き継ぎ）、単一フライト（8 スレッドが同時に初めて使っても 1 回だけ開く）、ブロックキャッシュの予算の共有。
+- **計数**（時間ではない。`cargo test -p corfs --test collection requests_of -- --nocapture`。1 領域 16×16 枚、1 枚 2.0〜4.0 KB のタイル。土台は 3 領域、
+  領域のアーカイブは 1 領域。いずれも既定の 64 KiB ブロックでインデックスは 1 ブロック）:
+
+  | 操作 | リクエスト | 転送量 |
+  |---|---|---|
+  | 開く（マニフェストを渡す。URL で開く場合はマニフェストの 1 リクエストが加わる） | 0 | 0 |
+  | 初めてのアーカイブの 1 枚目（先頭 16 KiB + インデックスブロック + タイル） | 3 | 26,585 B |
+  | 同じアーカイブの 2 枚目（ブロックはキャッシュ済み） | 1 | 2,424 B |
+  | 土台のアーカイブの 1 枚目 | 3 | 42,105 B |
+  | 親ディレクトリの一覧（持ち主のアーカイブは開いていてブロックもキャッシュ済み） | 0 | 0 |
+  | 行の無い配下のタイル、およびその親の一覧（土台なしの構成） | 0 | 0 |
+  | 行が作るディレクトリの `stat` | 0 | 0 |
+  | 参考: 先読み 64 KiB（`RemoteOptions::default()`）での初めての 1 枚目 | 3 | 75,737 B |
+
+- **未検証のこと**: 実際の HTTP サーバー・CDN・オブジェクトストレージ（テストはローカルの HTTP サーバーのみ）、Azure の SAS などクエリの引き継ぎが実際に効くこと、
+  数千〜数万のアーカイブを開いたときのメモリ・ファイル記述子・マップの数（上限を設けていない）、時間（未計測）、16 KiB の先読みの妥当性（実データのルートの大きさ）、
+  ビューアーの実アプリでの操作（モックの Playwright と Rust のテストのみ）、.NET の `OpenCollectionUrl`（C ABI 側でのみ確認）。
+- **残り**: マニフェストを作る道具（例: アーカイブ群から行を書き出す CLI）、GDAL プラグインのコレクション対応、マニフェスト自体が大きくなる規模の表現、
+  開いたままにするアーカイブ数の上限（必要になれば。ゼロコピーの `get` と両立させる設計が要る）。
 
 - **何を**: 複数のアーカイブを 1 つのアーカイブと同じように読めるようにする。
   用語: 複数のアーカイブを 1 つとして読むまとまりを **CORFS コレクション**（以下「コレクション」）、それを定義する小さなファイル（別ファイル、別仕様）を

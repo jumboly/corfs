@@ -80,10 +80,33 @@ let set = fs.get_many(&["map/osaka/roads.dbf", "map/osaka/roads.shp", "map/osaka
 - `Archive::open_unmapped(path)`: 位置指定読み出し（feature 不要）。ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブ向け。
   mmap は通信障害でプロセスが落ちる（SIGBUS 等）が、こちらはエラーになる。読み方はリモートと同じ（ブロックキャッシュ、CRC 検査）。
 
+### CORFS コレクション（複数のアーカイブを 1 つとして読む）
+
+マニフェスト（JSON。仕様は `spec/collection.md`、ドラフト）に「このパスの配下は、このアーカイブにある」という行を並べると、
+複数のアーカイブを 1 つのアーカイブと同じ `Archive` として読める。地域単位の差し替え、領域ごとに並列生成したアーカイブの束ね、後からの再統合（`corfs merge`）に使う。
+
+```json
+{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [
+  {"path": "", "archive": "base-v1.corfs", "size": 812345678901, "root_crc32c": 2882400018},
+  {"path": "map/kinki/osaka", "archive": "osaka-v2.corfs", "size": 23456789, "root_crc32c": 305419896}
+]}
+```
+
+```rust
+let fs = Archive::open_collection_mapped("world.corfs.json".as_ref())?; // ほかに _unmapped / _remote / _url（feature http）
+let bytes = fs.get("map/kinki/osaka/roads.shp")?;                      // 最も長く一致する行のアーカイブを 1 回だけ引く
+```
+
+- パスに最も長く一致する行（パスの区切りで一致）のアーカイブだけを引く。行のパスとその祖先はディレクトリで、どの行にも覆われないパスは（アーカイブを読まずに）無い。
+- 各アーカイブは初めて使うときに開き、行の `size` とルートテーブルの CRC-32C（ヘッダーの値）で版を照合する。欠けている・合わないアーカイブは `Error::Collection`。
+- 全件走査（`entries`・`verify`・取り出し・差分）はコレクションには無い（`can_scan()` が偽）。個々のアーカイブに対して行う。
+- 機能の出し分けは `can_scan()`（全件走査）・`is_mapped()`（ゼロコピー）・`collection_rows()`（コレクションの行数）。`header()` などヘッダーの値はコレクションでは `None`。
+
 ## 運用上の前提
 
 - アーカイブは作成後に変更しない。更新は新しいアーカイブを作り、参照先を切り替える。
-- ローカルで開いている間、そのファイルを書き換えたり切り詰めたりしない（mmap のため、切り詰めは SIGBUS になりうる。`FileSource` で開いた場合はエラーになる）。
+- ローカルで開いている間、そのファイルを書き換えたり切り詰めたりしない（mmap のため、切り詰めは SIGBUS になりうる。`open_unmapped` で開いた場合はエラーになる）。
+- コレクションのアーカイブも上書きしない。新しい版は別の名前で置き、マニフェストの差し替えで切り替える。
 - リモートでは不変なオブジェクト名か ETag を返すサーバーを使う。ETag が無い場合、版の混在は CRC を検査する経路でしか検出できない。
 - CRC-32C は偶発的な破損の検出用で、改ざんに対する真正性は保証しない。
 - ストリーム API は提供するが、OS 上の実ファイルパスを要求する既存ライブラリからは透過的には使えない。
