@@ -1,0 +1,1525 @@
+//! CORFS collections (spec/collection.md): the reading rules of §7 at their boundaries,
+//! the manifest's validation, errors of the archives it names, and collections read
+//! every way (mapped, unmapped, through range requests) compared with a single
+//! archive that holds the tree the rules say they show.
+
+mod common;
+
+use common::{Rng, Src, Tree, join, random_tree, swap_case, write_tree};
+use corfs::collection::{Manifest, resolve_url};
+use corfs::remote::{RangeSource, RemoteOptions};
+use corfs::{Archive, Error, FormatError, Kind, Result, Stat, WriteOptions, merge, pack_dir};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+
+// ---- Building archives and manifests --------------------------------------------------
+
+/// An archive written for a test, and what its row says about it.
+#[derive(Debug, Clone)]
+struct Packed {
+    name: String,
+    size: u64,
+    crc: u32,
+}
+
+/// Packs `t` into `dir/name` (`name` may have `/`), with small index blocks unless
+/// `block_size` says otherwise, so that listings and lookups cross block boundaries.
+fn pack_tree(dir: &Path, name: &str, t: &Tree, ci: bool, block_size: usize) -> Packed {
+    let src = dir.join(format!("{}.src", name.replace('/', "_")));
+    write_tree(&src, t);
+    let out = dir.join(name);
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let opts = WriteOptions {
+        case_insensitive: ci,
+        block_size,
+        ..Default::default()
+    };
+    pack_dir(&src, &out, opts).unwrap();
+    fs::remove_dir_all(&src).unwrap();
+    let h = *Archive::open_mapped(&out).unwrap().header().unwrap();
+    Packed {
+        name: name.into(),
+        size: h.archive_length,
+        crc: h.root.crc32c,
+    }
+}
+
+/// A tree from `(path, contents)`, `None` for a directory; ancestors are added.
+fn tree(entries: &[(&str, Option<&str>)]) -> Tree {
+    let mut t = Tree::new();
+    for (p, v) in entries {
+        t.insert((*p).into(), v.map(|s| s.as_bytes().to_vec()));
+        with_parents(&mut t, p);
+    }
+    t
+}
+
+fn with_parents(t: &mut Tree, path: &str) {
+    let mut p = path;
+    while let Some((parent, _)) = p.rsplit_once('/') {
+        t.insert(parent.to_owned(), None);
+        p = parent;
+    }
+}
+
+fn json_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn manifest(ci: bool, rows: &[(&str, &Packed)]) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|(p, a)| {
+            format!(
+                r#"{{"path": {}, "archive": "{}", "size": {}, "root_crc32c": {}}}"#,
+                json_str(p),
+                a.name,
+                a.size,
+                a.crc
+            )
+        })
+        .collect();
+    format!(
+        "{{\"format\": \"corfs-collection\", \"version\": 1, \"case_insensitive\": {ci},\n \"rows\": [\n  {}\n]}}\n",
+        rows.join(",\n  ")
+    )
+}
+
+fn write_manifest(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, text).unwrap();
+    p
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Mapped,
+    Unmapped,
+    Remote,
+}
+
+const MODES: [Mode; 3] = [Mode::Mapped, Mode::Unmapped, Mode::Remote];
+
+/// Counts the requests and bytes of every archive of a remote collection.
+#[derive(Clone, Default)]
+struct Counter {
+    requests: Arc<AtomicU64>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl Counter {
+    fn take(&self) -> (u64, u64) {
+        (
+            self.requests.swap(0, Ordering::SeqCst),
+            self.bytes.swap(0, Ordering::SeqCst),
+        )
+    }
+}
+
+struct Counted(Src, Counter);
+
+impl RangeSource for Counted {
+    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.1.requests.fetch_add(1, Ordering::SeqCst);
+        self.1.bytes.fetch_add(len, Ordering::SeqCst);
+        self.0.read_range(offset, len)
+    }
+
+    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
+        let v = self.0.read_prefix(max_len)?;
+        self.1.requests.fetch_add(1, Ordering::SeqCst);
+        self.1.bytes.fetch_add(v.len() as u64, Ordering::SeqCst);
+        Ok(v)
+    }
+}
+
+/// A remote collection over the files of `dir`, counted.
+fn open_remote(dir: &Path, manifest: &Path, opts: RemoteOptions) -> (Archive, Counter) {
+    let text = fs::read(manifest).unwrap();
+    let c = Counter::default();
+    let (d, c2) = (dir.to_owned(), c.clone());
+    let a = Archive::open_collection_remote(
+        &text,
+        move |r| Ok(Counted(Src::new(fs::read(d.join(r))?), c2.clone())),
+        opts,
+    )
+    .unwrap();
+    (a, c)
+}
+
+fn open(manifest: &Path, mode: Mode) -> Archive {
+    match mode {
+        Mode::Mapped => Archive::open_collection_mapped(manifest).unwrap(),
+        Mode::Unmapped => Archive::open_collection_unmapped(manifest).unwrap(),
+        Mode::Remote => {
+            let dir = manifest.parent().unwrap();
+            open_remote(dir, manifest, RemoteOptions::for_collection()).0
+        }
+    }
+}
+
+// ---- Comparing a collection with an archive ---------------------------------------------
+
+/// What a lookup says, without where the file lies in its archive.
+fn stat_of(a: &Archive, p: &str) -> Option<(Kind, u64, u32)> {
+    a.stat(p).unwrap().map(|s| match s {
+        Stat::File(e) => (Kind::File, e.length, e.crc32c),
+        Stat::Dir => (Kind::Dir, 0, 0),
+    })
+}
+
+type Listing = Vec<(String, Kind, u64, u32)>;
+
+fn listing(a: &Archive, dir: &str, kinds: Option<Kind>, after: Option<(&str, Kind)>) -> Listing {
+    let mut out = Vec::new();
+    let flow = a
+        .list(dir, kinds, after, |name, s| {
+            out.push(match s {
+                Stat::File(e) => (name.to_owned(), Kind::File, e.length, e.crc32c),
+                Stat::Dir => (name.to_owned(), Kind::Dir, 0, 0),
+            });
+            ControlFlow::<()>::Continue(())
+        })
+        .unwrap();
+    assert!(flow.is_continue());
+    out
+}
+
+/// The listing read two entries at a time, stopping and resuming with `after`.
+fn paged(a: &Archive, dir: &str, kinds: Option<Kind>) -> Listing {
+    let mut out: Listing = Vec::new();
+    loop {
+        let last = out.last().map(|(n, k, _, _)| (n.clone(), *k));
+        let mut page = Vec::new();
+        // Stopping after two is the point; the flow says nothing more.
+        let _stopped = a
+            .list(
+                dir,
+                kinds,
+                last.as_ref().map(|(n, k)| (n.as_str(), *k)),
+                |name, s| {
+                    page.push(match s {
+                        Stat::File(e) => (name.to_owned(), Kind::File, e.length, e.crc32c),
+                        Stat::Dir => (name.to_owned(), Kind::Dir, 0, 0),
+                    });
+                    if page.len() == 2 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .unwrap();
+        if page.is_empty() {
+            return out;
+        }
+        out.extend(page);
+    }
+}
+
+fn read_all(a: &Archive, p: &str) -> Option<Vec<u8>> {
+    let mut f = a.open_file(p).unwrap()?;
+    let mut v = Vec::new();
+    f.read_to_end(&mut v).unwrap();
+    // A read at an offset, which a remote file serves with a request of its own.
+    if v.len() > 3 {
+        let mut b = [0; 2];
+        assert_eq!(f.read_at(1, &mut b).unwrap(), 2);
+        assert_eq!(&b, &v[1..3]);
+    }
+    Some(v)
+}
+
+/// Every lookup and listing of `got` agrees with `want` on `paths` and `dirs`.
+fn same(want: &Archive, got: &Archive, paths: &[String], dirs: &[String], what: &str) {
+    for p in paths {
+        assert_eq!(stat_of(got, p), stat_of(want, p), "{what}: stat {p:?}");
+        assert_eq!(
+            got.get(p).unwrap().map(|c| c.into_owned()),
+            want.get(p).unwrap().map(|c| c.into_owned()),
+            "{what}: get {p:?}"
+        );
+        assert_eq!(
+            got.stored_path(p).unwrap(),
+            want.stored_path(p).unwrap(),
+            "{what}: stored_path {p:?}"
+        );
+        assert_eq!(
+            read_all(got, p),
+            read_all(want, p),
+            "{what}: open_file {p:?}"
+        );
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let many = |a: &Archive| -> Vec<Option<Vec<u8>>> {
+        let got = a.get_many(&refs).unwrap();
+        got.into_iter().map(|d| d.map(|c| c.into_owned())).collect()
+    };
+    assert_eq!(many(got), many(want), "{what}: get_many");
+    for d in dirs {
+        if !d.is_empty() && corfs_core::validate_path(d.as_bytes()).is_err() {
+            assert!(
+                got.read_dir(d).is_err(),
+                "{what}: read_dir {d:?} is an error"
+            );
+            continue;
+        }
+        let full = listing(want, d, None, None);
+        assert_eq!(listing(got, d, None, None), full, "{what}: list {d:?}");
+        let names: Vec<_> = got
+            .read_dir(d)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        let want_names: Vec<_> = full.iter().map(|e| e.0.clone()).collect();
+        assert_eq!(names, want_names, "{what}: read_dir {d:?}");
+        for kinds in [None, Some(Kind::File), Some(Kind::Dir)] {
+            assert_eq!(
+                listing(got, d, kinds, None),
+                listing(want, d, kinds, None),
+                "{what}: list {d:?} {kinds:?}"
+            );
+            assert_eq!(
+                paged(got, d, kinds),
+                listing(want, d, kinds, None),
+                "{what}: paged {d:?}"
+            );
+            // After each entry, and after names that are not there (in both kinds).
+            let mut afters: Vec<(String, Kind)> = full.iter().map(|e| (e.0.clone(), e.1)).collect();
+            for n in ["", "a", "A", "m", "zz", "\u{65e5}"] {
+                afters.push((n.into(), Kind::File));
+                afters.push((n.into(), Kind::Dir));
+            }
+            for (n, k) in &afters {
+                assert_eq!(
+                    listing(got, d, kinds, Some((n, *k))),
+                    listing(want, d, kinds, Some((n, *k))),
+                    "{what}: list {d:?} {kinds:?} after {n:?} {k:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Paths to probe: every path of the trees, in both cases, children that are not
+/// there, and paths no archive can hold.
+fn probes(trees: &[&Tree]) -> (Vec<String>, Vec<String>) {
+    let mut paths = vec![String::new()];
+    let mut dirs = vec![String::new()];
+    for t in trees {
+        for (p, v) in t.iter() {
+            paths.push(p.clone());
+            paths.push(swap_case(p));
+            paths.push(format!("{p}x"));
+            paths.push(join(p, "zz"));
+            if v.is_none() {
+                dirs.push(p.clone());
+                dirs.push(swap_case(p));
+            }
+        }
+    }
+    paths.extend(["/a", "a//b", "a/", "..", "Deep/./d0"].map(String::from));
+    dirs.extend(["a//b", "/x"].map(String::from));
+    paths.sort();
+    paths.dedup();
+    dirs.sort();
+    dirs.dedup();
+    (paths, dirs)
+}
+
+// ---- The rules of §7 at their boundaries -----------------------------------------------
+
+/// The base archive holds the whole old tree; rows replace regions, one row's archive
+/// lacks its own path, two rows share an archive, and a row path is a file in the
+/// base. Each answer here is what spec/collection.md §7 says.
+fn boundary_collection(dir: &Path, ci: bool) -> PathBuf {
+    let base = pack_tree(
+        dir,
+        "base.corfs",
+        &tree(&[
+            ("readme.txt", Some("base readme")),
+            ("map/kinki/osaka/roads.shp", Some("old roads")),
+            ("map/kinki/osaka/old.shp", Some("removed later")),
+            ("map/kinki/kyoto/roads.shp", Some("kyoto")),
+            ("map/kinki/osakax/f", Some("not under osaka")),
+            ("tiles/14", Some("a file where a row puts a directory")),
+            ("tiles/13/0/0.png", Some("z13")),
+            ("other/f", Some("base other")),
+        ]),
+        ci,
+        200,
+    );
+    let osaka = pack_tree(
+        dir,
+        "osaka-v2.corfs",
+        &tree(&[
+            ("map/kinki/osaka/roads.shp", Some("new roads")),
+            ("map/kinki/osaka/rail.shp", Some("rail")),
+            // Outside its row: never read through this row.
+            ("map/kinki/kyoto/extra.shp", Some("invisible")),
+        ]),
+        ci,
+        200,
+    );
+    // One archive for two regions (as after merging them).
+    let tiles = pack_tree(
+        dir,
+        "v2/tiles-14.corfs",
+        &tree(&[
+            ("tiles/14/56/a.png", Some("56a")),
+            ("tiles/14/57/b.png", Some("57b")),
+            ("tiles/14/58/c.png", Some("58 has no row")),
+        ]),
+        ci,
+        200,
+    );
+    // Holds nothing at its row's path.
+    let empty = pack_tree(
+        dir,
+        "empty.corfs",
+        &tree(&[("other/f", Some("elsewhere"))]),
+        ci,
+        200,
+    );
+    let text = manifest(
+        ci,
+        &[
+            ("tiles/14/57", &tiles),
+            ("", &base),
+            ("map/kinki/osaka", &osaka),
+            ("tiles/14/56", &tiles),
+            ("tiles/15/1", &empty),
+        ],
+    );
+    write_manifest(dir, "m.corfs.json", &text)
+}
+
+fn names(a: &Archive, dir: &str) -> Vec<String> {
+    a.read_dir(dir)
+        .unwrap()
+        .into_iter()
+        .map(|e| format!("{}{}", e.name, if e.stat == Stat::Dir { "/" } else { "" }))
+        .collect()
+}
+
+#[test]
+fn rules_at_their_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m = boundary_collection(tmp.path(), false);
+    for mode in MODES {
+        let a = open(&m, mode);
+        let what = format!("{mode:?}");
+        let get = |p: &str| {
+            a.get(p)
+                .unwrap()
+                .map(|c| String::from_utf8(c.into_owned()).unwrap())
+        };
+        assert!(!a.can_scan(), "{what}");
+        assert_eq!(a.is_mapped(), mode == Mode::Mapped, "{what}");
+        assert_eq!(a.collection_rows(), Some(5));
+        assert_eq!(
+            (a.header(), a.file_count(), a.block_count()),
+            (None, None, None)
+        );
+        // A replaced region: the new archive only, old files gone, new ones there.
+        assert_eq!(
+            get("map/kinki/osaka/roads.shp").as_deref(),
+            Some("new roads")
+        );
+        assert_eq!(get("map/kinki/osaka/rail.shp").as_deref(), Some("rail"));
+        assert_eq!(get("map/kinki/osaka/old.shp"), None, "{what}");
+        // Outside the region, the base; the region archive's other paths are not seen.
+        assert_eq!(get("map/kinki/kyoto/roads.shp").as_deref(), Some("kyoto"));
+        assert_eq!(get("map/kinki/kyoto/extra.shp"), None);
+        // `map/kinki/osaka` does not cover `map/kinki/osakax`.
+        assert_eq!(
+            get("map/kinki/osakax/f").as_deref(),
+            Some("not under osaka")
+        );
+        // A row path that is a file in the archive above is a directory.
+        assert_eq!(a.stat("tiles/14").unwrap(), Some(Stat::Dir));
+        assert_eq!(get("tiles/14"), None);
+        assert!(a.open_file("tiles/14").unwrap().is_none());
+        // Two rows, one archive: each reads what it owns; the third region has no row,
+        // so the base answers (and has nothing there).
+        assert_eq!(get("tiles/14/56/a.png").as_deref(), Some("56a"));
+        assert_eq!(get("tiles/14/57/b.png").as_deref(), Some("57b"));
+        assert_eq!(get("tiles/14/58/c.png"), None);
+        assert_eq!(a.stat("tiles/14/58").unwrap(), None);
+        // A row whose archive lacks its path: an empty directory; the archive's other
+        // contents are not seen, and the base's are hidden under the row.
+        assert_eq!(a.stat("tiles/15/1").unwrap(), Some(Stat::Dir));
+        assert_eq!(a.stat("tiles/15").unwrap(), Some(Stat::Dir));
+        assert_eq!(names(&a, "tiles/15/1"), Vec::<String>::new());
+        assert_eq!(get("other/f").as_deref(), Some("base other"));
+        // Listings: the owner's names plus the names rows make, a name once, rows'
+        // names as directories (the base's file `tiles/14` is not listed).
+        assert_eq!(names(&a, ""), ["readme.txt", "map/", "other/", "tiles/"]);
+        assert_eq!(names(&a, "tiles"), ["13/", "14/", "15/"]);
+        assert_eq!(names(&a, "tiles/14"), ["56/", "57/"]);
+        assert_eq!(names(&a, "map/kinki"), ["kyoto/", "osaka/", "osakax/"]);
+        assert_eq!(names(&a, "map/kinki/osaka"), ["rail.shp", "roads.shp"]);
+        assert_eq!(names(&a, "tiles/14/56"), ["a.png"]);
+        // Kinds and resuming, across the owner's names and the rows' names.
+        let l = |dir, kinds, after| -> Vec<String> {
+            listing(&a, dir, kinds, after)
+                .into_iter()
+                .map(|e| e.0)
+                .collect()
+        };
+        assert_eq!(l("tiles", Some(Kind::File), None), Vec::<String>::new());
+        assert_eq!(
+            l("tiles", Some(Kind::Dir), Some(("13", Kind::Dir))),
+            ["14", "15"]
+        );
+        assert_eq!(l("tiles", None, Some(("14", Kind::Dir))), ["15"]);
+        assert_eq!(
+            l("tiles", None, Some(("14", Kind::File))),
+            ["13", "14", "15"]
+        );
+        assert_eq!(
+            l("", None, Some(("readme.txt", Kind::File))),
+            ["map", "other", "tiles"]
+        );
+        assert_eq!(
+            l("", Some(Kind::Dir), Some(("n", Kind::Dir))),
+            ["other", "tiles"]
+        );
+        // Not a directory, or no such path: nothing to list.
+        assert_eq!(names(&a, "readme.txt"), Vec::<String>::new());
+        assert_eq!(names(&a, "nowhere"), Vec::<String>::new());
+        assert!(a.read_dir("a//b").is_err());
+        // Paths no archive can hold are simply not there.
+        for p in ["/readme.txt", "map//kinki", "map/", "map/./kinki"] {
+            assert_eq!(a.stat(p).unwrap(), None, "{p}");
+        }
+        assert_eq!(
+            a.stored_path("map/kinki").unwrap().as_deref(),
+            Some("map/kinki")
+        );
+        // Whole-archive operations are not offered.
+        assert!(matches!(a.entries(), Err(Error::Unsupported(_))));
+        assert!(matches!(a.verify(), Err(Error::Unsupported(_))));
+        let out = tmp.path().join("out");
+        assert!(matches!(
+            corfs::extract(&a, &out),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(!out.exists());
+        // get_many routes each path to its archive, in the caller's order.
+        let got: Vec<_> = a
+            .get_many(&[
+                "tiles/14/57/b.png",
+                "tiles/14",
+                "readme.txt",
+                "x",
+                "tiles/14/56/a.png",
+            ])
+            .unwrap()
+            .into_iter()
+            .map(|d| d.map(|c| c.into_owned()))
+            .collect();
+        let want: Vec<Option<Vec<u8>>> = vec![
+            Some(b"57b".to_vec()),
+            None,
+            Some(b"base readme".to_vec()),
+            None,
+            Some(b"56a".to_vec()),
+        ];
+        assert_eq!(got, want);
+    }
+}
+
+/// Without a root row, uncovered paths are not there, the rows' ancestors are, and
+/// neither reads an archive; a collection without rows is an empty root.
+#[test]
+fn no_root_row_and_no_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = pack_tree(
+        tmp.path(),
+        "r.corfs",
+        &tree(&[
+            ("tiles/14/56/25/1/2.png", Some("t")),
+            ("readme.txt", Some("x")),
+        ]),
+        false,
+        200,
+    );
+    let m = write_manifest(
+        tmp.path(),
+        "m.corfs.json",
+        &manifest(false, &[("tiles/14/56/25", &r)]),
+    );
+    let (a, c) = open_remote(tmp.path(), &m, RemoteOptions::for_collection());
+    assert_eq!(c.take(), (0, 0), "open reads no archive");
+    assert_eq!(a.stat("readme.txt").unwrap(), None);
+    assert_eq!(a.stat("tiles/14/57/25/1/2.png").unwrap(), None);
+    assert_eq!(a.stat("tiles/14").unwrap(), Some(Stat::Dir));
+    assert_eq!(names(&a, ""), ["tiles/"]);
+    assert_eq!(names(&a, "tiles/14"), ["56/"]);
+    assert_eq!(c.take(), (0, 0), "answered by the manifest alone");
+    assert_eq!(
+        a.get("tiles/14/56/25/1/2.png").unwrap().as_deref(),
+        Some(&b"t"[..])
+    );
+    assert_eq!(names(&a, "tiles/14/56/25/1"), ["2.png"]);
+
+    let m = write_manifest(tmp.path(), "empty.corfs.json", &manifest(true, &[]));
+    for mode in MODES {
+        let a = open(&m, mode);
+        assert_eq!(a.stat("").unwrap(), Some(Stat::Dir));
+        assert_eq!(a.stat("a").unwrap(), None);
+        assert!(a.read_dir("").unwrap().is_empty());
+        assert!(a.is_case_insensitive());
+        assert_eq!(a.collection_rows(), Some(0));
+    }
+}
+
+/// Case-insensitive collections fold paths to pick rows, spell the names rows make as
+/// the rows do (also over another spelling in the owner's archive), and spell the
+/// rest as the archives do.
+#[test]
+fn case_insensitive_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = pack_tree(
+        tmp.path(),
+        "base.corfs",
+        &tree(&[
+            ("TILES/x.txt", Some("x")),
+            ("TILES/14/Old.png", Some("old")),
+            ("Read.Me", Some("r")),
+        ]),
+        true,
+        200,
+    );
+    let region = pack_tree(
+        tmp.path(),
+        "region.corfs",
+        &tree(&[
+            ("tiles/14/56/A.png", Some("a")),
+            ("tiles/14/56/Sub/B.png", Some("b")),
+        ]),
+        true,
+        200,
+    );
+    let m = write_manifest(
+        tmp.path(),
+        "m.corfs.json",
+        &manifest(true, &[("", &base), ("Tiles/14/56", &region)]),
+    );
+    for mode in MODES {
+        let a = open(&m, mode);
+        // The row's spelling for the names it makes, the archives' for the rest.
+        assert_eq!(names(&a, ""), ["Read.Me", "Tiles/"]);
+        assert_eq!(names(&a, "tiles"), ["x.txt", "14/"]);
+        assert_eq!(names(&a, "TILES/14"), ["Old.png", "56/"]);
+        assert_eq!(names(&a, "tiles/14/56"), ["A.png", "Sub/"]);
+        let sp = |p: &str| a.stored_path(p).unwrap();
+        assert_eq!(
+            sp("tiles/14/56/sub/b.PNG").as_deref(),
+            Some("Tiles/14/56/Sub/B.png")
+        );
+        assert_eq!(sp("TILES/14/56").as_deref(), Some("Tiles/14/56"));
+        assert_eq!(sp("tiles/x.TXT").as_deref(), Some("Tiles/x.txt"));
+        assert_eq!(sp("tiles/14/old.png").as_deref(), Some("Tiles/14/Old.png"));
+        assert_eq!(sp("tiles/14/56/none"), None);
+        assert_eq!(
+            a.get("TILES/14/56/a.png").unwrap().as_deref(),
+            Some(&b"a"[..])
+        );
+        // Resuming after a name in another case skips it.
+        let l: Vec<String> = listing(&a, "tiles/14", None, Some(("OLD.PNG", Kind::File)))
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(l, ["56"]);
+    }
+}
+
+// ---- Collections compared with single archives -----------------------------------------
+
+/// Every path of `t` covered by `p` (on component boundaries), with `p`'s ancestors.
+fn subtree(t: &Tree, p: &str, ci: bool) -> Tree {
+    let mut out = Tree::new();
+    for (q, v) in t {
+        if covers(p, q, ci) {
+            out.insert(q.clone(), v.clone());
+        }
+    }
+    with_parents(&mut out, p);
+    if !p.is_empty() {
+        out.entry(p.to_owned()).or_insert(None);
+    }
+    out
+}
+
+fn covers(p: &str, q: &str, ci: bool) -> bool {
+    let (p, q) = if ci {
+        (p.to_ascii_lowercase(), q.to_ascii_lowercase())
+    } else {
+        (p.to_owned(), q.to_owned())
+    };
+    p.is_empty() || q == p || q.starts_with(&format!("{p}/"))
+}
+
+/// A random tree split under random directories into rows (nested, sharing archives,
+/// with or without the old contents left in the archive above) reads exactly as the
+/// tree packed whole, every way it can be opened.
+#[test]
+fn split_collections_read_as_the_whole_tree() {
+    for seed in 0..8u64 {
+        let ci = seed % 2 == 1;
+        let t = random_tree(seed);
+        let mut rng = Rng::new(seed + 7);
+        let tmp = tempfile::tempdir().unwrap();
+        let whole = pack_tree(tmp.path(), "whole.corfs", &t, ci, 200);
+        let whole = Archive::open_mapped(&tmp.path().join(&whole.name)).unwrap();
+        let dirs: Vec<&String> = t
+            .iter()
+            .filter(|(_, v)| v.is_none())
+            .map(|(p, _)| p)
+            .collect();
+        let mut rows: Vec<String> = vec![String::new()];
+        for _ in 0..1 + rng.below(4) {
+            let d = dirs[rng.below(dirs.len())].clone();
+            if !rows.iter().any(|r| r.eq_ignore_ascii_case(&d)) {
+                rows.push(d);
+            }
+        }
+        // Rows grouped into archives: some archives hold several rows' subtrees.
+        let groups = 1 + rng.below(rows.len());
+        let mut contents: Vec<Tree> = vec![Tree::new(); groups];
+        let mut of_row = Vec::new();
+        let keep_old = rng.below(2) == 0;
+        for r in &rows {
+            let g = rng.below(groups);
+            let mut part = subtree(&t, r, ci);
+            if r.is_empty() && !keep_old {
+                // The base without what the other rows hold.
+                part.retain(|q, _| {
+                    !rows
+                        .iter()
+                        .any(|o| !o.is_empty() && covers(o, q, ci) && o != q)
+                });
+            }
+            contents[g].extend(part);
+            of_row.push(g);
+        }
+        let packed: Vec<Packed> = contents
+            .iter()
+            .enumerate()
+            .map(|(g, c)| pack_tree(tmp.path(), &format!("p/{g}.corfs"), c, ci, 150 + 50 * g))
+            .collect();
+        let row_refs: Vec<(&str, &Packed)> = rows
+            .iter()
+            .zip(&of_row)
+            .map(|(r, &g)| (r.as_str(), &packed[g]))
+            .collect();
+        let m = write_manifest(tmp.path(), "m.corfs.json", &manifest(ci, &row_refs));
+        let mut all: Vec<&Tree> = vec![&t];
+        all.extend(contents.iter());
+        let (paths, dirs) = probes(&all);
+        for mode in MODES {
+            let a = open(&m, mode);
+            same(
+                &whole,
+                &a,
+                &paths,
+                &dirs,
+                &format!("seed {seed} {mode:?} rows {rows:?}"),
+            );
+        }
+    }
+}
+
+/// A row added over a region the archive above still holds: the region shows the new
+/// archive only. The expected tree is built here directly (the old tree with the
+/// region cut out and the new one put in), not by the collection's rules.
+#[test]
+fn replacing_a_region() {
+    for seed in 0..8u64 {
+        let ci = seed % 2 == 0;
+        let old = random_tree(seed);
+        let mut rng = Rng::new(seed + 99);
+        let tmp = tempfile::tempdir().unwrap();
+        // The region: a directory, or a file (the row turns it into a directory).
+        let candidates: Vec<&String> = old.keys().filter(|p| !p.starts_with("Deep")).collect();
+        let at = candidates[rng.below(candidates.len())].clone();
+        // The new region's contents (full paths), or nothing at all for an empty one.
+        let mut new_region = Tree::new();
+        if seed % 4 != 3 {
+            for (q, v) in random_tree(seed + 1000) {
+                if !q.starts_with("Deep") {
+                    new_region.insert(join(&at, &q), v);
+                }
+            }
+        }
+        let mut new_archive = new_region.clone();
+        with_parents(&mut new_archive, &join(&at, "x"));
+        new_archive.insert("zz-outside/f".into(), Some(b"not in the region".to_vec()));
+        new_archive.insert("zz-outside".into(), None);
+        let base = pack_tree(tmp.path(), "base-v1.corfs", &old, ci, 200);
+        let region = pack_tree(tmp.path(), "region-v2.corfs", &new_archive, ci, 120);
+        let m = write_manifest(
+            tmp.path(),
+            "m.corfs.json",
+            &manifest(ci, &[(&at, &region), ("", &base)]),
+        );
+        let mut expected: Tree = old.clone();
+        expected.retain(|q, _| !covers(&at, q, ci));
+        expected.insert(at.clone(), None);
+        expected.extend(new_region.clone());
+        let want = pack_tree(tmp.path(), "expected.corfs", &expected, ci, 64 << 10);
+        let want = Archive::open_mapped(&tmp.path().join(&want.name)).unwrap();
+        let (paths, dirs) = probes(&[&old, &new_archive, &expected]);
+        for mode in MODES {
+            let a = open(&m, mode);
+            same(
+                &want,
+                &a,
+                &paths,
+                &dirs,
+                &format!("seed {seed} {mode:?} region {at:?}"),
+            );
+        }
+    }
+}
+
+/// Rows only (no base): the tree is what the rows cover, plus their ancestors.
+#[test]
+fn rows_without_a_base() {
+    for seed in 20..26u64 {
+        let ci = seed % 2 == 1;
+        let t = random_tree(seed);
+        let mut rng = Rng::new(seed);
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs: Vec<&String> = t
+            .iter()
+            .filter(|(_, v)| v.is_none())
+            .map(|(p, _)| p)
+            .collect();
+        let mut rows: Vec<String> = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let d = dirs[rng.below(dirs.len())].clone();
+            if !rows.iter().any(|r| r.eq_ignore_ascii_case(&d)) {
+                rows.push(d);
+            }
+        }
+        let mut expected = Tree::new();
+        for r in &rows {
+            expected.extend(subtree(&t, r, ci));
+        }
+        let packed: Vec<Packed> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                pack_tree(
+                    tmp.path(),
+                    &format!("r{i}.corfs"),
+                    &subtree(&t, r, ci),
+                    ci,
+                    200,
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &Packed)> = rows.iter().map(String::as_str).zip(&packed).collect();
+        let m = write_manifest(tmp.path(), "m.corfs.json", &manifest(ci, &refs));
+        let want = pack_tree(tmp.path(), "expected.corfs", &expected, ci, 200);
+        let want = Archive::open_mapped(&tmp.path().join(&want.name)).unwrap();
+        let (paths, dirs) = probes(&[&t]);
+        for mode in MODES {
+            same(
+                &want,
+                &open(&m, mode),
+                &paths,
+                &dirs,
+                &format!("seed {seed} {mode:?} {rows:?}"),
+            );
+        }
+    }
+}
+
+/// Re-merging: two region archives joined with `merge`, and the rows pointed at the
+/// result. Paths do not change, and neither does anything read.
+#[test]
+fn merging_regions_changes_nothing_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = Tree::new();
+    let mut b = Tree::new();
+    for x in 0..6 {
+        for y in 0..5 {
+            let png = |r: &str| {
+                (
+                    format!("tiles/14/{r}/25/{x}/{y}.png"),
+                    Some(format!("{r}{x}{y}").into_bytes()),
+                )
+            };
+            let (p, v) = png("56");
+            with_parents(&mut a, &p);
+            a.insert(p, v);
+            let (p, v) = png("57");
+            with_parents(&mut b, &p);
+            b.insert(p, v);
+        }
+    }
+    let ra = pack_tree(tmp.path(), "r-56-v1.corfs", &a, false, 300);
+    let rb = pack_tree(tmp.path(), "r-57-v1.corfs", &b, false, 300);
+    let merged_path = tmp.path().join("r-14-v2.corfs");
+    let inputs = [tmp.path().join(&ra.name), tmp.path().join(&rb.name)];
+    merge(&inputs, &merged_path, WriteOptions::default(), |_| {
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    let h = *Archive::open_mapped(&merged_path)
+        .unwrap()
+        .header()
+        .unwrap();
+    let merged = Packed {
+        name: "r-14-v2.corfs".into(),
+        size: h.archive_length,
+        crc: h.root.crc32c,
+    };
+    let before = write_manifest(
+        tmp.path(),
+        "before.corfs.json",
+        &manifest(false, &[("tiles/14/56/25", &ra), ("tiles/14/57/25", &rb)]),
+    );
+    let after = write_manifest(
+        tmp.path(),
+        "after.corfs.json",
+        &manifest(
+            false,
+            &[("tiles/14/56/25", &merged), ("tiles/14/57/25", &merged)],
+        ),
+    );
+    let (paths, dirs) = probes(&[&a, &b]);
+    for mode in MODES {
+        same(
+            &open(&before, mode),
+            &open(&after, mode),
+            &paths,
+            &dirs,
+            &format!("{mode:?}"),
+        );
+    }
+}
+
+// ---- Archives that do not match the manifest -------------------------------------------
+
+fn collection_error(e: Error) -> String {
+    match e {
+        Error::Collection(m) => m,
+        e => panic!("expected a collection error, got {e:?}"),
+    }
+}
+
+#[test]
+fn archives_that_do_not_match_fail_on_first_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let good = pack_tree(d, "good.corfs", &tree(&[("g/f", Some("good"))]), false, 200);
+    let other = pack_tree(
+        d,
+        "other.corfs",
+        &tree(&[("o/f", Some("other"))]),
+        false,
+        200,
+    );
+    let ci = pack_tree(d, "ci.corfs", &tree(&[("c/f", Some("ci"))]), true, 200);
+    fs::write(d.join("garbage.corfs"), vec![7u8; 100]).unwrap();
+    let missing = Packed {
+        name: "missing.corfs".into(),
+        ..good.clone()
+    };
+    let wrong_size = Packed {
+        size: other.size + 1,
+        name: "other.corfs".into(),
+        crc: other.crc,
+    };
+    let wrong_crc = Packed {
+        crc: ci.crc ^ 1,
+        name: "ci.corfs".into(),
+        size: ci.size,
+    };
+    let garbage = Packed {
+        name: "garbage.corfs".into(),
+        size: 100,
+        crc: 0,
+    };
+    let rows = [
+        ("g", &good),
+        ("m", &missing),
+        ("o", &wrong_size),
+        ("x", &wrong_crc),
+        ("z", &garbage),
+    ];
+    let m = write_manifest(d, "m.corfs.json", &manifest(false, &rows));
+    // `ci.corfs` with its real pins, in a case-sensitive collection.
+    let mode_m = write_manifest(d, "mode.corfs.json", &manifest(false, &[("c", &ci)]));
+    for mode in MODES {
+        let a = open(&m, mode);
+        let what = format!("{mode:?}");
+        // What the manifest answers alone still works, and so does the good archive.
+        assert_eq!(names(&a, ""), ["g/", "m/", "o/", "x/", "z/"], "{what}");
+        assert_eq!(a.stat("m").unwrap(), Some(Stat::Dir));
+        assert_eq!(a.get("g/f").unwrap().as_deref(), Some(&b"good"[..]));
+        let e = collection_error(a.stat("m/f").unwrap_err());
+        assert!(
+            e.contains("missing.corfs") && e.contains("missing"),
+            "{what}: {e}"
+        );
+        // Not cached as "absent": still an error, the same each time.
+        assert!(a.read_dir("m").is_err(), "{what}");
+        let e = collection_error(a.get("o/f").unwrap_err());
+        assert!(
+            e.contains("other.corfs") && e.contains("bytes"),
+            "{what}: {e}"
+        );
+        let e = collection_error(a.stat("x/f").unwrap_err());
+        assert!(
+            e.contains("ci.corfs") && e.contains("CRC-32C"),
+            "{what}: {e}"
+        );
+        match a.stat("z/f").unwrap_err() {
+            Error::Corrupt { at, cause } => {
+                assert_eq!(at, "garbage.corfs", "{what}");
+                assert_eq!(cause, FormatError::BadMagic);
+            }
+            e => panic!("{what}: {e:?}"),
+        }
+        let e = collection_error(open(&mode_m, mode).stat("c/f").unwrap_err());
+        assert!(e.contains("case-insensitive"), "{what}: {e}");
+    }
+    // A missing archive put in place later is opened on the next use.
+    let a = open(&m, Mode::Mapped);
+    assert!(a.stat("m/f").is_err());
+    fs::copy(d.join("good.corfs"), d.join("missing.corfs")).unwrap();
+    assert_eq!(a.stat("m/f").unwrap(), None, "opened now; it has no m/f");
+    assert_eq!(a.stat("g/f").unwrap().map(|s| s.kind()), Some(Kind::File));
+}
+
+#[test]
+fn opening_a_bad_manifest_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = write_manifest(
+        tmp.path(),
+        "m.corfs.json",
+        "{\"format\": \"corfs-collection\"}",
+    );
+    for r in [
+        Archive::open_collection_mapped(&p),
+        Archive::open_collection_unmapped(&p),
+    ] {
+        assert!(matches!(r, Err(Error::Collection(_))));
+    }
+    let missing = tmp.path().join("none.corfs.json");
+    match Archive::open_collection_mapped(&missing) {
+        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+        _ => panic!("a missing manifest is an I/O error"),
+    }
+    let big = vec![b' '; (16 << 20) + 1];
+    let p = tmp.path().join("big.corfs.json");
+    fs::write(&p, big).unwrap();
+    assert!(matches!(
+        Archive::open_collection_mapped(&p),
+        Err(Error::Collection(_))
+    ));
+}
+
+// ---- The manifest -----------------------------------------------------------------------
+
+const GOOD: &str = r#"{"format": "corfs-collection", "version": 1, "case_insensitive": false,
+  "rows": [{"path": "", "archive": "base-v1.corfs", "size": 812345678901, "root_crc32c": 2882400018},
+           {"path": "tiles/14/56/25", "archive": "r/14.corfs", "size": 0, "root_crc32c": 4294967295}]}"#;
+
+#[test]
+fn manifests_that_parse() {
+    let m = Manifest::parse(GOOD.as_bytes()).unwrap();
+    assert!(!m.case_insensitive);
+    assert_eq!(m.rows.len(), 2);
+    assert_eq!(m.rows[1].path, "tiles/14/56/25");
+    assert_eq!(m.rows[1].archive, "r/14.corfs");
+    assert_eq!(
+        (m.rows[0].size, m.rows[1].root_crc32c),
+        (812345678901, u32::MAX)
+    );
+    // Member order, whitespace and escapes do not matter; no rows is fine; the largest
+    // size and the same archive twice with the same pins are fine.
+    let m = Manifest::parse(
+        "\r\n\t{ \"rows\" : [ {\"root_crc32c\":0,\"size\":9007199254740991,\"archive\":\"a.corfs\",\"path\":\"\\u0074iles\"},\
+          {\"path\":\"b\",\"archive\":\"a.corfs\",\"size\":9007199254740991,\"root_crc32c\":0} ] ,\
+          \"case_insensitive\" : true , \"version\" : 1 , \"format\" : \"corfs-collection\" } "
+            .as_bytes(),
+    )
+    .unwrap();
+    assert!(m.case_insensitive);
+    assert_eq!(m.rows[0].path, "tiles");
+    assert_eq!(m.rows[0].size, (1 << 53) - 1);
+    let empty = r#"{"format":"corfs-collection","version":1,"case_insensitive":false,"rows":[]}"#;
+    assert!(Manifest::parse(empty.as_bytes()).unwrap().rows.is_empty());
+    // Japanese paths, and a path that shares only a prefix with another row.
+    let m = GOOD
+        .replace("tiles/14/56/25", "日本/a")
+        .replace(r#""path": """#, r#""path": "日本/ab""#);
+    Manifest::parse(m.as_bytes()).unwrap();
+}
+
+/// Every manifest spec/collection.md §11.3 lists as invalid, and more.
+#[test]
+fn manifests_that_do_not_parse() {
+    let row = |path: &str, archive: &str| {
+        format!(
+            r#"{{"path": {}, "archive": {}, "size": 1, "root_crc32c": 2}}"#,
+            json_str(path),
+            json_str(archive)
+        )
+    };
+    let with_rows = |ci: bool, rows: &[String]| {
+        format!(
+            r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": {ci}, "rows": [{}]}}"#,
+            rows.join(",")
+        )
+    };
+    let mut bad: Vec<String> = vec![
+        GOOD.replace("\"version\": 1", "\"version\": 1.0"),
+        GOOD.replace("\"version\": 1", "\"version\": \"1\""),
+        GOOD.replace("\"version\": 1,", ""),
+        GOOD.replace("812345678901", "-0"),
+        GOOD.replace("812345678901", "1e3"),
+        GOOD.replace("812345678901", "-1"),
+        GOOD.replace("812345678901", "01"),
+        GOOD.replace("812345678901", "9007199254740992"),
+        GOOD.replace("812345678901", "99999999999999999999999"),
+        GOOD.replace("812345678901", "\"1\""),
+        GOOD.replace("4294967295", "4294967296"),
+        GOOD.replace("\"format\": \"corfs-collection\",", ""),
+        GOOD.replace("corfs-collection", "corfs"),
+        GOOD.replace("\"case_insensitive\": false", "\"case_insensitive\": 0"),
+        GOOD.replace("\"case_insensitive\": false,", ""),
+        GOOD.replace("\"rows\"", "\"Rows\""),
+        GOOD.replace("\"size\": 0,", "\"size\": 0, \"comment\": \"x\","),
+        GOOD.replace(", \"root_crc32c\": 4294967295", ""),
+        GOOD.replace("\"size\": 0,", "\"size\": 0, \"size\": 0,"),
+        GOOD.replace("{\"format\"", "{\"x\": null, \"format\""),
+        format!("\u{feff}{GOOD}"),
+        format!("[{GOOD}]"),
+        format!("{GOOD} {{}}"),
+        GOOD.replace("\"r/14.corfs\"", "\"r/14\\ud800.corfs\""),
+        GOOD.replace("\"rows\": [", "\"rows\": {")
+            .replace("]}", "}}"),
+        GOOD.replace("{\"path\": \"\",", "[\"path\", \"\",")
+            .replace("2882400018}", "2882400018]"),
+        String::new(),
+        "{".into(),
+        "null".into(),
+    ];
+    for p in [
+        "/tiles", "tiles/", "a//b", "a/../b", "a/./b", ".", "a\u{0}b",
+    ] {
+        bad.push(with_rows(false, &[row(p, "a.corfs")]));
+    }
+    let long = "a".repeat(4096);
+    for r in [
+        "../base.corfs",
+        "/data/a.corfs",
+        "https://example.com/a.corfs",
+        "a\\b.corfs",
+        "C:a.corfs",
+        "a b.corfs",
+        "a%20b.corfs",
+        "a?b.corfs",
+        "a#b.corfs",
+        "日本.corfs",
+        "",
+        "a/",
+        "./a.corfs",
+        long.as_str(),
+    ] {
+        bad.push(with_rows(false, &[row("p", r)]));
+    }
+    bad.push(with_rows(
+        false,
+        &[row("a", "x.corfs"), row("a", "y.corfs")],
+    ));
+    bad.push(with_rows(
+        true,
+        &[row("Tiles", "x.corfs"), row("tiles", "y.corfs")],
+    ));
+    bad.push(with_rows(
+        true,
+        &[row("Tiles/a", "x.corfs"), row("tiles/b", "y.corfs")],
+    ));
+    bad.push(with_rows(
+        true,
+        &[row("Tiles", "x.corfs"), row("tiles/b", "y.corfs")],
+    ));
+    bad.push(with_rows(
+        false,
+        &[
+            row("a", "x.corfs"),
+            r#"{"path": "b", "archive": "x.corfs", "size": 2, "root_crc32c": 2}"#.into(),
+        ],
+    ));
+    for (i, text) in bad.iter().enumerate() {
+        match Manifest::parse(text.as_bytes()) {
+            Err(Error::Collection(_)) => {}
+            r => panic!("#{i} {text:?}: {r:?}"),
+        }
+    }
+    // Case-sensitive: `Tiles` and `tiles` are different rows.
+    Manifest::parse(
+        with_rows(false, &[row("Tiles", "x.corfs"), row("tiles/b", "y.corfs")]).as_bytes(),
+    )
+    .unwrap();
+    // Another version: told apart from an invalid manifest, even with members a
+    // version 1 manifest would not have.
+    for v in ["2", "0", "99999999999"] {
+        let text = GOOD.replace(
+            "\"version\": 1",
+            &format!("\"version\": {v}, \"new\": {{\"x\": [1]}}"),
+        );
+        match Manifest::parse(text.as_bytes()) {
+            Err(Error::Corrupt {
+                cause: FormatError::UnsupportedVersion(_),
+                ..
+            }) => {}
+            r => panic!("version {v}: {r:?}"),
+        }
+    }
+}
+
+#[test]
+fn spec_examples_parse() {
+    let spec =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/collection.md"))
+            .unwrap();
+    let mut n = 0;
+    for block in spec.split("```json\n").skip(1) {
+        let block = block.split("```").next().unwrap();
+        // The fragment of re-pointed rows is not a whole manifest.
+        if block.trim_start().starts_with('{') && block.contains("\"format\"") {
+            Manifest::parse(block.as_bytes()).unwrap();
+            n += 1;
+        }
+    }
+    assert_eq!(n, 3);
+    assert_eq!(
+        resolve_url(
+            "https://example.com/maps/world.corfs.json?sv=1&sig=x",
+            "r/14.corfs"
+        ),
+        "https://example.com/maps/r/14.corfs?sv=1&sig=x"
+    );
+}
+
+// ---- Requests, caching and threads -----------------------------------------------------
+
+/// Tiles of about 3 KB: `tiles/14/{region}/25/{x}/{y}.png`, 16 x 16 per region.
+fn tiles(regions: &[&str], seed: u8) -> Tree {
+    let mut t = Tree::new();
+    for r in regions {
+        for x in 0..16 {
+            for y in 0..16 {
+                let p = format!("tiles/14/{r}/25/{x}/{y}.png");
+                let len = 2000 + (x * 16 + y) * 8;
+                let data = (0..len).map(|i| (i as u8) ^ seed ^ (x as u8)).collect();
+                with_parents(&mut t, &p);
+                t.insert(p, Some(data));
+            }
+        }
+    }
+    t
+}
+
+/// Requests and bytes of each step of reading a remote collection (no time is
+/// measured). The numbers are recorded in docs/roadmap.md.
+#[test]
+fn requests_of_a_remote_collection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let base = pack_tree(
+        d,
+        "base-v1.corfs",
+        &tiles(&["55", "56", "57"], 1),
+        false,
+        64 << 10,
+    );
+    let region = pack_tree(d, "r-56-v2.corfs", &tiles(&["56"], 2), false, 64 << 10);
+    let m = write_manifest(
+        d,
+        "m.corfs.json",
+        &manifest(false, &[("", &base), ("tiles/14/56/25", &region)]),
+    );
+    let (a, c) = open_remote(d, &m, RemoteOptions::for_collection());
+    let mut rows = Vec::new();
+    let mut step = |what: &str, r: (u64, u64)| {
+        println!("{what}: {} requests, {} bytes", r.0, r.1);
+        rows.push(r);
+    };
+    step("open (manifest given)", c.take());
+    a.get("tiles/14/56/25/3/4.png").unwrap().unwrap();
+    step("first tile of an archive", c.take());
+    a.get("tiles/14/56/25/3/5.png").unwrap().unwrap();
+    step("second tile, same archive", c.take());
+    a.get("tiles/14/55/25/3/4.png").unwrap().unwrap();
+    step("first tile of the base", c.take());
+    a.read_dir("tiles/14").unwrap();
+    step("list the parent (base open)", c.take());
+    a.read_dir("tiles/14/56/25/3").unwrap();
+    step("list a directory of the region", c.take());
+    assert_eq!(a.stat("tiles/14/56").unwrap(), Some(Stat::Dir));
+    step("stat a directory rows make", c.take());
+    let region_size = region.size;
+    // The first tile: open (a 16 KiB prefix holds header and root), one block, the tile.
+    assert_eq!(rows[0], (0, 0));
+    assert_eq!(rows[1].0, 3);
+    assert_eq!(rows[2].0, 1, "the block is cached");
+    assert_eq!(rows[3].0, 3);
+    assert_eq!(rows[6], (0, 0));
+    assert!(
+        rows[1].1 < (16 << 10) + 2 * (64 << 10) + 4096,
+        "{rows:?} {region_size}"
+    );
+
+    // No base row: a path no row covers costs nothing.
+    let m2 = write_manifest(
+        d,
+        "regions.corfs.json",
+        &manifest(false, &[("tiles/14/56/25", &region)]),
+    );
+    let (a, c) = open_remote(d, &m2, RemoteOptions::for_collection());
+    assert_eq!(a.get("tiles/14/57/25/3/4.png").unwrap(), None);
+    assert_eq!(a.read_dir("tiles/14").unwrap().len(), 1);
+    let none = c.take();
+    println!(
+        "tile under no row, and listing its parent: {} requests, {} bytes",
+        none.0, none.1
+    );
+    assert_eq!(none, (0, 0));
+
+    // The default 64 KiB prefix would fetch four times the bytes to open the region.
+    let (a, c) = open_remote(d, &m2, RemoteOptions::default());
+    a.get("tiles/14/56/25/3/4.png").unwrap().unwrap();
+    let wide = c.take();
+    println!(
+        "first tile with a 64 KiB prefix: {} requests, {} bytes",
+        wide.0, wide.1
+    );
+    assert_eq!(wide.0, 3);
+    assert!(wide.1 > rows[1].1 + (40 << 10), "{wide:?} vs {:?}", rows[1]);
+}
+
+/// One block cache for all archives: with room for one block, reading archives in
+/// turn refetches; with room for both, it does not.
+#[test]
+fn archives_share_the_block_cache_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let a1 = pack_tree(d, "a.corfs", &tiles(&["1"], 3), false, 64 << 10);
+    let a2 = pack_tree(d, "b.corfs", &tiles(&["2"], 4), false, 64 << 10);
+    let m = write_manifest(
+        d,
+        "m.corfs.json",
+        &manifest(false, &[("tiles/14/1", &a1), ("tiles/14/2", &a2)]),
+    );
+    let block = |name: &str| {
+        let bytes = fs::read(d.join(name)).unwrap();
+        common::blocks(&bytes)
+            .iter()
+            .map(|(_, e)| e.length as usize)
+            .max()
+            .unwrap()
+    };
+    let one = block("a.corfs").max(block("b.corfs"));
+    let run = |cap: usize| {
+        let opts = RemoteOptions {
+            block_cache_bytes: cap,
+            ..RemoteOptions::for_collection()
+        };
+        let (a, c) = open_remote(d, &m, opts);
+        for p in ["tiles/14/1/25/0/0.png", "tiles/14/2/25/0/0.png"] {
+            a.get(p).unwrap().unwrap();
+        }
+        c.take();
+        // Same blocks again: only the files' bodies, unless a block was evicted.
+        for p in ["tiles/14/1/25/0/1.png", "tiles/14/2/25/0/1.png"] {
+            a.get(p).unwrap().unwrap();
+        }
+        c.take().0
+    };
+    assert_eq!(run(2 * one + 1024), 2, "both blocks fit the shared budget");
+    assert_eq!(
+        run(one),
+        4,
+        "one budget for both archives: each evicts the other"
+    );
+}
+
+/// Threads that use an archive for the first time together open it once.
+#[test]
+fn first_use_from_many_threads_opens_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let r = pack_tree(d, "r.corfs", &tiles(&["1"], 5), false, 64 << 10);
+    let m = write_manifest(d, "m.corfs.json", &manifest(false, &[("tiles", &r)]));
+    let text = fs::read(&m).unwrap();
+    let opened = Arc::new(AtomicU64::new(0));
+    let (dir, o) = (d.to_owned(), opened.clone());
+    let a = Archive::open_collection_remote(
+        &text,
+        move |r| {
+            o.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(Src::new(fs::read(dir.join(r))?))
+        },
+        RemoteOptions::for_collection(),
+    )
+    .unwrap();
+    let barrier = Barrier::new(8);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (a, barrier) = (&a, &barrier);
+            s.spawn(move || {
+                barrier.wait();
+                let p = format!("tiles/14/1/25/{i}/{i}.png");
+                assert!(a.get(&p).unwrap().is_some());
+            });
+        }
+    });
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+}
+
+/// What each step of a lookup reads, per archive: the rows pick one archive only.
+#[test]
+fn a_lookup_reads_one_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let base = pack_tree(d, "base.corfs", &tiles(&["1", "2"], 6), false, 64 << 10);
+    let r = pack_tree(d, "r.corfs", &tiles(&["2"], 7), false, 64 << 10);
+    let m = write_manifest(
+        d,
+        "m.corfs.json",
+        &manifest(false, &[("", &base), ("tiles/14/2", &r)]),
+    );
+    let text = fs::read(&m).unwrap();
+    let log: Arc<std::sync::Mutex<BTreeMap<String, u64>>> = Arc::default();
+    let (dir, l) = (d.to_owned(), log.clone());
+    let a = Archive::open_collection_remote(
+        &text,
+        move |r| {
+            *l.lock().unwrap().entry(r.to_owned()).or_default() += 1;
+            Ok(Src::new(fs::read(dir.join(r))?))
+        },
+        RemoteOptions::for_collection(),
+    )
+    .unwrap();
+    // Missing in the region: the base (which has it) is not asked.
+    assert_eq!(a.get("tiles/14/2/25/99/0.png").unwrap(), None);
+    assert_eq!(log.lock().unwrap().keys().collect::<Vec<_>>(), ["r.corfs"]);
+}
+
+// ---- Over HTTP --------------------------------------------------------------------------
+
+#[cfg(feature = "http")]
+mod http {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    /// Serves the files of a directory with `Range` requests, and logs each request
+    /// target (path and query).
+    fn serve(root: PathBuf) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (root, l) = (root.clone(), l.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    r.read_line(&mut first).unwrap();
+                    let target = first.split(' ').nth(1).unwrap_or("/").to_owned();
+                    let mut range = None;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                            range = Some(v.trim().to_owned());
+                        }
+                    }
+                    l.lock().unwrap().push(target.clone());
+                    let path = target.split('?').next().unwrap().trim_start_matches('/');
+                    let mut out = stream;
+                    let Ok(data) = fs::read(root.join(path)) else {
+                        let _ = out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    };
+                    let range = range.unwrap();
+                    let (a, b) = range
+                        .strip_prefix("bytes=")
+                        .unwrap()
+                        .split_once('-')
+                        .unwrap();
+                    let a: usize = a.parse().unwrap();
+                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let body = &data[a..=b];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        body.len()
+                    );
+                    let _ = out.write_all(head.as_bytes());
+                    let _ = out.write_all(body);
+                });
+            }
+        });
+        (format!("http://{addr}"), log)
+    }
+
+    #[test]
+    fn a_collection_by_url_keeps_the_query() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("maps");
+        fs::create_dir_all(&d).unwrap();
+        let m = boundary_collection(&d, false);
+        let (host, log) = serve(tmp.path().to_owned());
+        let url = format!("{host}/maps/m.corfs.json?tok=a%2Fb#frag");
+        let a = Archive::open_collection_url(&url).unwrap();
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["/maps/m.corfs.json?tok=a%2Fb"]
+        );
+        let local = open(&m, Mode::Mapped);
+        let t = |p: &str| a.get(p).unwrap().map(|c| c.into_owned());
+        assert_eq!(
+            t("tiles/14/56/a.png"),
+            local
+                .get("tiles/14/56/a.png")
+                .unwrap()
+                .map(|c| c.into_owned())
+        );
+        assert_eq!(names(&a, ""), names(&local, ""));
+        let targets = log.lock().unwrap().clone();
+        assert!(
+            targets.iter().skip(1).all(|t| t.ends_with("?tok=a%2Fb")),
+            "{targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.starts_with("/maps/v2/tiles-14.corfs?"))
+        );
+        assert!(Archive::open_collection_url(&format!("{host}/maps/none.json")).is_err());
+    }
+}

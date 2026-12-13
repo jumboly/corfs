@@ -127,7 +127,7 @@ fn cut(k: &[u8]) -> &[u8] {
 /// in both case modes.
 fn rebuilt_keys_are_stored_keys(path: &Path, a: &Archive) {
     let stored = stored_keys(&fs::read(path).unwrap());
-    let ci = a.header().case_insensitive;
+    let ci = a.header().unwrap().case_insensitive;
     let mut e = a.entries().unwrap();
     let mut i = 0;
     while let Some(entry) = e.next().unwrap() {

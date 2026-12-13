@@ -1,8 +1,10 @@
 //! Native CORFS driver: build archives, read them ([`Archive`]) through one shared mmap
-//! or byte-range requests ([`remote`]), extract them.
+//! or byte-range requests ([`remote`]), alone or several as one ([`collection`]),
+//! extract them.
 //!
 //! The format itself (`spec/format.md`) lives in `corfs-core`; this crate only adds I/O.
 
+pub mod collection;
 pub mod diff;
 mod extract;
 mod index;
@@ -42,9 +44,14 @@ pub enum Error {
     InvalidInput(String),
     /// A range request failed, or its source broke the [`remote::RangeSource`] contract.
     Remote(String),
-    /// The operation needs a local archive (see [`Archive`]); this one is read
-    /// through range requests.
+    /// The operation needs a single local archive (see [`Archive`]); this one is read
+    /// through range requests, or is a collection.
     Unsupported(&'static str),
+    /// A collection's manifest is invalid, or an archive it names cannot be used: it is
+    /// missing, or does not match its row (size, root CRC-32C, case mode). See
+    /// `spec/collection.md`. A manifest of an unsupported version is instead
+    /// [`Error::Corrupt`] with [`FormatError::UnsupportedVersion`].
+    Collection(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -58,6 +65,7 @@ impl fmt::Display for Error {
             Error::InvalidInput(s) => f.write_str(s),
             Error::Remote(s) => write!(f, "remote read failed: {s}"),
             Error::Unsupported(s) => f.write_str(s),
+            Error::Collection(s) => f.write_str(s),
         }
     }
 }
@@ -67,7 +75,10 @@ impl std::error::Error for Error {
         match self {
             Error::Io(e) => Some(e),
             Error::Format(e) | Error::Corrupt { cause: e, .. } => Some(e),
-            Error::InvalidInput(_) | Error::Remote(_) | Error::Unsupported(_) => None,
+            Error::InvalidInput(_)
+            | Error::Remote(_)
+            | Error::Unsupported(_)
+            | Error::Collection(_) => None,
         }
     }
 }

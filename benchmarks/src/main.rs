@@ -171,7 +171,7 @@ fn open_bench(kind: &str, path: &Path) {
                 "open corfs first: time_us={:.1} maxrss_delta_KB={} files={}",
                 d.as_secs_f64() * 1e6,
                 (maxrss() - before) / 1024,
-                a.file_count()
+                a.file_count().unwrap()
             );
             let mut v: Vec<f64> = (0..50)
                 .map(|_| {
@@ -827,14 +827,14 @@ fn b_query(path: &Path, lookups: usize) {
         })
         .collect();
     v.sort_by(f64::total_cmp);
-    let n = a.file_count();
+    let n = a.file_count().unwrap();
     println!(
         "b-open repeat(20): min_us={:.1} median_us={:.1} files={n} blocks={} root_table_bytes={} archive_bytes={}",
         v[0],
         v[10],
-        a.block_count(),
-        a.header().root.length,
-        a.header().archive_length
+        a.block_count().unwrap(),
+        a.header().unwrap().root.length,
+        a.header().unwrap().archive_length
     );
 
     // Warm-up scan: the archive was usually just written, or evicted by another process,
@@ -1061,7 +1061,7 @@ fn b_remote(path: &Path, ops: &[&str]) {
     println!(
         "b-remote open: requests={n} bytes={b} time_ms={:.3} blocks={}",
         d.as_secs_f64() * 1e3,
-        r.block_count()
+        r.block_count().unwrap()
     );
     for op in ops {
         let r = open();
@@ -1114,10 +1114,10 @@ fn lookup_anatomy(path: &Path, reads: usize) {
     let seq: Vec<&str> = (0..reads)
         .map(|_| paths[rng.below(paths.len() as u64) as usize].as_str())
         .collect();
-    let ci = a.header().case_insensitive;
+    let ci = a.header().unwrap().case_insensitive;
     // The index alone (blocks + root) read into memory: it is all a lookup touches.
     let bytes = fs::read(path).unwrap();
-    let root = Table::parse(&bytes[a.header().root.offset as usize..]).unwrap();
+    let root = Table::parse(&bytes[a.header().unwrap().root.offset as usize..]).unwrap();
     let block = |i: usize| {
         let e = root.extent(i).unwrap();
         Table::parse(&bytes[e.offset as usize..(e.offset + e.length) as usize]).unwrap()

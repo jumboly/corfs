@@ -152,7 +152,7 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
     write(&dst, ci(64), &sample());
     let local = Archive::open_mapped(&dst).unwrap();
     local.verify().unwrap();
-    assert!(local.header().case_insensitive);
+    assert!(local.header().unwrap().case_insensitive);
     let bytes = fs::read(&dst).unwrap();
     let remote = Archive::open_remote(Mem::new(bytes.clone()), RemoteOptions::default()).unwrap();
 
@@ -405,7 +405,7 @@ fn writer_order_and_pack_dir_agree() {
     pack_dir(&src, &packed, ci(64)).unwrap();
     // `pack_dir` reserves room for the root (data starts after it); match it by hand.
     let a = Archive::open_mapped(&packed).unwrap();
-    assert_eq!(a.header().root.offset, 64, "front root");
+    assert_eq!(a.header().unwrap().root.offset, 64, "front root");
     let mut e = a.entries().unwrap();
     let mut data_start = u64::MAX;
     while let Some(entry) = e.next().unwrap() {
@@ -521,7 +521,7 @@ fn unflagged_archives_stay_case_sensitive() {
     );
     let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
-    assert!(!a.header().case_insensitive);
+    assert!(!a.header().unwrap().case_insensitive);
     assert_eq!(a.get("README").unwrap().as_deref(), Some(&b"x"[..]));
     assert_eq!(a.get("Readme").unwrap().as_deref(), Some(&b"y"[..]));
     assert_eq!(a.get("readme").unwrap(), None);
@@ -596,7 +596,7 @@ fn remote_full_listing_fetches_blocks_not_directories() {
     walk(&a, "", &mut n);
     assert_eq!(n, 400);
     let fetches = src.take().len();
-    let blocks = a.block_count();
+    let blocks = a.block_count().unwrap();
     eprintln!("full listing: {fetches} fetches, {blocks} blocks, 800 directories");
     assert!(fetches <= blocks, "{fetches} fetches for {blocks} blocks");
     assert!(blocks < 400, "{blocks}");

@@ -64,8 +64,8 @@ pub fn diff<B>(
     mut f: impl FnMut(Change<'_>) -> ControlFlow<B>,
 ) -> Result<ControlFlow<B>> {
     let (old_entries, new_entries) = (old.entries()?, new.entries()?);
-    let ci = old.header().case_insensitive;
-    if ci != new.header().case_insensitive {
+    let ci = old.is_case_insensitive();
+    if ci != new.is_case_insensitive() {
         return Err(Error::InvalidInput(
             "cannot compare an archive packed with --ignore-case with one packed without it: \
              their entries are in different orders and match differently"

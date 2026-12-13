@@ -20,8 +20,8 @@ pub use http::HttpSource;
 
 use crate::index::{self, Index};
 use crate::{Error, Result};
-use corfs_core::{Extent, Header, MAX_BLOCK_LEN, Table, crc32c};
-use std::collections::HashMap;
+use corfs_core::{Extent, HEADER_LEN, Header, MAX_BLOCK_LEN, Table, crc32c};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The one abstraction: something that can return a byte range of an immutable object.
@@ -41,11 +41,19 @@ pub trait RangeSource: Send + Sync {
     }
 }
 
-/// What `open` fetches first. The standard writer puts the root right after the header
-/// when it fits its reservation, so roots up to about this size (archives up to a few
-/// million entries with 64 KiB blocks) need no second request. A larger prefix would
-/// spare the second request for bigger roots but costs transfer on every open.
+/// What `open` fetches first by default. The standard writer puts the root right after
+/// the header when it fits its reservation, so roots up to about this size (archives up
+/// to a few million entries with 64 KiB blocks) need no second request. A larger prefix
+/// would spare the second request for bigger roots but costs transfer on every open.
 const OPEN_PREFIX: u64 = 64 << 10;
+
+/// [`RemoteOptions::for_collection`]'s prefix. A collection opens many archives, most
+/// of them parts of a larger whole, and each open fetches the prefix once. 16 KiB still
+/// holds the header and a front root of about 400 index blocks (archives up to roughly
+/// a million tile-like entries with 64 KiB blocks, scaled from the 64 KiB estimate
+/// above); a larger archive costs one more request at its open, which is small next to
+/// its size, while a small one no longer transfers 48 KiB of file data it may not use.
+const COLLECTION_OPEN_PREFIX: u64 = 16 << 10;
 
 /// Largest request [`Archive::get_many`](crate::Archive::get_many) makes by merging files. It bounds the
 /// temporary buffer that merged files share before they are sliced apart; a file
@@ -64,6 +72,12 @@ pub struct RemoteOptions {
     /// network's latency and bandwidth; the default (64 KiB) is a guess that has not
     /// been validated by timing. 0 still merges files that are directly adjacent.
     pub merge_gap_bytes: u64,
+    /// Bytes fetched by the first request of an open, which yields the header and,
+    /// when the root lies at the front and within them, the root table (otherwise one
+    /// more request fetches the rest of the root). At least the 64-byte header is
+    /// always fetched. Default 64 KiB; [`for_collection`](Self::for_collection) uses
+    /// less.
+    pub open_prefix_bytes: u64,
 }
 
 impl Default for RemoteOptions {
@@ -72,6 +86,20 @@ impl Default for RemoteOptions {
             block_cache_bytes: 64 << 20,
             max_root_bytes: 256 << 20,
             merge_gap_bytes: 64 << 10,
+            open_prefix_bytes: OPEN_PREFIX,
+        }
+    }
+}
+
+impl RemoteOptions {
+    /// The defaults for the archives of a collection: as [`Default`], but a 16 KiB
+    /// open prefix, since a collection opens many (often small) archives.
+    /// [`block_cache_bytes`](Self::block_cache_bytes) bounds the index blocks of all
+    /// of the collection's archives together, not of each.
+    pub fn for_collection() -> Self {
+        RemoteOptions {
+            open_prefix_bytes: COLLECTION_OPEN_PREFIX,
+            ..Default::default()
         }
     }
 }
@@ -81,22 +109,38 @@ pub(crate) struct Remote {
     source: Box<dyn RangeSource>,
     header: Header,
     root: Vec<u8>,
-    cache: BlockCache,
+    /// Possibly shared with the other archives of a collection, which is why its
+    /// keys carry `cache_id` along with the block number.
+    cache: Arc<BlockCache>,
+    cache_id: usize,
     merge_gap: u64,
 }
 
 impl Remote {
     pub(crate) fn open(source: Box<dyn RangeSource>, opts: RemoteOptions) -> Result<Remote> {
-        let prefix = source.read_prefix(OPEN_PREFIX)?;
+        let cache = Arc::new(BlockCache::new(opts.block_cache_bytes));
+        Self::open_in(source, opts, cache, 0)
+    }
+
+    /// Opens with index blocks kept in `cache` under `cache_id`, which must differ from
+    /// the ids of the other archives using the same cache.
+    pub(crate) fn open_in(
+        source: Box<dyn RangeSource>,
+        opts: RemoteOptions,
+        cache: Arc<BlockCache>,
+        cache_id: usize,
+    ) -> Result<Remote> {
+        let want = opts.open_prefix_bytes.max(HEADER_LEN as u64);
+        let prefix = source.read_prefix(want)?;
         let got = prefix.len() as u64;
-        if got > OPEN_PREFIX {
+        if got > want {
             return Err(Error::Remote(format!(
-                "range source returned {got} bytes for a prefix of at most {OPEN_PREFIX}"
+                "range source returned {got} bytes for a prefix of at most {want}"
             )));
         }
         let header = Header::parse(&prefix)?;
         // A short prefix is the whole object, which gives its length for free.
-        let whole = (got < OPEN_PREFIX).then_some(got);
+        let whole = (got < want).then_some(got);
         if source
             .total_len()
             .or(whole)
@@ -128,7 +172,8 @@ impl Remote {
             source,
             header,
             root,
-            cache: BlockCache::new(opts.block_cache_bytes),
+            cache,
+            cache_id,
             merge_gap: opts.merge_gap_bytes,
         })
     }
@@ -219,7 +264,7 @@ impl Remote {
     /// readers check every block they fetch).
     fn fetch_block(&self, i: usize) -> Result<Arc<[u8]>> {
         let e = self.root()?.extent(i)?;
-        self.cache.get_or_load(i, || {
+        self.cache.get_or_load((self.cache_id, i), || {
             let at = || format!("index block {i}");
             let corrupt = |cause| Error::Corrupt { at: at(), cause };
             if e.length > MAX_BLOCK_LEN {
@@ -378,20 +423,27 @@ fn read_exact(source: &dyn RangeSource, offset: u64, len: u64) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-/// Byte-bounded LRU of index blocks with single-flight loading.
+/// Byte-bounded LRU of index blocks with single-flight loading, keyed by (archive id,
+/// block number) so that the archives of a collection can share one budget.
 ///
 /// The lock is never held while loading, so one slow fetch does not block lookups
 /// that hit the cache. Concurrent requests for a block being loaded wait for that
 /// load instead of issuing their own.
-struct BlockCache {
+pub(crate) struct BlockCache {
     cap: usize,
     state: Mutex<CacheState>,
     loaded: Condvar,
 }
 
+type BlockKey = (usize, usize);
+
 #[derive(Default)]
 struct CacheState {
-    slots: HashMap<usize, Slot>,
+    slots: HashMap<BlockKey, Slot>,
+    /// Ready slots by `last_use`, oldest first: eviction takes the first instead of
+    /// scanning every slot, which matters once a shared budget holds the many small
+    /// blocks of many small archives.
+    order: BTreeMap<u64, BlockKey>,
     bytes: usize,
     clock: u64,
 }
@@ -402,7 +454,7 @@ enum Slot {
 }
 
 impl BlockCache {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         BlockCache {
             cap,
             state: Mutex::default(),
@@ -418,28 +470,34 @@ impl BlockCache {
 
     fn get_or_load(
         &self,
-        key: usize,
+        key: BlockKey,
         load: impl FnOnce() -> Result<Arc<[u8]>>,
     ) -> Result<Arc<[u8]>> {
-        let mut st = self.lock();
+        let mut guard = self.lock();
         loop {
+            let st = &mut *guard;
             st.clock += 1;
             let now = st.clock;
             match st.slots.get_mut(&key) {
                 Some(Slot::Ready { data, last_use }) => {
+                    st.order.remove(last_use);
+                    st.order.insert(now, key);
                     *last_use = now;
                     return Ok(Arc::clone(data));
                 }
                 Some(Slot::Loading) => {
-                    st = self.loaded.wait(st).unwrap_or_else(PoisonError::into_inner);
+                    guard = self
+                        .loaded
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
                 // After a failed load the slot is gone, so a waiter ends up here and
                 // retries the load itself instead of hanging or inheriting the error.
                 None => break,
             }
         }
-        st.slots.insert(key, Slot::Loading);
-        drop(st);
+        guard.slots.insert(key, Slot::Loading);
+        drop(guard);
         let mut pending = Pending {
             cache: self,
             key,
@@ -455,38 +513,33 @@ impl BlockCache {
 /// wakes the waiters; failures are not cached.
 struct Pending<'a> {
     cache: &'a BlockCache,
-    key: usize,
+    key: BlockKey,
     data: Option<Arc<[u8]>>,
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         let cap = self.cache.cap;
-        let mut st = self.cache.lock();
+        let mut guard = self.cache.lock();
+        let st = &mut *guard;
         st.slots.remove(&self.key);
         // A block larger than the whole cache is returned but not kept.
         if let Some(data) = self.data.take().filter(|d| d.len() <= cap) {
             st.clock += 1;
             st.bytes += data.len();
             let last_use = st.clock;
+            st.order.insert(last_use, self.key);
             st.slots.insert(self.key, Slot::Ready { data, last_use });
             while st.bytes > cap {
-                // O(n) scan: entries are index blocks, so there are few of them.
-                let victim = st
-                    .slots
-                    .iter()
-                    .filter_map(|(k, s)| match s {
-                        Slot::Ready { last_use, .. } => Some((*last_use, *k)),
-                        Slot::Loading => None,
-                    })
-                    .min();
-                let Some((_, k)) = victim else { break };
+                let Some((_, k)) = st.order.pop_first() else {
+                    break;
+                };
                 if let Some(Slot::Ready { data, .. }) = st.slots.remove(&k) {
                     st.bytes -= data.len();
                 }
             }
         }
-        drop(st);
+        drop(guard);
         self.cache.loaded.notify_all();
     }
 }
@@ -501,43 +554,64 @@ mod tests {
 
     fn cached(c: &BlockCache) -> (Vec<usize>, usize) {
         let st = c.lock();
-        let mut keys: Vec<usize> = st.slots.keys().copied().collect();
+        let mut keys: Vec<usize> = st.slots.keys().map(|k| k.1).collect();
         keys.sort();
+        assert_eq!(
+            st.order.len(),
+            st.slots.len(),
+            "every ready slot is ordered"
+        );
         (keys, st.bytes)
+    }
+
+    #[test]
+    fn archives_share_one_budget() {
+        let c = BlockCache::new(100);
+        // Same block number, different archives: two entries, not one.
+        c.get_or_load((0, 7), || block(40)).unwrap();
+        c.get_or_load((1, 7), || block(40)).unwrap();
+        c.get_or_load((0, 7), || panic!("cached")).unwrap();
+        // The third archive's block evicts the least recent one, of another archive.
+        c.get_or_load((2, 7), || block(40)).unwrap();
+        let st = c.lock();
+        let mut keys: Vec<_> = st.slots.keys().copied().collect();
+        keys.sort();
+        assert_eq!(keys, vec![(0, 7), (2, 7)]);
+        assert_eq!(st.bytes, 80);
     }
 
     #[test]
     fn lru_bound_and_eviction() {
         let c = BlockCache::new(100);
-        c.get_or_load(1, || block(40)).unwrap();
-        c.get_or_load(2, || block(40)).unwrap();
-        c.get_or_load(1, || panic!("cached")).unwrap(); // 2 is now least recent
-        c.get_or_load(3, || block(40)).unwrap();
+        c.get_or_load((0, 1), || block(40)).unwrap();
+        c.get_or_load((0, 2), || block(40)).unwrap();
+        c.get_or_load((0, 1), || panic!("cached")).unwrap(); // 2 is now least recent
+        c.get_or_load((0, 3), || block(40)).unwrap();
         assert_eq!(cached(&c), (vec![1, 3], 80));
         // Larger than the cache: returned, not kept, nothing evicted.
-        assert_eq!(c.get_or_load(4, || block(101)).unwrap().len(), 101);
+        assert_eq!(c.get_or_load((0, 4), || block(101)).unwrap().len(), 101);
         assert_eq!(cached(&c), (vec![1, 3], 80));
         // Exactly the cap evicts everything else.
-        c.get_or_load(5, || block(100)).unwrap();
+        c.get_or_load((0, 5), || block(100)).unwrap();
         assert_eq!(cached(&c), (vec![5], 100));
     }
 
     #[test]
     fn failure_is_not_cached() {
         let c = BlockCache::new(100);
-        let err = c.get_or_load(1, || Err(Error::Remote("boom".into())));
+        let err = c.get_or_load((0, 1), || Err(Error::Remote("boom".into())));
         assert!(err.is_err());
         assert_eq!(cached(&c), (vec![], 0));
-        assert_eq!(c.get_or_load(1, || block(3)).unwrap().len(), 3);
+        assert_eq!(c.get_or_load((0, 1), || block(3)).unwrap().len(), 3);
     }
 
     #[test]
     fn panicking_loader_releases_the_slot() {
         let c = BlockCache::new(100);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            c.get_or_load(1, || panic!("loader panicked"))
+            c.get_or_load((0, 1), || panic!("loader panicked"))
         }));
         assert!(r.is_err());
-        assert_eq!(c.get_or_load(1, || block(3)).unwrap().len(), 3);
+        assert_eq!(c.get_or_load((0, 1), || block(3)).unwrap().len(), 3);
     }
 }

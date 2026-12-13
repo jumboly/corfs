@@ -45,6 +45,8 @@ pub const CORFS_LIST_FILES: i32 = 1;
 pub const CORFS_LIST_DIRS: i32 = 2;
 pub const CORFS_LIST_ALL: i32 = 3;
 
+pub const CORFS_UNKNOWN: u64 = u64::MAX;
+
 /// Entries fetched per refill of a [`CorfsDir`]. The listing is resumed after the last
 /// entry for each batch (one root search and one block), so this bounds the memory of
 /// a listing of any size while keeping that restart cost rare.
@@ -103,12 +105,18 @@ fn code_of(e: &corfs::Error) -> corfs_status {
             std::io::ErrorKind::InvalidInput => CORFS_INVALID_ARGUMENT,
             _ => CORFS_IO_ERROR,
         },
-        Error::Format(F::UnsupportedVersion(_) | F::UnsupportedFlags(_)) => {
-            CORFS_UNSUPPORTED_VERSION
-        }
+        // `Corrupt` too: an archive of a collection, or a collection manifest, of a
+        // version this library does not read.
+        Error::Format(F::UnsupportedVersion(_) | F::UnsupportedFlags(_))
+        | Error::Corrupt {
+            cause: F::UnsupportedVersion(_) | F::UnsupportedFlags(_),
+            ..
+        } => CORFS_UNSUPPORTED_VERSION,
         // A path the caller gave breaks the path rules.
         Error::Format(F::InvalidPath(_)) => CORFS_INVALID_ARGUMENT,
-        Error::Format(_) | Error::Corrupt { .. } => CORFS_CORRUPT,
+        // A broken collection (bad manifest, missing or mismatched archive) is damaged
+        // data, and must not read as CORFS_NOT_FOUND ("no such entry").
+        Error::Format(_) | Error::Corrupt { .. } | Error::Collection(_) => CORFS_CORRUPT,
         Error::InvalidInput(_) => CORFS_INVALID_ARGUMENT,
         Error::Remote(_) => CORFS_REMOTE_ERROR,
         Error::Unsupported(_) => CORFS_UNSUPPORTED,
@@ -362,9 +370,9 @@ pub unsafe extern "C" fn corfs_archive_info(
         let h = a.header();
         // SAFETY: each output is NULL or writable (contract).
         unsafe {
-            put(file_count, h.file_count);
-            put(archive_size, h.archive_length);
-            put(case_insensitive, i32::from(h.case_insensitive));
+            put(file_count, h.map_or(CORFS_UNKNOWN, |h| h.file_count));
+            put(archive_size, h.map_or(CORFS_UNKNOWN, |h| h.archive_length));
+            put(case_insensitive, i32::from(a.is_case_insensitive()));
         }
         Ok(())
     })

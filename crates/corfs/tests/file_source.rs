@@ -41,9 +41,9 @@ fn assert_agrees(t: &Tree, case_insensitive: bool) {
     let p = pack(t, case_insensitive, 256);
     let mapped = &p.archive;
     let a = open_unmapped(&p.path).unwrap();
-    assert!(mapped.is_local() && !a.is_local());
+    assert!(mapped.can_scan() && !a.can_scan());
     assert_eq!(a.header(), mapped.header());
-    assert_eq!(a.block_count(), mapped.block_count());
+    assert_eq!(a.block_count().unwrap(), mapped.block_count().unwrap());
     for (path, data) in t {
         let mut asked = vec![path.clone()];
         if case_insensitive {

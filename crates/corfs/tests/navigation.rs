@@ -117,7 +117,7 @@ fn listing_by_kind_and_lookup_match_the_model() {
         for ci in [false, true] {
             let p = pack(&t, ci, 96);
             let a = &p.archive;
-            assert!(a.block_count() > 3, "want a multi-block archive");
+            assert!(a.block_count().unwrap() > 3, "want a multi-block archive");
             let entries = entries_of(a);
             // The stored paths are the source tree's.
             let stored: BTreeSet<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
@@ -321,14 +321,14 @@ fn index_bytes_is_the_index_size_without_requests() {
         let t = random_tree(5);
         let p = pack(&t, ci, 128);
         let a = &p.archive;
-        assert_eq!(a.index_bytes(), p.stats.index_bytes);
+        assert_eq!(a.index_bytes().unwrap(), p.stats.index_bytes);
         let bytes = std::fs::read(&p.path).unwrap();
-        let sum: u64 =
-            blocks(&bytes).iter().map(|(_, e)| e.length).sum::<u64>() + a.header().root.length;
-        assert_eq!(a.index_bytes(), sum);
+        let sum: u64 = blocks(&bytes).iter().map(|(_, e)| e.length).sum::<u64>()
+            + a.header().unwrap().root.length;
+        assert_eq!(a.index_bytes().unwrap(), sum);
         let src = Src::new(bytes);
         let r = src.open();
-        assert_eq!(r.index_bytes(), p.stats.index_bytes);
+        assert_eq!(r.index_bytes().unwrap(), p.stats.index_bytes);
         assert_eq!(src.take_log(), vec![], "index_bytes makes no request");
     }
     // An empty archive: the 8-byte root and no blocks.
@@ -339,5 +339,5 @@ fn index_bytes_is_the_index_size_without_requests() {
         .finish()
         .unwrap();
     let a = Archive::open_mapped(&path).unwrap();
-    assert_eq!((a.index_bytes(), s.index_bytes), (8, 8));
+    assert_eq!((a.index_bytes().unwrap(), s.index_bytes), (8, 8));
 }

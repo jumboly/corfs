@@ -203,8 +203,8 @@ fn agrees_with_local_archive() {
     let f = fixture();
     let src = Src::new(f.bytes.clone());
     let a = open(&src);
-    assert_eq!(a.file_count(), f.model.len() as u64);
-    assert_eq!(a.block_count(), f.blocks.len());
+    assert_eq!(a.file_count().unwrap(), f.model.len() as u64);
+    assert_eq!(a.block_count().unwrap(), f.blocks.len());
     for (p, d) in &f.model {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
         assert_eq!(a.stat(p).unwrap(), f.local.stat(p).unwrap(), "{p}");
@@ -268,7 +268,7 @@ fn remote_file_read_seek() {
 fn file_read_at_agrees_local_and_remote() {
     let f = fixture();
     let remote = open(&Src::new(f.bytes.clone()));
-    assert!(f.local.is_local() && !remote.is_local());
+    assert!(f.local.can_scan() && !remote.can_scan());
     for (p, d) in &f.model {
         let lf = f.local.open_file(p).unwrap().unwrap();
         let rf = remote.open_file(p).unwrap().unwrap();
@@ -759,10 +759,14 @@ fn read_dir_fetches_only_the_listing() {
         fetched <= 14,
         "read_dir fetched {fetched} blocks for {subdirs} subdirectories"
     );
-    assert!(a.block_count() > subdirs, "{} blocks", a.block_count());
+    assert!(
+        a.block_count().unwrap() > subdirs,
+        "{} blocks",
+        a.block_count().unwrap()
+    );
     eprintln!(
         "read_dir of {subdirs} subdirectories: {fetched} of {} blocks",
-        a.block_count()
+        a.block_count().unwrap()
     );
     // Paging with `after` continues from the given entry.
     let mut names = Vec::new();

@@ -360,7 +360,7 @@ fn remote_archive_over_http() {
     let a = Archive::open_remote(srv.source(), RemoteOptions::default()).unwrap();
     // Smaller than the first request, so that one request has the root too.
     assert_eq!(srv.take_log(), [(Some("bytes=0-65535".into()), None)]);
-    assert_eq!(a.file_count(), 30);
+    assert_eq!(a.file_count().unwrap(), 30);
     for (p, d) in &files {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
     }

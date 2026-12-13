@@ -209,7 +209,11 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         }
         Cmd::Info { archive } => {
             let a = open(&archive)?;
-            let (h, blocks, index_bytes) = (*a.header(), a.block_count(), a.index_bytes());
+            // `open` opens single archives only, which always have these.
+            let no_header = || Error::Unsupported("not a single archive");
+            let h = *a.header().ok_or_else(no_header)?;
+            let blocks = a.block_count().unwrap_or_default();
+            let index_bytes = a.index_bytes().unwrap_or_default();
             writeln!(out, "files:         {}", h.file_count)?;
             writeln!(out, "archive bytes: {}", h.archive_length)?;
             writeln!(out, "root bytes:    {}", h.root.length)?;
@@ -236,7 +240,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         }
         Cmd::List { archive, dir: None } => {
             let a = open(&archive)?;
-            if a.is_local() {
+            if a.can_scan() {
                 let mut entries = a.entries()?;
                 while let Some(e) = entries.next()? {
                     if let Entry::File { path, .. } = e {
@@ -302,7 +306,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             } else {
                 a.verify()?
             }
-            writeln!(out, "ok: {} files", a.file_count())?;
+            writeln!(out, "ok: {} files", a.file_count().unwrap_or_default())?;
         }
         Cmd::Diff { old, new, exact } => {
             let n = diff(

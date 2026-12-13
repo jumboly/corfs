@@ -66,7 +66,7 @@ pub fn extract_dir_with_progress(
     }
     // Before `out_dir` is touched: a remote archive fails here with `Unsupported`.
     let mut entries = archive.entries_in(dir)?;
-    let total = dir.is_empty().then(|| archive.file_count());
+    let total = archive.file_count().filter(|_| dir.is_empty());
     let mut rep = Reporter::new(progress, total);
     // Paths below `dir` start with it and a '/' (folding keeps lengths).
     let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
@@ -102,7 +102,7 @@ pub fn extract_dir_with_progress(
     // paths clash on this filesystem (or interference).
     // Tracked by path as searched (folded in a case-insensitive archive), so a
     // directory and its spelled path are matched the way the archive matches them.
-    let ci = archive.header().case_insensitive;
+    let ci = archive.is_case_insensitive();
     let mut tree = DirTracker::new(false);
     let mut closed = Vec::new();
     let mut count = 0;

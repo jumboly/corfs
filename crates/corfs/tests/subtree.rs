@@ -26,7 +26,7 @@ fn entries_in_is_entries_filtered_by_prefix() {
         for ci in [false, true] {
             let p = pack(&t, ci, 80);
             let a = &p.archive;
-            assert!(a.block_count() > 3);
+            assert!(a.block_count().unwrap() > 3);
             let all = collect(a.entries().unwrap());
             assert_eq!(collect(a.entries_in("").unwrap()), all);
             for d in dirs(&t).into_iter().filter(|d| !d.is_empty()) {
@@ -160,7 +160,7 @@ fn extract_dir_is_the_filtered_full_extraction() {
             let p = pack(&t, ci, 80);
             let a = &p.archive;
             let full = p.tmp.path().join("full");
-            assert_eq!(extract(a, &full).unwrap(), a.file_count());
+            assert_eq!(extract(a, &full).unwrap(), a.file_count().unwrap());
             let full_tree = read_tree(&full);
             assert_eq!(full_tree, t);
             for (i, d) in dirs(&t).iter().enumerate() {

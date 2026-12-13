@@ -198,8 +198,12 @@ fn fixture_reads_back_through_the_library() {
     let a = Archive::open_mapped(&path).unwrap();
     a.verify().unwrap();
     let model = golden_model();
-    assert_eq!(a.file_count(), model.0.len() as u64);
-    assert!(a.block_count() >= 3, "{} blocks", a.block_count());
+    assert_eq!(a.file_count().unwrap(), model.0.len() as u64);
+    assert!(
+        a.block_count().unwrap() >= 3,
+        "{} blocks",
+        a.block_count().unwrap()
+    );
 
     let mut seen = Model::new();
     let mut dirs = BTreeSet::new();
@@ -243,7 +247,7 @@ fn fixture_reads_back_through_the_library() {
     fs::write(&path, fixture("v1-front-root.corfs")).unwrap();
     let front = Archive::open_mapped(&path).unwrap();
     front.verify().unwrap();
-    assert_eq!(front.header().root.offset, 64);
+    assert_eq!(front.header().unwrap().root.offset, 64);
     for (p, d) in &model.0 {
         assert_eq!(front.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
     }
@@ -252,9 +256,13 @@ fn fixture_reads_back_through_the_library() {
     fs::write(&path, fixture("v1-case-insensitive.corfs")).unwrap();
     let a = Archive::open_mapped(&path).unwrap();
     a.verify().unwrap();
-    assert!(a.header().case_insensitive);
+    assert!(a.header().unwrap().case_insensitive);
     let model = ci_model();
-    assert!(a.block_count() >= 3, "{} blocks", a.block_count());
+    assert!(
+        a.block_count().unwrap() >= 3,
+        "{} blocks",
+        a.block_count().unwrap()
+    );
     for (p, d) in &model.0 {
         for q in [p.clone(), fold(p), p.to_ascii_uppercase()] {
             assert_eq!(a.get(&q).unwrap().as_deref(), Some(d.as_slice()), "{q}");
