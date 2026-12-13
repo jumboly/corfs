@@ -33,6 +33,22 @@ corfs merge east.corfs west.corfs -o all.corfs     # パスを保ったまま 1 
 corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
 ```
 
+コレクション（複数のアーカイブを 1 つとして読む。下記）のマニフェストは `corfs collection` で作って確かめ、`info`・`list`・`cat` で読む
+（名前が `.json` で終わればマニフェスト。URL も可）:
+
+```shell
+corfs collection create world.corfs.json =base-v1.corfs map/kinki/osaka=regions/osaka-v2.corfs
+corfs collection create world.corfs.json --rows-from rows.tsv   # 行が多いとき: 1 行に「パス<TAB>アーカイブ」（- で標準入力）
+corfs collection check world.corfs.json            # 全アーカイブが揃い、行と合う（大きさ・ルートの CRC・大小文字）か。--full で各アーカイブを verify
+corfs info world.corfs.json                        # 行数と各行（パス -> アーカイブ）
+corfs list world.corfs.json map/kinki              # 一覧はディレクトリを指定する（全件の一覧・verify・extract・diff・merge はアーカイブごとに）
+corfs cat  world.corfs.json map/kinki/osaka/roads.shp
+```
+
+`create` は各アーカイブのヘッダーから `size` と `root_crc32c` を埋め、マニフェストからの相対参照（マニフェストのディレクトリの配下のみ。
+名前は英数字と `-._~`）で書く。行はパスの順に並べるので、同じ行からは同じバイト列になる。既存のファイルは上書きしない。
+行の配下に中身が無いアーカイブ（パスの書き間違いの疑い）は警告する。
+
 `extract` で常に元のファイル群へ戻せる（空ディレクトリを含む）。シンボリックリンク、日時やパーミッションは保存されない。
 
 `pack --expand` は、指定した種類（`zip`、`corfs`）の入れ物を、拡張子を外した名前のディレクトリとして中身ごと格納する（入れ子も展開する）。
@@ -99,6 +115,7 @@ let bytes = fs.get("map/kinki/osaka/roads.shp")?;                      // 最も
 
 - パスに最も長く一致する行（パスの区切りで一致）のアーカイブだけを引く。行のパスとその祖先はディレクトリで、どの行にも覆われないパスは（アーカイブを読まずに）無い。
 - 各アーカイブは初めて使うときに開き、行の `size` とルートテーブルの CRC-32C（ヘッダーの値）で版を照合する。欠けている・合わないアーカイブは `Error::Collection`。
+- マニフェストは CLI の `corfs collection create` で作れる。プログラムで作るなら `collection::Manifest` の `to_json()`（正規の順序で書き出す）。
 - 全件走査（`entries`・`verify`・取り出し・差分）はコレクションには無い（`can_scan()` が偽）。個々のアーカイブに対して行う。
 - 機能の出し分けは `can_scan()`（全件走査）・`is_mapped()`（ゼロコピー）・`collection_rows()`（コレクションの行数）。`header()` などヘッダーの値はコレクションでは `None`。
 
