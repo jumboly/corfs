@@ -58,6 +58,7 @@
     `Archive` に専用のコンストラクターは足していない（1 行で書けるため）。C ABI `corfs_archive_open_unmapped`、C++ `archive::open_unmapped`、.NET `CorfsArchive.OpenUnmapped`。
     読み出しの仕組み（ブロックキャッシュ・CRC・単一フライト）はリモートと共通。全走査（`entries`・`verify`・取り出し・差分）は `Unsupported` のまま。
   - テストはローカルディスク上のファイルでのみ（mmap と結果が一致すること、存在しない・切り詰めた・開いた後に壊した・切り詰めたファイル、複数スレッド、読み出し回数）。
+    CI の Linux・macOS・Windows（`seek_read` の経路）と .NET のワークフローで成功。
   - 未検証: 実際の NFS・SMB・EFS 上での動作と、通信障害時に本当にエラーで返ること（タイムアウトの長さは OS とマウント設定次第）、Windows の実共有フォルダー（CI の Windows はローカルディスク）、性能（時間は未計測）。
   - 入れていないもの: 再試行、タイムアウト、キャッシュ設定の公開、CLI・GDAL プラグイン・ビューアーへの組み込み。
 
