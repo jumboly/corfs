@@ -8,12 +8,16 @@ by implementing :class:`RangeSource`.
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
+import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
+from email.message import Message
 from typing import Any, Protocol, runtime_checkable
 
 from ._errors import CorfsIOError, NotFoundError, RemoteError
@@ -108,18 +112,35 @@ class FileSource:
 
 
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)\Z")
+# The limit of urllib's redirect handler, so that a redirected URL is followed as far
+# as before connections were kept.
+_MAX_REDIRECTS = 10
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+# What is left of a response after the part we need (an error page, a body longer than
+# asked) is read to its end so that the connection can carry the next request, but only
+# up to this size: a larger rest (a server sending the whole object) costs less to drop
+# together with its connection.
+_DRAIN_LIMIT = 64 * 1024
+# urllib's default, kept so that servers see the same requests as before.
+_USER_AGENT = f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}"
 
 
 class HttpSource:
-    """HTTP(S) Range requests with the standard library (``urllib``).
+    """HTTP(S) Range requests with the standard library (``http.client``).
 
     Every request is checked: the server must answer ``206 Partial Content`` with a
     ``Content-Range`` for exactly the range asked and a body of that length, and the
     total length must not change between requests (a sign that the object was
     replaced). A server that ignores ``Range`` is an error rather than a download of
-    the whole object. Each request opens a new connection (``urllib`` keeps none
-    alive); for many small reads over a slow link an fsspec HTTP file system, which
-    pools connections, may be faster.
+    the whole object.
+
+    Connections are kept alive and reused, one request at a time each, so that many
+    small reads do not each pay for a new connection (and, on Windows, do not run out
+    of local ports, each closed connection holding one for minutes). A connection the
+    server has closed while idle is replaced by a new one. Redirects are followed as
+    ``urllib`` follows them; URLs that need a proxy (the environment's, as ``urllib``
+    finds it) or carry user information are read with ``urllib`` itself, without
+    keeping connections.
     """
 
     def __init__(
@@ -134,49 +155,147 @@ class HttpSource:
         self.url = url
         self._timeout = timeout
         self._headers = dict(headers or {})
+        if not any(k.lower() == "user-agent" for k in self._headers):
+            self._headers["User-Agent"] = _USER_AGENT
         self._size: int | None = None
         self._lock = threading.Lock()
+        # Idle connections by (scheme, host[:port]), guarded by ``_lock``.
+        self._idle: dict[tuple[str, str], list[http.client.HTTPConnection]] = {}
+        self._closed = False
+        self._proxies = urllib.request.getproxies()
+
+    # ---- one request ---------------------------------------------------------------
+
+    def _direct(self, parts: urllib.parse.SplitResult) -> bool:
+        """Whether ``parts`` is fetched over a kept connection rather than by ``urllib``."""
+        if "@" in parts.netloc:
+            return False
+        scheme = parts.scheme.lower()
+        return scheme not in self._proxies or bool(urllib.request.proxy_bypass(parts.netloc))
+
+    def _take(self, key: tuple[str, str]) -> tuple[http.client.HTTPConnection, bool]:
+        """An idle connection to ``key`` (reused: True) or a new one."""
+        with self._lock:
+            idle = self._idle.get(key)
+            if idle:
+                return idle.pop(), True
+        scheme, netloc = key
+        if scheme == "https":
+            return http.client.HTTPSConnection(netloc, timeout=self._timeout), False
+        return http.client.HTTPConnection(netloc, timeout=self._timeout), False
+
+    def _give(
+        self, key: tuple[str, str], conn: http.client.HTTPConnection, resp: http.client.HTTPResponse
+    ) -> None:
+        # Only a connection whose response is read to the end and that the server keeps
+        # open can carry another request.
+        if resp.isclosed() and not resp.will_close:
+            with self._lock:
+                if not self._closed:
+                    self._idle.setdefault(key, []).append(conn)
+                    return
+        conn.close()
+
+    def _fetch_kept(
+        self, parts: urllib.parse.SplitResult, headers: Mapping[str, str], limit: int
+    ) -> tuple[int, str, Message, bytes]:
+        key = (parts.scheme.lower(), parts.netloc)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        while True:
+            conn, reused = self._take(key)
+            try:
+                conn.request("GET", target, headers=dict(headers))
+                resp = conn.getresponse()
+            except ConnectionError:
+                conn.close()
+                # A kept connection the server closed while it was idle (servers drop
+                # idle connections after a while). A GET changes nothing, so it is sent
+                # again on another connection; a new connection that fails is an error,
+                # so this ends after at most the idle connections.
+                if reused:
+                    continue
+                raise
+            except BaseException:
+                conn.close()
+                raise
+            try:
+                body = resp.read(limit) if 200 <= resp.status < 300 else b""
+                if not resp.isclosed() and resp.length is not None and resp.length <= _DRAIN_LIMIT:
+                    resp.read()
+            except BaseException:
+                conn.close()
+                raise
+            self._give(key, conn, resp)
+            return resp.status, resp.reason, resp.headers, body
+
+    def _fetch_urllib(
+        self, url: str, headers: Mapping[str, str], limit: int
+    ) -> tuple[int, str, Message, bytes]:
+        req = urllib.request.Request(url, headers=dict(headers))
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                return resp.status, resp.reason, resp.headers, resp.read(limit)
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, str(e.reason), e.headers, b""
+
+    def _fetch(self, headers: Mapping[str, str], limit: int) -> tuple[int, str, Message, bytes]:
+        """Status, reason, headers and (for a 2xx answer) up to ``limit`` bytes of the
+        body of a GET of the URL, after redirects."""
+        url = self.url
+        for _ in range(_MAX_REDIRECTS + 1):
+            parts = urllib.parse.urlsplit(url)
+            if not self._direct(parts):
+                return self._fetch_urllib(url, headers, limit)
+            status, reason, msg, body = self._fetch_kept(parts, headers, limit)
+            location = msg.get("Location")
+            if status not in _REDIRECTS or location is None:
+                return status, reason, msg, body
+            url = urllib.parse.urljoin(url, location)
+            if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+                raise RemoteError(f"{self.url}: redirected to {url}, not http(s)", status)
+        raise RemoteError(f"{self.url}: more than {_MAX_REDIRECTS} redirects", status)
+
+    def _request(self, headers: Mapping[str, str], limit: int) -> tuple[int, str, Message, bytes]:
+        try:
+            return self._fetch(headers, limit)
+        except RemoteError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            raise RemoteError(f"{self.url}: {e}") from e
+
+    # ---- RangeSource ---------------------------------------------------------------
 
     def _get(self, first: int, last: int) -> tuple[bytes, int | None]:
         """Bytes ``first..=last`` (fewer at the end of the object) and the total length."""
-        req = urllib.request.Request(
-            self.url, headers={**self._headers, "Range": f"bytes={first}-{last}"}
+        # One byte more than asked, to tell a body longer than the range.
+        status, reason, msg, body = self._request(
+            {**self._headers, "Range": f"bytes={first}-{last}"}, last - first + 2
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                status = resp.status
-                if status != 206:
-                    raise RemoteError(
-                        f"{self.url}: server answered {status} to a Range request"
-                        " (Range requests are not supported?)",
-                        status,
-                    )
-                m = _CONTENT_RANGE.match(resp.headers.get("Content-Range", "").strip())
-                if m is None:
-                    raise RemoteError(f"{self.url}: missing or invalid Content-Range", status)
-                start, end = int(m.group(1)), int(m.group(2))
-                total = None if m.group(3) == "*" else int(m.group(3))
-                want = end - start + 1
-                if start != first or end > last or end < start:
-                    raise RemoteError(
-                        f"{self.url}: asked for bytes {first}-{last}, got {start}-{end}", status
-                    )
-                body: bytes = resp.read(want + 1)
-                if len(body) != want:
-                    raise RemoteError(
-                        f"{self.url}: expected {want} bytes, received {len(body)}", status
-                    )
-        except urllib.error.HTTPError as e:
-            if e.code == 416:
-                # The range starts at or past the end: what an empty object gives.
-                cr = (e.headers.get("Content-Range", "") if e.headers else "") or ""
-                m416 = re.fullmatch(r"bytes \*/(\d+)", cr.strip())
-                return b"", int(m416.group(1)) if m416 else None
-            raise RemoteError(f"{self.url}: HTTP {e.code} {e.reason}", e.code) from e
-        except RemoteError:
-            raise
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise RemoteError(f"{self.url}: {e}") from e
+        if status == 416:
+            # The range starts at or past the end: what an empty object gives.
+            m416 = re.fullmatch(r"bytes \*/(\d+)", (msg.get("Content-Range") or "").strip())
+            return b"", int(m416.group(1)) if m416 else None
+        if not 200 <= status < 300:
+            raise RemoteError(f"{self.url}: HTTP {status} {reason}", status)
+        if status != 206:
+            raise RemoteError(
+                f"{self.url}: server answered {status} to a Range request"
+                " (Range requests are not supported?)",
+                status,
+            )
+        m = _CONTENT_RANGE.match((msg.get("Content-Range") or "").strip())
+        if m is None:
+            raise RemoteError(f"{self.url}: missing or invalid Content-Range", status)
+        start, end = int(m.group(1)), int(m.group(2))
+        total = None if m.group(3) == "*" else int(m.group(3))
+        want = end - start + 1
+        if start != first or end > last or end < start:
+            raise RemoteError(
+                f"{self.url}: asked for bytes {first}-{last}, got {start}-{end}", status
+            )
+        if len(body) != want:
+            raise RemoteError(f"{self.url}: expected {want} bytes, received {len(body)}", status)
         return body, total
 
     def _check_total(self, total: int | None) -> None:
@@ -217,15 +336,19 @@ class HttpSource:
 
     def get_all(self, limit: int) -> bytes:
         """The whole object with a plain GET, refusing more than ``limit`` bytes (for manifests)."""
-        req = urllib.request.Request(self.url, headers=self._headers)
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                body: bytes = resp.read(limit + 1)
-        except urllib.error.HTTPError as e:
-            raise RemoteError(f"{self.url}: HTTP {e.code} {e.reason}", e.code) from e
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise RemoteError(f"{self.url}: {e}") from e
+        status, reason, _, body = self._request(self._headers, limit + 1)
+        if not 200 <= status < 300:
+            raise RemoteError(f"{self.url}: HTTP {status} {reason}", status)
         return body
+
+    def close(self) -> None:
+        """Closes the idle connections; a request after this opens and closes its own."""
+        with self._lock:
+            self._closed = True
+            idle = [c for conns in self._idle.values() for c in conns]
+            self._idle.clear()
+        for c in idle:
+            c.close()
 
 
 class FsspecSource:

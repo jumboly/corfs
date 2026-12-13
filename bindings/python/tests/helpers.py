@@ -246,18 +246,29 @@ class _Server(ThreadingHTTPServer):
 
 class RangeServer:
     """A small HTTP server with Range support over files under ``root``, counting the
-    requests per path. ``mode`` makes it misbehave for error tests."""
+    requests per path and the connections. ``mode`` makes it misbehave for error tests.
+    A path under ``/redirect/`` is redirected to the rest of it."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self.mode = "ok"
         self.requests: list[str] = []
+        self.connections = 0
         self.lock = threading.Lock()
         server = self
 
         class Handler(BaseHTTPRequestHandler):
+            # Keep-alive, as the servers archives are read from (http.server's default
+            # is HTTP/1.0, one connection per request).
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *args: Any) -> None:
                 pass
+
+            def setup(self) -> None:
+                super().setup()
+                with server.lock:
+                    server.connections += 1
 
             def do_GET(self) -> None:
                 with server.lock:
@@ -265,6 +276,12 @@ class RangeServer:
                 path = self.path.split("?", 1)[0]
                 from urllib.parse import unquote
 
+                if path.startswith("/redirect/"):
+                    self.send_response(302)
+                    self.send_header("Location", path.removeprefix("/redirect"))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 f = server.root / unquote(path.lstrip("/"))
                 if not f.is_file():
                     self.send_error(404)
@@ -303,6 +320,10 @@ class RangeServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                if server.mode == "drop":
+                    # Closes the connection without saying so, as a server does with an
+                    # idle connection after its keep-alive timeout.
+                    self.close_connection = True
 
         self.httpd = _Server(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)

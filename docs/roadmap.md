@@ -163,7 +163,7 @@
 
 - **作ったもの**（2026-12-13）: `bindings/python/`（パッケージ名・import 名 `corfs`、ビルドは `flit_core`、`py.typed`）。当初の方針 (a) のとおり、
   仕様（`spec/format.md`・`spec/collection.md`）だけから書いた純 Python の独立実装で、Rust の実装コードは読んでいない（仕様の検証を兼ねた。結果は下記）。
-  - 下位の API: `Archive.open_mapped`（`mmap`）・`open_unmapped`（`os.pread`。Windows はロック付きの seek + read）・`open_url`（`urllib` の Range。206・`Content-Range`・長さ・
+  - 下位の API: `Archive.open_mapped`（`mmap`）・`open_unmapped`（`os.pread`。Windows はロック付きの seek + read）・`open_url`（`http.client` の Range、接続を使い回す。206・`Content-Range`・長さ・
     長さの変化を検査し、Range 非対応のサーバーはエラー）・`open_remote`（`RangeSource` = `read_range`・`read_head`・`size` の小さなプロトコル）。
     `stat`・`get`・`stored_path`・`open_file`（`io.RawIOBase`、`read_at`、mmap では `getbuffer()` がゼロコピーの `memoryview`）・`list`（種類・再開・逐次）・`read_dir`。
     コレクションは `open_collection_mapped` / `_unmapped` / `_url` / `_remote`（同じ `Archive`）。例外は種類別（`NotFoundError`・`CorruptError`・`UnsupportedVersionError`・

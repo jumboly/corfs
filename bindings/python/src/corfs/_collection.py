@@ -206,7 +206,12 @@ def read_manifest_file(path: str | os.PathLike[str]) -> bytes:
 
 
 def fetch_manifest(url: str, *, timeout: float, headers: dict[str, str] | None) -> bytes:
-    return HttpSource(url, timeout=timeout, headers=headers).get_all(MAX_MANIFEST_LEN)
+    source = HttpSource(url, timeout=timeout, headers=headers)
+    try:
+        return source.get_all(MAX_MANIFEST_LEN)
+    finally:
+        # Not left to the garbage collector: the source keeps its connection open.
+        source.close()
 
 
 def resolve_url(manifest_url: str, ref: str) -> str:

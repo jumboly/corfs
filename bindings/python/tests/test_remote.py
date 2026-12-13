@@ -100,6 +100,36 @@ def test_http_counts_and_reads(tmp_path: Path, http: RangeServer) -> None:
         assert http.count() - before == 4
 
 
+def test_http_keeps_connections(tmp_path: Path) -> None:
+    """Requests share one connection (one per request ran the test runner out of local
+    ports on Windows); one the server dropped while idle is replaced without a failed
+    read or an extra request; redirects are followed."""
+    t = tile_tree()
+    path = pack(t, tmp_path / "tiles.corfs")
+    names = [p for p in t.files if p.startswith("tiles/")][:40]
+    with range_server(tmp_path) as s:
+        url = s.url(path)
+
+        def run(u: str) -> tuple[int, int]:
+            """Requests and connections the server saw for reading every name."""
+            before = (s.count(), s.connections)
+            with corfs.Archive.open_url(u) as a:
+                for p in names:
+                    assert a.get(p) == t.files[p]
+            return s.count() - before[0], s.connections - before[1]
+
+        requests, connections = run(url)
+        assert requests > len(names)
+        assert connections == 1
+
+        s.mode = "drop"
+        assert run(url) == (requests, requests)  # a new connection for every request
+        s.mode = "ok"
+
+        # Each request is redirected once, on the same connection.
+        assert run(url.replace("/tiles.corfs", "/redirect/tiles.corfs")) == (2 * requests, 1)
+
+
 def test_http_errors(tmp_path: Path) -> None:
     path = pack(tile_tree(4), tmp_path / "t.corfs")
     with range_server(tmp_path) as s:

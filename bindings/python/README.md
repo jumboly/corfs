@@ -48,7 +48,7 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # URL なら Archive.ope
 |---|---|
 | `Archive.open_mapped(path)` | ローカルのファイルを mmap で開く。最も速い。ローカルディスク向け |
 | `Archive.open_unmapped(path)` | ローカルのファイルを位置指定読み出し（`os.pread`、Windows はロック付きの seek + read）で開く。ネットワークファイルシステム向け |
-| `Archive.open_url(url, timeout=30.0, headers=None)` | HTTP(S) の Range リクエスト（標準ライブラリの `urllib`） |
+| `Archive.open_url(url, timeout=30.0, headers=None)` | HTTP(S) の Range リクエスト（標準ライブラリの `http.client`。接続を使い回す） |
 | `Archive.open_remote(source)` | 任意の読み出し元（`RangeSource`、下記） |
 | `Archive.open_collection_mapped(path)` / `_unmapped(path)` / `_url(url)` / `_remote(manifest_bytes, source_for)` | コレクションのマニフェストを開く（下記） |
 | `stat(path)` | `Stat(kind, size)` か `None` |
@@ -84,8 +84,9 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # URL なら Archive.ope
   読み方はリモートと同じ（開くときに 1 回、検索ごとに最大 1 ブロック、読み出しごとに 1 回）。
 - **HTTP(S)**: `open_url`。開くのは 1 リクエスト（ルートが先頭 64 KiB に無ければ 2）、未キャッシュの `get` はインデックスブロックと本体の 2、ブロックがキャッシュ済みなら 1。
   サーバーは `206 Partial Content` と正しい `Content-Range` を返すこと（Range を無視して 200 を返すサーバーは、全体をダウンロードせずに `RemoteError`）。
-  応答の長さ・範囲の食い違い、オブジェクトの長さの変化（途中で差し替えられた）、タイムアウトも `RemoteError`。`urllib` は接続を使い回さないので、
-  小さな読み出しを大量にするなら fsspec の HTTP（接続を使い回す）を経由した方が速いことがある。
+  応答の長さ・範囲の食い違い、オブジェクトの長さの変化（途中で差し替えられた）、タイムアウトも `RemoteError`。
+  接続は使い回す（同時に読むスレッドの数だけ持つ。アイドル中にサーバーが閉じた接続は張り直す）。リダイレクトは `urllib` と同じく辿る。
+  プロキシ（環境変数などから `urllib` が見つけるもの）を通す URL と、利用者情報（`user@host`）を含む URL は `urllib` で読み、接続を使い回さない。
 - **その他のストレージ**: `open_remote(source)`。`RangeSource` は次の 3 つのメソッドを持つオブジェクト（`typing.Protocol`。複数のスレッドから同時に呼ばれる）。
   任意で `close()` を持てば、アーカイブが不要になったときに呼ぶ。同梱の実装は `FileSource`・`HttpSource`・`FsspecSource(fs, path)`。
 
@@ -184,7 +185,7 @@ CRC は偶発的な破損の検出用で、改ざんに対する真正性は保�
 ## 制限
 
 - 読み出しだけ。作成・検証（`verify`）・展開・差分は CLI を使う。全件の走査（Rust の `entries()`）も無い（大文字・小文字を区別しないアーカイブで、ディレクトリの表記が配下より後に並ぶため素直に書けず、`list` で辿れば足りる）。
-- 非同期 API、再試行、HTTP の接続の使い回しは無い。
+- 非同期 API と再試行は無い（アイドル中に閉じられた接続の張り直しを除く）。
 - 性能は Rust 実装に及ばない。検索 1 回あたり 10 µs 程度（上記の参考値。キャッシュ済み、短いパス）。
 
 ## 開発
