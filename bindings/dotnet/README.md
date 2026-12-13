@@ -39,7 +39,7 @@ if (archive.GetEntry("map/osaka") is { Kind: CorfsEntryKind.Directory })
 
 ## API
 
-- `CorfsArchive.Open(path)` / `OpenUrl(url)`、`FileCount`、`Length`（アーカイブのバイト数）、`IsCaseInsensitive`
+- `CorfsArchive.Open(path)` / `OpenUnmapped(path)` / `OpenUrl(url)`、`FileCount`、`Length`（アーカイブのバイト数）、`IsCaseInsensitive`
 - `GetEntry(path)` → `CorfsEntry?`、`Exists(path)`、`OpenRead(path)` → `CorfsFileStream`、`ReadAllBytes(path)`
 - `EnumerateEntries(directory = "", kinds = All)`、`EnumerateEntries(directory, kinds, afterKind, afterName)`（続きから）
 - `CorfsFileStream`: 読み取り専用・シーク可能な `Stream`。`ReadAt(position, …)`（位置を使わず、複数スレッドから同時に呼べる）。
@@ -65,7 +65,7 @@ if (archive.GetEntry("map/osaka") is { Kind: CorfsEntryKind.Directory })
 |---|---|
 | `INVALID_ARGUMENT` | `ArgumentException`（不正な URL など）。.NET 側の検査で `ArgumentNullException` / `ArgumentOutOfRangeException`、孤立サロゲートを含むパスは `EncoderFallbackException`（`ArgumentException` の派生。U+FFFD に置き換えて別のパスを引かないため） |
 | `CORRUPT` | `InvalidDataException`（`ZipArchive` と同じ） |
-| `UNSUPPORTED` | `NotSupportedException`（URL 非対応のビルドでの `OpenUrl`、リモートでの `UseData`） |
+| `UNSUPPORTED` | `NotSupportedException`（URL 非対応のビルドでの `OpenUrl`、`OpenUrl`・`OpenUnmapped` で開いたアーカイブでの `UseData`） |
 | `IO_ERROR`、`UNSUPPORTED_VERSION`、`REMOTE_ERROR`、`INTERNAL_ERROR`、将来の未知のコード | `CorfsException`（`IOException` の派生。`Error` でコードが分かる） |
 
 破棄後の使用は `ObjectDisposedException`。読み込んだネイティブライブラリの ABI の版（`corfs_abi_version()`）が合わなければ、最初の `Open` / `OpenUrl` で
@@ -94,6 +94,11 @@ int sum = s.UseData(0, static (ReadOnlySpan<byte> data, int _) => Checksum(data)
 （呼び出し側が `Dispose` 後に読むと解放済みのメモリを読む。`Memory<byte>` / `MemoryManager<byte>` も保存できるので同じ）。
 コールバックに渡すスパンは `ref struct` で保存できず、呼び出しの間はハンドルの参照カウントを上げているので、別スレッドから `Dispose` されても
 呼び出しが終わるまでは有効。2 GiB 以上のファイルとリモートのアーカイブでは `NotSupportedException`。
+
+### ネットワークファイルシステム上のアーカイブ
+
+NFS・SMB・EFS などの上のアーカイブは `CorfsArchive.OpenUnmapped(path)` で開く。mmap ではなく位置指定読み出しなので、通信障害はプロセスの異常終了ではなく例外になる。
+読み方は `OpenUrl` と同じ（下記の先読みバッファ、`UseData` 不可）。ローカルディスクでは `Open` のほうが速い。どちらを使うかは呼び出し側が選ぶ。
 
 ### リモートの読み出しとバッファ
 

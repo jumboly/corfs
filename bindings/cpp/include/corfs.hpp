@@ -203,7 +203,8 @@ public:
         return s;
     }
 
-    /* Zero-copy view of a local file (throws CORFS_UNSUPPORTED for a remote one).
+    /* Zero-copy view of a file of a memory-mapped archive (archive::open); throws
+     * CORFS_UNSUPPORTED for one opened by URL or unmapped.
      * Not callable on an rvalue: the bytes would outlive their owner. */
     bytes_view data() const & {
         const std::uint8_t *p = nullptr;

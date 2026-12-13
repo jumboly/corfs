@@ -6,7 +6,7 @@ C ABI（[`../c/include/corfs.h`](../c/include/corfs.h)、ライブラリ `libcor
 
 ## 状態
 
-- 範囲は C ABI と同じ（読み出しだけ）: ローカル（mmap）と URL（HTTP Range）のアーカイブを開く、情報、`stat`、ファイル（位置指定読み出し、
+- 範囲は C ABI と同じ（読み出しだけ）: ローカル（mmap または位置指定読み出し）と URL（HTTP Range）のアーカイブを開く、情報、`stat`、ファイル（位置指定読み出し、
   全体の読み出し、ローカルのゼロコピー参照、`std::istream`）、ディレクトリ一覧。
 - C++17 / C++20 の両方を、CI（`cargo test --workspace`）で Linux x86_64（g++）・macOS arm64（Apple clang）・Windows x86_64（MSVC、`/std:c++17`・`/std:c++20`）、
   開発機（macOS arm64）で Homebrew GCC 15 でも確認。
@@ -51,7 +51,7 @@ int main() {
 
 | 名前 | 内容 |
 |---|---|
-| `archive::open(path)` / `archive::open_url(url)` | アーカイブを開く（パスは全 OS で UTF-8） |
+| `archive::open(path)` / `archive::open_unmapped(path)` / `archive::open_url(url)` | アーカイブを開く（パスは全 OS で UTF-8）。`open_unmapped` は mmap せず位置指定読み出しで読む |
 | `archive::info()` | `archive_info { file_count, archive_size, case_insensitive }` |
 | `archive::stat(path)` | `std::optional<stat_info { kind, size }>` |
 | `archive::open_file(path)` | `std::optional<file>`（ディレクトリのときも空） |
@@ -68,7 +68,9 @@ int main() {
 - **見つからない**: `stat` と `open_file` は空の `std::optional` を返す（例外にしない）。`list` だけは、ディレクトリでないパスに対して
   `CORFS_NOT_FOUND` の `error` を投げる（一覧は在ると分かっているディレクトリに対して求めるもので、`for (auto &e : a.list("dir"))` と書けるように）。
 - **それ以外の失敗**は `corfs::error`。例外を使わない系統の API は無い（必要なら C ABI を直接使う）。
-- **ABI の版**: `archive::open` / `open_url` が `corfs_abi_version() == CORFS_ABI_VERSION` を確かめ、違えば `CORFS_UNSUPPORTED` を投げる。
+- **開き方の使い分け**: ローカルディスクは `archive::open`（mmap）、ネットワークファイルシステム（NFS・SMB・EFS など）上は `archive::open_unmapped`
+  （通信障害がプロセスの異常終了ではなく `corfs::error` になる。読み方は URL と同じで `file::data()` は使えない）。どちらを使うかは呼び出し側が選ぶ。
+- **ABI の版**: `archive::open` / `open_unmapped` / `open_url` が `corfs_abi_version() == CORFS_ABI_VERSION` を確かめ、違えば `CORFS_UNSUPPORTED` を投げる。
   他のオブジェクトはすべてアーカイブから作るので、ここで確かめれば全体を覆え、大域の初期化も要らない。
 - **ハンドル**: `archive`・`file`・`listing` はムーブ可能・コピー不可（RAII）。ムーブ元はハンドルを持たず、使うと `CORFS_INVALID_ARGUMENT` を投げる
   （C ABI の NULL 検査による。クラッシュしない）。`file` と `listing` は元のアーカイブを保持するので、`archive` を先に破棄してよい。

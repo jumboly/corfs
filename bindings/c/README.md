@@ -6,7 +6,7 @@ CORFS アーカイブを C（および C ABI を呼べる言語）から読む�
 
 ## 状態
 
-- 読み出しだけ: ローカル（mmap）と URL（HTTP Range）のアーカイブを開く、`stat`、ディレクトリ一覧、ファイルの位置指定読み出し、ローカルのゼロコピー参照。
+- 読み出しだけ: ローカル（mmap または位置指定読み出し）と URL（HTTP Range）のアーカイブを開く、`stat`、ディレクトリ一覧、ファイルの位置指定読み出し、ローカルのゼロコピー参照。
 - CI（`cargo test --workspace`、C / C++ プログラムのコンパイルと実行を含む）で Linux x86_64（GCC）・macOS arm64（Apple clang）・
   Windows x86_64（MSVC）を確認。開発機（macOS arm64）では Homebrew GCC 15 でも確認。リモートはテスト内の HTTP サーバーでのみ確認（実際の HTTPS は未確認）。
 
@@ -81,6 +81,9 @@ int main(void) {
 - **一覧**: 反復ハンドル（`corfs_dir_open` → `corfs_dir_next` → `corfs_dir_close`）。内部では 1,024 件ずつ取り出して続きから再開するので、
   巨大なディレクトリでもメモリは一定。`after` で途中から始められる。存在しない（またはファイルである）ディレクトリは `CORFS_NOT_FOUND`。
 - **ローカルのアーカイブは mmap**: 開いている間にファイルを変更・切り詰めしないこと（切り詰めは SIGBUS になりうる）。
+- **ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブ**は `corfs_archive_open_unmapped` で開く。mmap ではなく位置指定読み出しなので、
+  通信障害はプロセスの異常終了ではなく `CORFS_IO_ERROR` になる。読み方は URL と同じ（インデックスブロックは 64 MiB のキャッシュ、`corfs_file_read_at` は 1 回の読み出し、
+  `corfs_file_data` は `CORFS_UNSUPPORTED`）。ローカルディスクでは `corfs_archive_open` のほうが速い。どちらを使うかは呼び出し側が選ぶ。URL 対応なしのビルドでも使える。
 
 ## ABI の互換方針
 

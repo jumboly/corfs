@@ -44,7 +44,7 @@ CPU キャッシュ、OS のページキャッシュと先読み、ストレー�
 
 ```text
 corfs-cli   (bin: corfs)     pack / info / list / cat / extract / verify
-corfs       (lib)            ArchiveWriter・pack_dir / Archive (mmap または Range。HttpSource は feature "http") / extract
+corfs       (lib)            ArchiveWriter・pack_dir / Archive (mmap または Range。HttpSource は feature "http"、FileSource は常に) / extract
 corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / エントリーキー / PrefixScan / validate_path / crc32c
 ```
 
@@ -122,6 +122,9 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
 - リモート: オープン = 先頭 64 KiB の 1 リクエスト（ルートが先頭にあってその中に収まる場合。標準ライターでは数百万エントリー程度まで: 実測したルートの大きさからの計算）。それ以外は足りない部分を取る 1 回を加えた 2 リクエスト。未キャッシュのファイル = ブロック + 本体の 2 リクエスト、キャッシュ済みなら 1。
   `stat` はファイルキーを先に引く（「確認してから開く」でブロック取得が合計 1 回になる）。ディレクトリの確認は最大 2 ブロック。
   取得したブロックは必ず CRC 照合してから使う。ファイル全体を読んだ場合は本体の CRC も照合する。
+- ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブ: `remote::FileSource`（位置指定読み出しの `RangeSource`）を `open_remote` で使う。
+  mmap は通信障害で SIGBUS / 構造化例外になりプロセスが落ちるが、位置指定読み出しはエラーを返す。読み出しの仕組み（キャッシュ・CRC・単一フライト）はリモートと共通で、新しい経路は作らない。
+  どちらで開くかは利用側が明示的に選ぶ。割り当てドライブやマウントはパスから確実には見分けられず、誤判定すると落ちうる側に倒れるため、ライブラリは判定しない。
 - リモートの `get_many(paths)`: 各パスを `get` と同じ経路で引いた後、隙間が `merge_gap_bytes`（既定 64 KiB、時間では未検証の推測値）以下の本体を 1 リクエスト（最大 16 MiB）にまとめて取得し、ファイルごとに切り分けて CRC 照合する。
   同一の本体（重複排除）は 1 回だけ取得する。どれか 1 つでも失敗すれば全体がエラー。ローカルでは `get` の繰り返しになる（mmap の `get` はリクエストもコピーも無い）。
 - 検査の水準: 通常の読み出しは「範囲外参照・過大確保・無限ループを起こさない」ことだけを保証する。アーカイブ全体の不変条件は `verify` が確認する。
