@@ -92,6 +92,19 @@ PMTiles（file）の段 2 も、ライブラリが本体を読んで新しいバ
 加えて、比較用バイナリで作った CORFS（none）と ZIP は `corfs-benchmarks pack` / `zip` の出力と、メモリ上のデータから作った CORFS（none / archive）・ZIP・PMTiles（重複排除あり）・SQLite 方式 B はツリーから作ったものと、それぞれ `cmp` でバイト単位で一致した。
 読み出しの動作確認（各方式 100 回）では、全方式・全段の checksum が同じ値になり、乱数列は `corfs-benchmarks read` と同じだった（同じ 100 回の合計が一致）。
 
+PMTiles は、書いたクレートとは別の読み手でも確かめた（`check` は書いたのと同じ `pmtiles` クレートで読むので、ライターとリーダーに共通する誤りは見逃しうる）。
+`pmtiles` 0.16 はリーフディレクトリを正しく書けない（ヘッダーのリーフ領域の長さが 0、ルートが指すリーフの範囲も誤り。`crates/corfs-cli/tests/expand_tiles.rs`）。
+原因は、圧縮後のリーフのバイト数をエントリー数として使っていたことと、リーフ領域の長さを設定していなかったことで、0.17.0 の修正（pmtiles-rs #75 "Fix range index errors on writing"）で、チャンクごとにリーフを作りその合計の長さをヘッダーに書くようになった。0.28.1 も同じ書き方である。
+本計測のファイルもヘッダーのリーフ領域が 0 ではない（「手順 4」の 121,328 / 119,858 B）。
+加えて、z7 までのデータセット A（`ZMAX=7`、21,845 ファイル。16,384 エントリー以上なのでリーフが生じる）から同じ `build pmtiles` / `pmtiles-nodedup` で作ったファイル（リーフ 4 / 6 個）を、次の 3 つで全件読み、ツリーと一致した。
+
+- `check`（0.28.1 のリーダー、file / mmap）: 全件一致。
+- `corfs pack --expand pmtiles`（このリポジトリの厳密な読み出し）で展開して `corfs extract` し、`diff -r` でツリーと同一（ヘッダーとメタデータの JSON 以外の 21,845 ファイル）。
+- 公式の Python 実装（`pmtiles` 3.8.2）: `benchmarks/compare/pmtiles_check.py`。全ディレクトリをたどって各タイルがちょうど 1 回現れて中身が一致し、座標からの検索も一致し、z9 は無い。すべての読み出しがヘッダーの宣言する領域の内側にあり、領域がファイルの内側で重ならない。ヘッダーのリーフ長を 0 にしたファイルは不一致として検出した。
+
+キーの対応（パス → タイル ID）は、データセット A のパスがすべて `tiles/{z}/{x}/{y}.png`（先頭の 0 なし）なので重複せず、空のファイルも無い（最小 100 B）。
+重複排除ありで同じ内容のタイルが Hilbert 順に続くと run length の 1 エントリーにまとまる（エントリー数が減る）のは PMTiles の仕様どおりで、上の読み手はどれも全タイルに展開して一致した。
+
 ## 手順 4: 容量（実測の計数）
 
 管理情報 = 全体 − 格納された本体。重複排除する方式では格納された本体が元の本体（260,731,408 B）より小さい。
@@ -326,6 +339,8 @@ SOURCE=mem $C build corfs-none $D/tree $D/none-mem.corfs; cmp $D/none.corfs $D/n
 $C check $D/tree plain corfs=$D/none.corfs corfs=$D/directory.corfs corfs=$D/archive.corfs zip=$D/stored.zip \
   sqlite-a=$D/a-4k.db sqlite-b=$D/b-4k.db sqlite-b-blob=$D/b-4k.db sqlite-int=$D/int-4k.db \
   pmtiles-file=$D/dedup.pmtiles pmtiles-mmap=$D/dedup.pmtiles pmtiles-file=$D/nodedup.pmtiles pmtiles-mmap=$D/nodedup.pmtiles
+# PMTiles を別の読み手で（公式の Python 実装。z7 までで約 2 分、z8 はその約 4 倍）
+uv run benchmarks/compare/pmtiles_check.py $D/tree $D/dedup.pmtiles $D/nodedup.pmtiles
 
 # 手順 4: 容量（SQLite は 3 スキーマ × 3 ページサイズを 1 つずつ作って測り、消す）
 $C size $D/tree corfs=$D/none.corfs corfs=$D/directory.corfs corfs=$D/archive.corfs zip=$D/stored.zip \
