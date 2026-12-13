@@ -1,3 +1,4 @@
+mod collection;
 mod expand;
 mod zip;
 
@@ -71,15 +72,18 @@ enum Cmd {
         #[arg(long)]
         progress: bool,
     },
-    /// Show archive summary (ARCHIVE may be an http(s):// URL)
+    /// Show archive summary, or a collection manifest's rows (ARCHIVE may be an
+    /// http(s):// URL; a name ending in .json is a collection manifest)
     Info { archive: PathBuf },
     /// List every file path, or the immediate children of DIR (files first, then
-    /// directories ending with '/'); ARCHIVE may be an http(s):// URL
+    /// directories ending with '/'); ARCHIVE may be an http(s):// URL or a collection
+    /// manifest (*.json), which needs DIR ("" for the root)
     List {
         archive: PathBuf,
         dir: Option<String>,
     },
-    /// Write one file's bytes to stdout (ARCHIVE may be an http(s):// URL)
+    /// Write one file's bytes to stdout (ARCHIVE may be an http(s):// URL or a
+    /// collection manifest, *.json)
     Cat { archive: PathBuf, path: String },
     /// Extract into a new or empty directory; with DIR, only what is below that
     /// directory of the archive, with paths relative to it
@@ -112,6 +116,42 @@ enum Cmd {
         /// proof (different contents can share a CRC-32C)
         #[arg(long)]
         exact: bool,
+    },
+    /// Make or check a collection manifest: several archives read as one, each row
+    /// saying which archive holds everything at or below a path (spec/collection.md)
+    Collection {
+        #[command(subcommand)]
+        cmd: CollectionCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CollectionCmd {
+    /// Write a new manifest (MANIFEST must not exist; name.corfs.json is the
+    /// convention) with one row per PATH=ARCHIVE: everything at or below PATH (empty
+    /// for the root) is read from ARCHIVE, a local archive in MANIFEST's directory or
+    /// below it. Sizes and root CRCs are read from the archives, which must all be
+    /// packed with --ignore-case or all without. Rows are written in path order, so
+    /// the same rows give the same bytes. The new manifest is then checked as `check`
+    /// does.
+    Create {
+        manifest: PathBuf,
+        #[arg(value_name = "PATH=ARCHIVE")]
+        rows: Vec<String>,
+        /// Read more rows from FILE ('-' for stdin): one per line, PATH, a tab, ARCHIVE
+        /// (ARCHIVE relative to the working directory, as in arguments)
+        #[arg(long, value_name = "FILE")]
+        rows_from: Option<PathBuf>,
+    },
+    /// Check that every archive of a manifest (a local file or an http(s):// URL) is
+    /// there and is the version its rows name (size, root CRC, case mode). Each
+    /// problem is reported with its archive and rows; rows whose archive has nothing
+    /// below their path are warned about.
+    Check {
+        manifest: PathBuf,
+        /// Also verify every archive as `corfs verify` does (local manifests only)
+        #[arg(long)]
+        full: bool,
     },
 }
 
@@ -204,8 +244,14 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 // reservation itself.
                 ..WriteOptions::default()
             };
+            for i in &inputs {
+                single(i, "merge", "")?;
+            }
             let s = with_progress(progress, |p| corfs::merge(&inputs, &output, opts, p))?;
             print_stats(&mut out, &s)?;
+        }
+        Cmd::Info { archive } if collection::is_manifest(&archive.to_string_lossy()) => {
+            collection::info(&archive, &mut out)?;
         }
         Cmd::Info { archive } => {
             let a = open(&archive)?;
@@ -240,6 +286,15 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         }
         Cmd::List { archive, dir: None } => {
             let a = open(&archive)?;
+            if a.collection_rows().is_some() {
+                // Every file of a collection means opening every archive and walking
+                // all of them, which collections do not offer (spec/collection.md §10).
+                return Err(Error::InvalidInput(format!(
+                    "{}: a collection manifest; list one directory at a time \
+                     (`corfs list MANIFEST \"\"` for the root), or every file of each archive",
+                    archive.display()
+                )));
+            }
             if a.can_scan() {
                 let mut entries = a.entries()?;
                 while let Some(e) = entries.next()? {
@@ -284,6 +339,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             dir,
             progress,
         } => {
+            single(&archive, "extract", "")?;
             let a = Archive::open_mapped(&archive)?;
             let dir = dir.as_deref().unwrap_or("").trim_end_matches('/');
             let n = if progress {
@@ -297,6 +353,11 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             writeln!(out, "extracted {n} files")?;
         }
         Cmd::Verify { archive, progress } => {
+            single(
+                &archive,
+                "verify",
+                "; `corfs collection check --full` verifies them all",
+            )?;
             let a = Archive::open_mapped(&archive)?;
             if progress {
                 let mut m = Meter::default();
@@ -309,6 +370,8 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             writeln!(out, "ok: {} files", a.file_count().unwrap_or_default())?;
         }
         Cmd::Diff { old, new, exact } => {
+            single(&old, "diff", "")?;
+            single(&new, "diff", "")?;
             let n = diff(
                 &Archive::open_mapped(&old)?,
                 &Archive::open_mapped(&new)?,
@@ -324,6 +387,33 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             };
             eprintln!("{summary}");
             return Ok(ExitCode::from(u8::from(n != [0; 4])));
+        }
+        Cmd::Collection {
+            cmd:
+                CollectionCmd::Create {
+                    manifest,
+                    rows,
+                    rows_from,
+                },
+        } => {
+            let c = collection::create(&manifest, &rows, rows_from.as_deref())?;
+            writeln!(out, "rows:          {}", c.rows)?;
+            writeln!(out, "archives:      {}", c.archives)?;
+        }
+        Cmd::Collection {
+            cmd: CollectionCmd::Check { manifest, full },
+        } => {
+            let c = collection::check(&manifest, full)?;
+            let verified = if full {
+                format!(", {} files verified", c.files)
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "ok: {} rows, {} archives{verified}",
+                c.rows, c.archives
+            )?;
         }
     }
     out.flush()?;
@@ -445,14 +535,30 @@ impl Meter {
     }
 }
 
-/// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL.
+/// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL and a
+/// collection manifest (told by its name, as the viewer does).
 fn open(archive: &Path) -> Result<Archive> {
-    match archive.to_str() {
-        Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-            Archive::open_remote(HttpSource::new(url)?, RemoteOptions::default())
-        }
-        _ => Archive::open_mapped(archive),
+    let manifest = collection::is_manifest(&archive.to_string_lossy());
+    match collection::as_url(archive) {
+        Some(url) if manifest => Archive::open_collection_url(url),
+        Some(url) => Archive::open_remote(HttpSource::new(url)?, RemoteOptions::default()),
+        None if manifest => Archive::open_collection_mapped(archive),
+        None => Archive::open_mapped(archive),
     }
+}
+
+/// Refuses a collection manifest where a command reads a whole single archive: walking
+/// every archive of a collection is not offered (spec/collection.md §10), and without
+/// this the manifest would fail as "not a CORFS archive", which hides the reason.
+fn single(path: &Path, cmd: &str, hint: &str) -> Result<()> {
+    if collection::is_manifest(&path.to_string_lossy()) {
+        return Err(Error::InvalidInput(format!(
+            "{}: a collection manifest; `corfs {cmd}` reads a single archive \
+             (run it on each archive of the collection{hint})",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Every file path in key order, as `list` prints a local archive: a directory's files,

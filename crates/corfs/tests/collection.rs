@@ -1206,7 +1206,9 @@ fn spec_examples_parse() {
         let block = block.split("```").next().unwrap();
         // The fragment of re-pointed rows is not a whole manifest.
         if block.trim_start().starts_with('{') && block.contains("\"format\"") {
-            Manifest::parse(block.as_bytes()).unwrap();
+            let m = Manifest::parse(block.as_bytes()).unwrap();
+            // The examples are written in the canonical form that `to_json` writes.
+            assert_eq!(m.to_json(), block);
             n += 1;
         }
     }
@@ -1218,6 +1220,48 @@ fn spec_examples_parse() {
         ),
         "https://example.com/maps/r/14.corfs?sv=1&sig=x"
     );
+}
+
+/// `to_json` writes what `parse` reads back, rows in the canonical order whatever
+/// their order before, names escaped only as JSON requires.
+#[test]
+fn to_json_round_trips_in_canonical_order() {
+    let row = |path: &str, archive: &str, size, crc| corfs::collection::Row {
+        path: path.into(),
+        archive: archive.into(),
+        size,
+        root_crc32c: crc,
+    };
+    let rows = vec![
+        row("tiles/b", "b.corfs", 9_007_199_254_740_991, u32::MAX),
+        row("", "base.corfs", 0, 0),
+        row("q\"\\\t\u{1}é/日本", "sub/x~y_z-1.corfs", 7, 1),
+        row("tiles/a", "b.corfs", 9_007_199_254_740_991, u32::MAX),
+    ];
+    let m = Manifest {
+        case_insensitive: true,
+        rows: rows.clone(),
+    };
+    let text = m.to_json();
+    assert!(text.contains(r#""q\"\\\u0009\u0001é/日本""#), "{text}");
+    let back = Manifest::parse(text.as_bytes()).unwrap();
+    let mut sorted = rows.clone();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(back.rows, sorted);
+    assert!(back.case_insensitive);
+    let mut reversed = m.clone();
+    reversed.rows.reverse();
+    assert_eq!(reversed.to_json(), text);
+    // No rows.
+    let empty = Manifest {
+        case_insensitive: false,
+        rows: vec![],
+    };
+    assert_eq!(
+        empty.to_json(),
+        "{\n  \"format\": \"corfs-collection\",\n  \"version\": 1,\n  \"case_insensitive\": false,\n  \"rows\": []\n}\n"
+    );
+    Manifest::parse(empty.to_json().as_bytes()).unwrap();
 }
 
 // ---- Requests, caching and threads -----------------------------------------------------

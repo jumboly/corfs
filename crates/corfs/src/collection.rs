@@ -109,6 +109,54 @@ impl Manifest {
         Layout::new(&m)?;
         Ok(m)
     }
+
+    /// The manifest as JSON text in the canonical order (spec/collection.md §6: rows
+    /// by the bytes of `path`, ascending), one row per line and a final line break,
+    /// so that the same rows in any order give the same bytes. Does not check the
+    /// rules: [`parse`](Self::parse) the text to do that.
+    pub fn to_json(&self) -> String {
+        let mut rows: Vec<&Row> = self.rows.iter().collect();
+        // Stable, and ties (only in an invalid manifest) keep their order: the output
+        // still depends on the rows alone.
+        rows.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        let mut s = String::from("{\n  \"format\": \"corfs-collection\",\n  \"version\": 1,\n");
+        s.push_str(&format!(
+            "  \"case_insensitive\": {},\n  \"rows\": [",
+            self.case_insensitive
+        ));
+        for (i, r) in rows.iter().enumerate() {
+            s.push_str(if i == 0 { "\n    " } else { ",\n    " });
+            s.push_str("{\"path\": ");
+            json_string(&mut s, &r.path);
+            s.push_str(", \"archive\": ");
+            json_string(&mut s, &r.archive);
+            s.push_str(&format!(
+                ", \"size\": {}, \"root_crc32c\": {}}}",
+                r.size, r.root_crc32c
+            ));
+        }
+        s.push_str(if rows.is_empty() {
+            "]\n}\n"
+        } else {
+            "\n  ]\n}\n"
+        });
+        s
+    }
+}
+
+/// Appends `v` as a JSON string. Only what JSON requires is escaped (`"`, `\` and the
+/// control characters), so names stay readable, UTF-8 included.
+fn json_string(s: &mut String, v: &str) {
+    s.push('"');
+    for c in v.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => s.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
 }
 
 /// The text of an integer as spec/collection.md §3 allows it: `0|[1-9][0-9]*`.
