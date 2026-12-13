@@ -1,12 +1,14 @@
 //! `corfs pack --expand`: a [`PackSource`] over a directory in which containers (ZIP,
-//! CORFS) read as directories named after them without the extension
-//! (`roads.zip` → `roads/…`), nested containers included.
+//! CORFS, PMTiles) read as directories named after them without the extension
+//! (`roads.zip` → `roads/…`), nested containers included. A tileset reads as its tiles
+//! and two JSON files (see `tiles`).
 //!
 //! Only what is in one directory is decided here; the order, the collisions (a
 //! container's directory meeting a file or directory of the same name, or the same
 //! name ignoring case) and the progress belong to the walk of `corfs::pack_source`,
 //! which packs a plain directory by the same code.
 
+use crate::tiles::{Row, TileCompression, Tileset};
 use crate::zip;
 use corfs::{Archive, DirSource, Error, PackEntry, PackSource, Result, Stat};
 use encoding_rs::Encoding;
@@ -28,6 +30,7 @@ pub const MAX_DEPTH: u32 = 8;
 pub enum Kind {
     Zip,
     Corfs,
+    Pmtiles,
 }
 
 impl Kind {
@@ -35,6 +38,7 @@ impl Kind {
         match self {
             Kind::Zip => ".zip",
             Kind::Corfs => ".corfs",
+            Kind::Pmtiles => ".pmtiles",
         }
     }
 
@@ -44,6 +48,9 @@ impl Kind {
             // A local file header, or the end record of an empty archive.
             Kind::Zip => head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06"),
             Kind::Corfs => head.starts_with(&corfs_core::MAGIC),
+            // `PMTiles` and a version for v3, `PM` and a 16-bit version before: an old
+            // version is then refused by name rather than as "not a PMTiles archive".
+            Kind::Pmtiles => head.starts_with(b"PM"),
         }
     }
 
@@ -51,6 +58,7 @@ impl Kind {
         match self {
             Kind::Zip => "a ZIP archive",
             Kind::Corfs => "a CORFS archive",
+            Kind::Pmtiles => "a PMTiles archive",
         }
     }
 }
@@ -71,6 +79,7 @@ pub struct Expand {
     fs: DirSource,
     kinds: Vec<Kind>,
     encoding: Option<&'static Encoding>,
+    tile_compression: TileCompression,
 }
 
 impl Expand {
@@ -79,11 +88,13 @@ impl Expand {
         dst: &Path,
         kinds: &[Kind],
         encoding: Option<&'static Encoding>,
+        tile_compression: TileCompression,
     ) -> Result<Expand> {
         Ok(Expand {
             fs: DirSource::new(src, dst)?,
             kinds: kinds.to_vec(),
             encoding,
+            tile_compression,
         })
     }
 }
@@ -99,6 +110,15 @@ pub enum Node {
     CorfsDir(Rc<Corfs>, String),
     /// A file of a CORFS archive and its stored CRC-32C.
     CorfsFile(Rc<Corfs>, String, u32),
+    /// The directory of a tileset: `header.json`, `metadata.json` and the zoom levels.
+    Tiles(Rc<Tileset>),
+    /// `header.json` (true) or `metadata.json` (false) of a tileset.
+    TilesJson(Rc<Tileset>, bool),
+    TilesZoom(Rc<Tileset>, u8),
+    /// A column of a zoom level: its tiles are `rows[range]` of the level's table,
+    /// which lives while the walk is in that level.
+    TilesColumn(Rc<Tileset>, u8, Rc<Vec<Row>>, std::ops::Range<usize>),
+    Tile(Rc<Tileset>, u8, Row),
 }
 
 pub struct Container {
@@ -282,6 +302,21 @@ impl Expand {
             Node::ZipFile(z, i) => format!("{}: {}", z.label, z.paths[*i]),
             Node::CorfsDir(c, p) => format!("{}: {p}/", c.label),
             Node::CorfsFile(c, p, _) => format!("{}: {p}", c.label),
+            Node::Tiles(t) => t.label.clone(),
+            Node::TilesJson(t, header) => {
+                let name = if *header {
+                    "header.json"
+                } else {
+                    "metadata.json"
+                };
+                format!("{}: {name}", t.label)
+            }
+            Node::TilesZoom(t, z) => format!("{}: {z}/", t.label),
+            Node::TilesColumn(t, z, rows, r) => {
+                let x = rows.get(r.start).map_or(0, |row| row.x);
+                format!("{}: {z}/{x}/", t.label)
+            }
+            Node::Tile(t, z, row) => format!("{}: {z}/{}/{}.{}", t.label, row.x, row.y, t.ext),
         }
     }
 
@@ -317,6 +352,9 @@ impl Expand {
                 }
                 f(&mut &data[..]).map_err(|e| reading(&label(), e))
             }
+            Node::Tile(t, _, row) => t.read_tile(row, f).map_err(|e| reading(&label(), e)),
+            Node::TilesJson(t, true) => f(&mut t.header_json.as_bytes()),
+            Node::TilesJson(t, false) => t.read_metadata(f).map_err(|e| reading(&label(), e)),
             Node::Fs(p) => {
                 let mut r = File::open(p).map_err(|e| at(&label(), e.into()))?;
                 f(&mut r).map_err(|e| reading(&label(), e))
@@ -345,9 +383,9 @@ impl Expand {
                 node,
             });
         };
-        let mut head = Vec::with_capacity(8);
+        let mut head = Vec::with_capacity(16);
         self.read_inner(&node, &mut |r| {
-            r.take(8).read_to_end(&mut head)?;
+            r.take(16).read_to_end(&mut head)?;
             Ok(())
         })?;
         let label = self.label(&node);
@@ -407,6 +445,13 @@ impl Expand {
                     _temp: temp,
                 };
                 Node::CorfsDir(Rc::new(c), String::new())
+            }
+            Kind::Pmtiles => {
+                let file = File::open(&path).map_err(|e| at(&label, e.into()))?;
+                let decompress = self.tile_compression == TileCompression::Decompress;
+                let t = Tileset::open_pmtiles(label.clone(), file, temp, decompress)
+                    .map_err(|e| at(&label, e.into()))?;
+                Node::Tiles(Rc::new(t))
             }
         })
     }
@@ -473,7 +518,51 @@ impl PackSource for Expand {
                     });
                 }
             }
-            Node::ZipFile(..) | Node::CorfsFile(..) => {}
+            Node::Tiles(t) => {
+                for header in [true, false] {
+                    let name = if header {
+                        "header.json"
+                    } else {
+                        "metadata.json"
+                    };
+                    out.push(PackEntry {
+                        name: name.to_owned(),
+                        is_dir: false,
+                        node: Node::TilesJson(t.clone(), header),
+                    });
+                }
+                for &z in &t.zooms {
+                    out.push(PackEntry {
+                        name: z.to_string(),
+                        is_dir: true,
+                        node: Node::TilesZoom(t.clone(), z),
+                    });
+                }
+            }
+            Node::TilesZoom(t, z) => {
+                let rows = Rc::new(t.zoom(*z).map_err(|e| at(&self.label(dir), e.into()))?);
+                let mut start = 0;
+                while start < rows.len() {
+                    let x = rows[start].x;
+                    let end = start + rows[start..].partition_point(|r| r.x == x);
+                    out.push(PackEntry {
+                        name: x.to_string(),
+                        is_dir: true,
+                        node: Node::TilesColumn(t.clone(), *z, rows.clone(), start..end),
+                    });
+                    start = end;
+                }
+            }
+            Node::TilesColumn(t, z, rows, range) => {
+                for row in &rows[range.clone()] {
+                    out.push(PackEntry {
+                        name: format!("{}.{}", row.y, t.ext),
+                        is_dir: false,
+                        node: Node::Tile(t.clone(), *z, *row),
+                    });
+                }
+            }
+            Node::ZipFile(..) | Node::CorfsFile(..) | Node::TilesJson(..) | Node::Tile(..) => {}
         }
         Ok(())
     }

@@ -1,5 +1,7 @@
 mod collection;
 mod expand;
+mod pmtiles;
+mod tiles;
 mod zip;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -42,14 +44,19 @@ enum Cmd {
         progress: bool,
         /// Store the contents of containers of these kinds instead of the containers:
         /// `tokyo/roads.zip` becomes the directory `tokyo/roads`, nested containers
-        /// included. Chosen by extension (any case); the contents must match. Not
-        /// reversible: extracting gives the expanded tree
+        /// included. Chosen by extension (any case); the contents must match. A
+        /// tileset becomes header.json, metadata.json and {z}/{x}/{y}.{ext} (XYZ).
+        /// Not reversible: extracting gives the expanded tree
         #[arg(long, value_enum, value_delimiter = ',', value_name = "KINDS")]
         expand: Vec<expand::Kind>,
         /// Encoding of ZIP entry names that are not UTF-8, e.g. cp932 (a WHATWG
         /// encoding label). Without it such a name is an error
         #[arg(long, value_name = "ENCODING")]
         zip_encoding: Option<String>,
+        /// Tiles of expanded PMTiles: stored as they are (keep, the
+        /// default; header.json says how they are compressed), or gzip decompressed
+        #[arg(long, value_enum, value_name = "HOW")]
+        tile_compression: Option<tiles::TileCompression>,
     },
     /// Join archives into a new one with every path kept as it is (their union)
     ///
@@ -203,6 +210,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             progress,
             expand,
             zip_encoding,
+            tile_compression,
         } => {
             let opts = WriteOptions {
                 dedup: dedup.into(),
@@ -220,11 +228,22 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 Some(label) => Some(expand::encoding(&label)?),
                 None => None,
             };
+            if tile_compression.is_some() && !expand.contains(&expand::Kind::Pmtiles) {
+                return Err(Error::InvalidInput(
+                    "--tile-compression applies to --expand pmtiles only".into(),
+                ));
+            }
             let s = with_progress(progress, |p| {
                 if expand.is_empty() {
                     corfs::pack_dir_with_progress(&src_dir, &archive, opts, p)
                 } else {
-                    let mut source = expand::Expand::new(&src_dir, &archive, &expand, encoding)?;
+                    let mut source = expand::Expand::new(
+                        &src_dir,
+                        &archive,
+                        &expand,
+                        encoding,
+                        tile_compression.unwrap_or_default(),
+                    )?;
                     corfs::pack_source(&mut source, &archive, opts, p)
                 }
             })?;

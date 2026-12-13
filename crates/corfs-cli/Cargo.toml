@@ -22,7 +22,9 @@ crc32fast = "1"
 encoding_rs = "0.8"
 # Nested containers are copied out to temporary files, removed on drop.
 tempfile = "3"
-
 [dev-dependencies]
 # Writes the ZIP files the tests expand: an implementation independent of `src/zip.rs`.
 zip = { version = "7", default-features = false, features = ["deflate-flate2"] }
+# Writes the PMTiles files the tests expand: an implementation independent of
+# `src/pmtiles.rs`. 0.16 is the last version that builds with Rust 1.85.
+pmtiles = { version = "0.16", default-features = false, features = ["write"] }

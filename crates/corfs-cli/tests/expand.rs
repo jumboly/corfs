@@ -2,10 +2,12 @@
 //! bytes as packing the same directory with the containers expanded by hand, and every
 //! refusal must leave nothing behind (no archive, no temporary file).
 
+mod common;
+
+use common::{Scratch, write};
 use std::fs;
 use std::io::{Cursor, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
 
 /// One item of a test tree: a file, an (empty unless filled) directory, or a container
 /// with its own items. Paths may have several components.
@@ -42,75 +44,6 @@ fn stem(path: &str) -> &str {
     &path[..path.rfind('.').unwrap()]
 }
 
-/// A test case's scratch space: the temporary directory the CLI is given (`TMPDIR`,
-/// `TMP`, `TEMP`), so that leftovers of nested containers can be looked for, and a
-/// directory for outputs.
-struct Scratch {
-    tmp: tempfile::TempDir,
-}
-
-impl Scratch {
-    fn new() -> Scratch {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir(tmp.path().join("temp")).unwrap();
-        fs::create_dir(tmp.path().join("out")).unwrap();
-        Scratch { tmp }
-    }
-
-    fn path(&self, p: &str) -> PathBuf {
-        self.tmp.path().join(p)
-    }
-
-    fn corfs(&self, args: &[&dyn AsRef<std::ffi::OsStr>]) -> Output {
-        let temp = self.path("temp");
-        Command::new(env!("CARGO_BIN_EXE_corfs"))
-            .args(args.iter().map(|a| a.as_ref()))
-            .env("TMPDIR", &temp)
-            .env("TMP", &temp)
-            .env("TEMP", &temp)
-            .output()
-            .unwrap()
-    }
-
-    /// No temporary copy of a nested container is left.
-    fn assert_no_temp_left(&self) {
-        let left: Vec<_> = fs::read_dir(self.path("temp")).unwrap().collect();
-        assert!(left.is_empty(), "temporary files left: {left:?}");
-    }
-
-    /// `pack` with `args` fails, saying each of `needles`, and leaves nothing.
-    fn pack_fails(&self, src: &Path, args: &[&str], needles: &[&str]) -> String {
-        let out = self.path("out/x.corfs");
-        let mut a: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"pack", &src, &out];
-        a.extend(args.iter().map(|s| s as &dyn AsRef<std::ffi::OsStr>));
-        let o = self.corfs(&a);
-        let err = String::from_utf8(o.stderr).unwrap();
-        assert!(!o.status.success(), "unexpected success");
-        for n in needles {
-            assert!(err.contains(n), "{n:?} not in: {err}");
-        }
-        assert!(
-            fs::read_dir(self.path("out")).unwrap().next().is_none(),
-            "output or its temporary files left"
-        );
-        self.assert_no_temp_left();
-        err
-    }
-
-    fn pack_ok(&self, src: &Path, dst: &Path, args: &[&str]) -> String {
-        let mut a: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"pack", &src, &dst];
-        a.extend(args.iter().map(|s| s as &dyn AsRef<std::ffi::OsStr>));
-        let o = self.corfs(&a);
-        assert!(
-            o.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        self.assert_no_temp_left();
-        String::from_utf8(o.stdout).unwrap()
-    }
-}
-
 fn zip_bytes(items: &[(&str, N)], deflate: bool) -> Vec<u8> {
     let mut w = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
     let method = if deflate {
@@ -143,11 +76,6 @@ fn corfs_bytes(items: &[(&str, N)]) -> Vec<u8> {
     let dst = tmp.path().join("c.corfs");
     corfs::pack_dir(&src, &dst, corfs::WriteOptions::default()).unwrap();
     fs::read(dst).unwrap()
-}
-
-fn write(path: &Path, data: &[u8]) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, data).unwrap();
 }
 
 /// The tree with every container as a file.
