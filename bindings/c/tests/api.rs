@@ -800,3 +800,63 @@ mod remote {
         assert_eq!(open_url(&url), Err(CORFS_CORRUPT));
     }
 }
+
+/// A file's zero-copy bytes stay valid after the collection closes its archive (it keeps
+/// 128 open by default; using 129 others closes the first).
+#[test]
+fn file_data_outlives_a_closed_archive() {
+    use corfs::collection::{DEFAULT_MAX_OPEN_ARCHIVES, Manifest, Row};
+    use corfs::{WriteOptions, pack_dir};
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let n = DEFAULT_MAX_OPEN_ARCHIVES + 2;
+    let pack = |i: usize, body: &[u8], name: &str| {
+        let src = d.join(format!("src-{name}"));
+        fs::create_dir_all(src.join(format!("r{i}"))).unwrap();
+        fs::write(src.join(format!("r{i}/f")), body).unwrap();
+        pack_dir(&src, &d.join(name), WriteOptions::default()).unwrap();
+        let h = *corfs::Archive::open_mapped(&d.join(name))
+            .unwrap()
+            .header()
+            .unwrap();
+        Row {
+            path: format!("r{i}"),
+            archive: name.to_owned(),
+            size: h.archive_length,
+            root_crc32c: h.root.crc32c,
+        }
+    };
+    let rows = (0..n)
+        .map(|i| pack(i, format!("data of {i}").as_bytes(), &format!("r{i}.corfs")))
+        .collect();
+    let m = d.join("m.corfs.json");
+    let text = Manifest {
+        case_insensitive: false,
+        rows,
+    }
+    .to_json();
+    fs::write(&m, text).unwrap();
+    let a = open_collection(&m, true).unwrap();
+    let f = file(a, "r0/f").unwrap();
+    let (mut data, mut len) = (null(), 0);
+    assert_eq!(unsafe { corfs_file_data(f, &mut data, &mut len) }, CORFS_OK);
+    for i in 1..n {
+        let len = format!("data of {i}").len() as u64;
+        assert_eq!(stat(a, &format!("r{i}/f")), Ok((CORFS_KIND_FILE, len)));
+    }
+    // Opened in order, so the collection closed r0.corfs and then r1.corfs. r1.corfs,
+    // replaced now, no longer matches its row when the collection opens it again (r0
+    // is not replaced: Windows does not let a mapped file be replaced).
+    pack(1, b"another version", "other.corfs");
+    fs::rename(d.join("other.corfs"), d.join("r1.corfs")).unwrap();
+    assert_eq!(stat(a, "r1/f"), Err(CORFS_CORRUPT));
+    // The file still holds the old archive: the pointer still shows its bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    assert_eq!(bytes, b"data of 0");
+    assert_eq!(read_all(f), b"data of 0");
+    unsafe {
+        corfs_archive_close(a);
+        corfs_file_close(f);
+    }
+}

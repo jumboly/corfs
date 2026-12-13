@@ -725,14 +725,22 @@ fn split_collections_read_as_the_whole_tree() {
         let mut all: Vec<&Tree> = vec![&t];
         all.extend(contents.iter());
         let (paths, dirs) = probes(&all);
-        for mode in MODES {
+        // Also with 1 and 2 archives kept open, so that archives are closed and opened
+        // again throughout.
+        for (mode, max) in MODES
+            .into_iter()
+            .flat_map(|m| [(m, None), (m, Some(1)), (m, Some(2))])
+        {
             let a = open(&m, mode);
+            if let Some(n) = max {
+                assert!(a.set_max_open_archives(n));
+            }
             same(
                 &whole,
                 &a,
                 &paths,
                 &dirs,
-                &format!("seed {seed} {mode:?} rows {rows:?}"),
+                &format!("seed {seed} {mode:?} max {max:?} rows {rows:?}"),
             );
         }
     }
@@ -1585,5 +1593,265 @@ mod http {
                 .any(|t| t.starts_with("/maps/v2/tiles-14.corfs?"))
         );
         assert!(Archive::open_collection_url(&format!("{host}/maps/none.json")).is_err());
+    }
+}
+
+// ---- Archives kept open (LRU) ------------------------------------------------------------
+
+/// Counts the sources (one per open remote archive) alive and ever made.
+#[derive(Clone, Default)]
+struct Live {
+    alive: Arc<AtomicU64>,
+    opened: Arc<AtomicU64>,
+}
+
+struct Tracked(Counted, Live);
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.1.alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl RangeSource for Tracked {
+    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.0.read_range(offset, len)
+    }
+
+    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
+        self.0.read_prefix(max_len)
+    }
+}
+
+/// A remote collection whose open archives are counted.
+fn open_tracked(dir: &Path, manifest: &Path, opts: RemoteOptions) -> (Archive, Counter, Live) {
+    let text = fs::read(manifest).unwrap();
+    let (c, live) = (Counter::default(), Live::default());
+    let (d, c2, l2) = (dir.to_owned(), c.clone(), live.clone());
+    let a = Archive::open_collection_remote(
+        &text,
+        move |r| {
+            l2.alive.fetch_add(1, Ordering::SeqCst);
+            l2.opened.fetch_add(1, Ordering::SeqCst);
+            let src = Counted(Src::new(fs::read(d.join(r))?), c2.clone());
+            Ok(Tracked(src, l2.clone()))
+        },
+        opts,
+    )
+    .unwrap();
+    (a, c, live)
+}
+
+/// Five regions, each its own archive and row: `tiles/14/{1..=5}`.
+fn regions(d: &Path) -> PathBuf {
+    let packed: Vec<(String, Packed)> = (1..=5)
+        .map(|i| {
+            let r = i.to_string();
+            let p = pack_tree(
+                d,
+                &format!("r{i}.corfs"),
+                &tiles(&[&r], i as u8),
+                false,
+                64 << 10,
+            );
+            (format!("tiles/14/{i}"), p)
+        })
+        .collect();
+    let rows: Vec<(&str, &Packed)> = packed.iter().map(|(p, a)| (p.as_str(), a)).collect();
+    write_manifest(d, "m.corfs.json", &manifest(false, &rows))
+}
+
+fn tile(i: usize, x: usize) -> String {
+    format!("tiles/14/{i}/25/{x}/0.png")
+}
+
+/// Never more archives open than the limit; a closed archive is opened again when used,
+/// and its index blocks come from the shared cache when they are still there.
+#[test]
+fn open_archives_stay_within_the_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let m = regions(d);
+    let (a, c, live) = open_tracked(d, &m, RemoteOptions::for_collection());
+    assert_eq!(
+        a.get(&tile(1, 0)).unwrap().unwrap(),
+        a.get(&tile(1, 0)).unwrap().unwrap()
+    );
+    assert!(a.set_max_open_archives(2));
+    for round in 0..3 {
+        for i in 1..=5 {
+            assert!(a.get(&tile(i, round)).unwrap().is_some());
+            assert!(
+                live.alive.load(Ordering::SeqCst) <= 2,
+                "round {round} archive {i}"
+            );
+        }
+    }
+    // 1 + 5 opened in the first round (the first get opened archive 1 under the old
+    // limit), then every use of a closed archive opens it again.
+    assert_eq!(live.opened.load(Ordering::SeqCst), 15);
+    assert_eq!(live.alive.load(Ordering::SeqCst), 2);
+    // The most recently used stay open: no request to use them again.
+    c.take();
+    a.get(&tile(5, 0)).unwrap().unwrap();
+    a.get(&tile(4, 0)).unwrap().unwrap();
+    assert_eq!(c.take().0, 2, "only the two tiles");
+
+    // Using a closed archive again: its header and root again (one 16 KiB request), its
+    // block from the cache, the tile.
+    a.get(&tile(1, 4)).unwrap().unwrap();
+    let cached = c.take();
+    println!(
+        "a closed archive used again, block cached: {} requests, {} bytes",
+        cached.0, cached.1
+    );
+    assert_eq!(cached.0, 2);
+    // With a cache too small to keep the block: one request more.
+    let opts = RemoteOptions {
+        block_cache_bytes: 1,
+        ..RemoteOptions::for_collection()
+    };
+    let (a, c, _) = open_tracked(d, &m, opts);
+    a.set_max_open_archives(1);
+    a.get(&tile(1, 0)).unwrap().unwrap();
+    a.get(&tile(2, 0)).unwrap().unwrap();
+    c.take();
+    a.get(&tile(1, 1)).unwrap().unwrap();
+    let uncached = c.take();
+    println!(
+        "a closed archive used again, block not cached: {} requests, {} bytes",
+        uncached.0, uncached.1
+    );
+    assert_eq!(uncached.0, 3);
+    // A single archive has no such limit.
+    let single = Archive::open_mapped(&d.join("r1.corfs")).unwrap();
+    assert!(!single.set_max_open_archives(1));
+}
+
+/// An archive replaced while closed is checked against its row when opened again.
+#[test]
+fn reopening_checks_the_row_again() {
+    for mode in MODES {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let m = regions(d);
+        let a = open(&m, mode);
+        a.set_max_open_archives(1);
+        a.get(&tile(1, 0)).unwrap().unwrap();
+        a.get(&tile(2, 0)).unwrap().unwrap();
+        // Archive 1 is closed now: replace it with another version.
+        let other = pack_tree(d, "other.corfs", &tiles(&["1"], 99), false, 64 << 10);
+        fs::rename(d.join(&other.name), d.join("r1.corfs")).unwrap();
+        let e = a.get(&tile(1, 0)).unwrap_err();
+        assert!(
+            collection_error(e).contains("does not match its row"),
+            "{mode:?}"
+        );
+        // The archive in use is unaffected.
+        assert!(a.get(&tile(2, 1)).unwrap().is_some());
+    }
+}
+
+/// A `File` keeps its archive open after the collection closed it: reads and the
+/// mapped bytes stay valid.
+#[test]
+fn files_outlive_their_archive_in_the_collection() {
+    for mode in MODES {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let m = regions(d);
+        let a = open(&m, mode);
+        a.set_max_open_archives(1);
+        let want = a.get(&tile(1, 3)).unwrap().unwrap().into_owned();
+        let mut f = a.open_file(&tile(1, 3)).unwrap().unwrap();
+        let bytes = f.as_bytes().map(|b| b.as_ptr());
+        for i in 2..=5 {
+            a.get(&tile(i, 0)).unwrap().unwrap();
+        }
+        // Archive 1 is no longer among the collection's open archives.
+        if mode == Mode::Mapped {
+            let b = f.as_bytes().unwrap();
+            assert_eq!(Some(b.as_ptr()), bytes);
+            assert_eq!(b, want.as_slice());
+        } else {
+            assert!(f.as_bytes().is_none());
+        }
+        let mut got = Vec::new();
+        f.read_to_end(&mut got).unwrap();
+        assert_eq!(got, want, "{mode:?}");
+        // The collection opens it again for itself.
+        assert_eq!(
+            a.get(&tile(1, 3)).unwrap().unwrap().as_ref(),
+            want.as_slice()
+        );
+    }
+}
+
+/// Threads using more archives than are kept open, at random: every read is right, no
+/// deadlock, and never more archives kept than the limit (plus those in use).
+#[test]
+fn many_threads_over_more_archives_than_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let m = regions(d);
+    let want: BTreeMap<String, Vec<u8>> = {
+        let a = open(&m, Mode::Mapped);
+        (1..=5)
+            .flat_map(|i| (0..16).map(move |x| tile(i, x)))
+            .map(|p| {
+                let v = a.get(&p).unwrap().unwrap().into_owned();
+                (p, v)
+            })
+            .collect()
+    };
+    let want = Arc::new(want);
+    for mode in MODES {
+        let threads = 8;
+        let (a, live) = match mode {
+            Mode::Remote => {
+                let (a, _, live) = open_tracked(d, &m, RemoteOptions::for_collection());
+                (a, Some(live))
+            }
+            mode => (open(&m, mode), None),
+        };
+        a.set_max_open_archives(2);
+        let barrier = Arc::new(Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let (a, want, barrier, live) =
+                    (a.clone(), want.clone(), barrier.clone(), live.clone());
+                std::thread::spawn(move || {
+                    let mut rng = Rng::new(t as u64 + 1);
+                    barrier.wait();
+                    for _ in 0..300 {
+                        let p = tile(1 + rng.below(5), rng.below(16));
+                        match rng.below(3) {
+                            0 => assert_eq!(a.get(&p).unwrap().as_deref(), Some(&want[&p][..])),
+                            1 => {
+                                let got = a.get_many(&[&p, &tile(1 + rng.below(5), 0)]).unwrap();
+                                assert_eq!(got[0].as_deref(), Some(&want[&p][..]));
+                            }
+                            _ => {
+                                let mut f = a.open_file(&p).unwrap().unwrap();
+                                let mut got = Vec::new();
+                                f.read_to_end(&mut got).unwrap();
+                                assert_eq!(got, want[&p]);
+                            }
+                        }
+                        if let Some(l) = &live {
+                            // Kept: at most 2; in use: at most one per thread (each holds
+                            // one archive at a time, or two in `get_many`).
+                            assert!(l.alive.load(Ordering::SeqCst) <= 2 + 2 * threads as u64);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        if let Some(l) = &live {
+            assert!(l.alive.load(Ordering::SeqCst) <= 2, "{mode:?}");
+        }
     }
 }

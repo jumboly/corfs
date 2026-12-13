@@ -194,8 +194,9 @@ impl Archive {
     }
 
     /// Whether file bytes are read from memory mappings: [`File::as_bytes`] then gives
-    /// them without copying, and [`get`](Self::get) borrows them. True for an archive
-    /// or a collection opened by `open_mapped` / `open_collection_mapped`.
+    /// them without copying, and [`get`](Self::get) of a single archive borrows them (a
+    /// collection's `get` copies them). True for an archive or a collection opened by
+    /// `open_mapped` / `open_collection_mapped`.
     pub fn is_mapped(&self) -> bool {
         match &self.backend {
             Backend::Local(_) => true,
@@ -219,6 +220,24 @@ impl Archive {
         match &self.backend {
             Backend::Collection(c) => Some(c.rows()),
             _ => None,
+        }
+    }
+
+    /// For a collection: how many of its archives it keeps open (default
+    /// [`DEFAULT_MAX_OPEN_ARCHIVES`](crate::collection::DEFAULT_MAX_OPEN_ARCHIVES), at
+    /// least 1). When an archive is to be opened and this many are, the least recently
+    /// used ones are closed first; a closed archive is opened again on its next use and
+    /// checked against its row again (spec/collection.md §5). Takes effect at the next
+    /// opening. The bound is on the archives the collection keeps: an archive in use by
+    /// a lookup, or held by a [`File`], stays open until that ends, and so may be open
+    /// beyond it. Returns `false`, and does nothing, for a single archive.
+    pub fn set_max_open_archives(&self, n: usize) -> bool {
+        match &self.backend {
+            Backend::Collection(c) => {
+                c.set_max_open(n);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -253,7 +272,10 @@ impl Archive {
 
     /// Whole file contents; `None` if `path` is not a file. Local: a slice of the
     /// mapping, without copying. Remote: one request, CRC-checked against the index
-    /// entry.
+    /// entry. Collection: owned bytes even when its archives are mapped (a copy), since
+    /// the archive may be closed afterwards ([`set_max_open_archives`](Self::set_max_open_archives));
+    /// for the mapped bytes without a copy, use [`open_file`](Self::open_file) and
+    /// [`File::as_bytes`], which keep the archive open.
     pub fn get(&self, path: &str) -> Result<Option<Cow<'_, [u8]>>> {
         match &self.backend {
             Backend::Local(l) => match index::file(&**l, path)? {
