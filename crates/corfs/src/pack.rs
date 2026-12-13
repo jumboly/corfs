@@ -12,7 +12,9 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 /// A tree of files and directories for [`pack_source`] to pack: the file system
-/// ([`DirSource`]) or anything else that can list a directory and read a file.
+/// ([`DirSource`]) or anything else that can list a directory and read a file (the
+/// CLI expands ZIP and CORFS containers this way, and [`merge`](crate::merge) joins
+/// archives).
 ///
 /// A source only says what one directory holds. The walk owns everything else (the
 /// writer's order, rejecting two children that become the same path, ASCII case

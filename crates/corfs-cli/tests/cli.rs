@@ -644,3 +644,65 @@ fn extract_subtree_progress_and_index_bytes() {
         assert!(!out_dir.exists());
     }
 }
+
+#[test]
+fn merge_joins_archives_with_paths_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let (a, b, c) = (t.join("a.corfs"), t.join("b.corfs"), t.join("c.corfs"));
+    pack_tree(
+        t,
+        &a,
+        &[("tiles/1/a.png", "A"), ("top", "t")],
+        &["tiles/9"],
+        &[],
+    );
+    pack_tree(t, &b, &[("tiles/2/b.png", "B")], &[], &[]);
+    pack_tree(t, &c, &[], &[], &[]);
+    let m = t.join("m.corfs");
+    let out = corfs(&[
+        &"merge",
+        &a,
+        &b,
+        &c,
+        &"-o",
+        &m,
+        &"--dedup",
+        &"archive",
+        &"--progress",
+    ]);
+    assert_eq!(final_progress(&stderr_of(&out)), "3/3 files, 3 bytes");
+    let s = ok(out);
+    assert!(s.contains("files:         3"), "{s}");
+    assert_eq!(
+        ok(corfs(&[&"list", &m])),
+        "top\ntiles/1/a.png\ntiles/2/b.png\n"
+    );
+    assert_eq!(ok(corfs(&[&"list", &m, &"tiles"])), "1/\n2/\n9/\n");
+    ok(corfs(&[&"verify", &m]));
+    // The same as packing the union.
+    let u = t.join("u.corfs");
+    pack_tree(
+        t,
+        &u,
+        &[("tiles/1/a.png", "A"), ("top", "t"), ("tiles/2/b.png", "B")],
+        &["tiles/9"],
+        &["--dedup", "archive"],
+    );
+    assert_eq!(fs::read(&m).unwrap(), fs::read(&u).unwrap());
+
+    // Errors: one line, exit 1, nothing written.
+    let x = t.join("x.corfs");
+    let err = fail(corfs(&[&"merge", &a, &a, &"-o", &x]));
+    assert!(
+        err.starts_with("corfs: ") && err.contains("a file in both"),
+        "{err}"
+    );
+    let ci = t.join("ci.corfs");
+    pack_tree(t, &ci, &[("q", "q")], &[], &["--ignore-case"]);
+    let err = fail(corfs(&[&"merge", &a, &ci, &"-o", &x]));
+    assert!(err.contains("different case modes"), "{err}");
+    assert!(!x.exists());
+    let err = fail(corfs(&[&"merge", &"-o", &x]));
+    assert!(err.contains("required"), "{err}");
+}

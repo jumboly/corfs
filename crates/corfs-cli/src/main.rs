@@ -50,6 +50,27 @@ enum Cmd {
         #[arg(long, value_name = "ENCODING")]
         zip_encoding: Option<String>,
     },
+    /// Join archives into a new one with every path kept as it is (their union)
+    ///
+    /// A directory may be in several inputs. A file in more than one input, or a path
+    /// that is a file in one and a directory in another, is an error. The inputs must
+    /// all be packed with --ignore-case or all without; the output follows them. Local
+    /// archives only (not URLs).
+    Merge {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// The archive to create
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value = "none")]
+        dedup: DedupArg,
+        /// Target size of an index block in bytes
+        #[arg(long, default_value_t = WriteOptions::default().block_size)]
+        block_size: usize,
+        /// Show progress on stderr
+        #[arg(long)]
+        progress: bool,
+    },
     /// Show archive summary (ARCHIVE may be an http(s):// URL)
     Info { archive: PathBuf },
     /// List every file path, or the immediate children of DIR (files first, then
@@ -167,6 +188,23 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     corfs::pack_source(&mut source, &archive, opts, p)
                 }
             })?;
+            print_stats(&mut out, &s)?;
+        }
+        Cmd::Merge {
+            inputs,
+            output,
+            dedup,
+            block_size,
+            progress,
+        } => {
+            let opts = WriteOptions {
+                dedup: dedup.into(),
+                block_size,
+                // `merge` takes the case mode from the inputs and sizes the root
+                // reservation itself.
+                ..WriteOptions::default()
+            };
+            let s = with_progress(progress, |p| corfs::merge(&inputs, &output, opts, p))?;
             print_stats(&mut out, &s)?;
         }
         Cmd::Info { archive } => {
