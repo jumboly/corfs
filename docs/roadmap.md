@@ -11,6 +11,8 @@
 **状態**
 
 - 基盤（`crates/`）: フォーマット（ドラフト）、作成・読み出し（ローカル / リモート）・検証・取り出し・差分・CLI。CI は Linux / macOS / Windows と Rust 1.85 で成功。
+- 読み出し API を整理した（動作・リクエスト数は不変）: ローカルとリモートを 1 つの `Archive`（`open` / `open_remote`、`is_local()`）にまとめ、
+  パスの情報は `Stat`、一覧は `read_dir` と `list` に統一。全走査（`entries`・`verify`・取り出し・差分）はローカル専用で、リモートでは `Error::Unsupported`。
 - GDAL VSI プラグイン（`bindings/gdal/`）: 段階 1〜3 完了。CI は Linux（GDAL 3.4 / 3.13）・macOS（arm64 / x86_64）・Windows で成功。
 - 言語ラッパー（順位 6）: C ABI（`bindings/c/`、手書きのヘッダー `corfs.h`）、C++17 のヘッダーのみのラッパー（`bindings/cpp/`）、
   .NET（`bindings/dotnet/`、`netstandard2.0` + `net8.0`）を実装済み。読み出しの同期 API のみ。
@@ -47,6 +49,7 @@
 - `corfs` のエラーで、シンボリックリンク・非 UTF-8 名・大文字小文字の衝突が同じ種類になっており、利用側が区別できない（ビューアーからの指摘）。
 - 取り出しでサブツリーの総ファイル数が分からない（進捗が不確定表示になる）。
 - `Error::Remote` が文字列だけで、404・Range 非対応・タイムアウト・接続不可を種類で区別できない（ビューアー段階 3a は文言で分類している）。
+- ネットワークファイルシステム（NFS・SMB 等）上のアーカイブ向けに、ファイルを位置指定で読む `RangeSource`（mmap と違い、通信障害がクラッシュでなくエラーになる）。未着手。
 
 ## 順位表
 
@@ -75,7 +78,7 @@
 
 ## 2. 複数ファイルのまとめ読み（済）
 
-- 作ったもの: `RemoteArchive::get_many(paths)`。インデックスは `get` と同じ経路で引き、本体は純粋関数 `remote::plan_ranges` が立てた計画で取得する
+- 作ったもの: `Archive::get_many(paths)`（当時は `RemoteArchive`）。インデックスは `get` と同じ経路で引き、本体は純粋関数 `remote::plan_ranges` が立てた計画で取得する
   （隙間が `RemoteOptions::merge_gap_bytes`（既定 64 KiB）以下で、まとめた長さが 16 MiB 以下なら 1 リクエスト。同一・重なるエクステントは 1 回）。CRC はファイルごと。
   リクエスト数と転送量はテストで固定した。
 - 実測（合成データでのリクエスト数・転送量。時間ではない。`cargo test -p corfs --test remote scenario -- --nocapture`）:

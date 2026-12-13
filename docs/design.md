@@ -44,7 +44,7 @@ CPU キャッシュ、OS のページキャッシュと先読み、ストレー�
 
 ```text
 corfs-cli   (bin: corfs)     pack / info / list / cat / extract / verify
-corfs       (lib)            ArchiveWriter・pack_dir / Archive (mmap) / RemoteArchive (HTTP Range, feature "http") / extract
+corfs       (lib)            ArchiveWriter・pack_dir / Archive (mmap または Range。HttpSource は feature "http") / extract
 corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / エントリーキー / PrefixScan / validate_path / crc32c
 ```
 
@@ -113,18 +113,21 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
 
 ## 5. 読み出し
 
+- 型は `Archive` 1 つで、ローカル（`Archive::open`、mmap）とリモート（`Archive::open_remote`、`RangeSource`）を内部の backend で持つ。
+  検索・一覧・読み出し（`get`・`get_many`・`stat`・`stored_path`・`read_dir`・`list`・`open_file`）は両方で同じに使える。`get` は `Cow` を返し、ローカルは借用（コピーなし）、リモートは所有（CRC 検査済み）。
+  全体を走査する操作（`entries`・`verify`・取り出し・差分）はローカル専用で、リモートでは `Error::Unsupported` を返す（ブロックごとに 1 リクエストかかるため）。利用側は `is_local()` で機能を出し分ける。
 - ローカル: アーカイブごとに 1 つの共有 mmap（`Archive` は `Arc`）。検索は パス → エントリーキー → ルートでブロックを特定 → ブロック parse → 一致 → 範囲検査 → スライス。
   ロック・ファイルオープン・全件デシリアライズ・検索ごとの CRC 計算は無い。CRC の全数検査は `verify` が行う。
   **運用条件: マップ中のファイルを変更・切り詰めしないこと**（読み取り専用 mmap は他プロセスの変更を防げず、切り詰めは SIGBUS になりうる）。更新は新しいアーカイブを作って参照先を切り替える。
 - リモート: オープン = 先頭 64 KiB の 1 リクエスト（ルートが先頭にあってその中に収まる場合。標準ライターでは数百万エントリー程度まで: 実測したルートの大きさからの計算）。それ以外は足りない部分を取る 1 回を加えた 2 リクエスト。未キャッシュのファイル = ブロック + 本体の 2 リクエスト、キャッシュ済みなら 1。
-  `metadata` はファイルキーを先に引く（「確認してから開く」でブロック取得が合計 1 回になる）。ディレクトリの確認は最大 2 ブロック。
+  `stat` はファイルキーを先に引く（「確認してから開く」でブロック取得が合計 1 回になる）。ディレクトリの確認は最大 2 ブロック。
   取得したブロックは必ず CRC 照合してから使う。ファイル全体を読んだ場合は本体の CRC も照合する。
 - リモートの `get_many(paths)`: 各パスを `get` と同じ経路で引いた後、隙間が `merge_gap_bytes`（既定 64 KiB、時間では未検証の推測値）以下の本体を 1 リクエスト（最大 16 MiB）にまとめて取得し、ファイルごとに切り分けて CRC 照合する。
-  同一の本体（重複排除）は 1 回だけ取得する。どれか 1 つでも失敗すれば全体がエラー。ローカルの `Archive` には無い（mmap の `get` はリクエストもコピーも無い）。
+  同一の本体（重複排除）は 1 回だけ取得する。どれか 1 つでも失敗すれば全体がエラー。ローカルでは `get` の繰り返しになる（mmap の `get` はリクエストもコピーも無い）。
 - 検査の水準: 通常の読み出しは「範囲外参照・過大確保・無限ループを起こさない」ことだけを保証する。アーカイブ全体の不変条件は `verify` が確認する。
-- 種類別の一覧とサブツリー: ディレクトリの直下のファイルとサブディレクトリ名は別々の連続範囲なので、一覧は片方だけを読める（`for_each_dir_entry_by_kind`。リモートではその範囲のブロックだけを取得）。
+- 種類別の一覧とサブツリー: ディレクトリの直下のファイルとサブディレクトリ名は別々の連続範囲なので、一覧は片方だけを読める（`list` の `kinds`。リモートではその範囲のブロックだけを取得）。
   ディレクトリ `D` の配下全体は `D/` で始まるキーの連続範囲なので、`entries_in(D)` と `extract_dir` は他の部分を読まない（範囲の手前の 1 ブロックを読むことはある）。
-  区別しないアーカイブで格納表記のパスを返すには、祖先ディレクトリの表記をそれぞれのエントリーから引く（`lookup` はパスの要素数だけの検索になる）。
+  区別しないアーカイブで格納表記のパスを返すには、祖先ディレクトリの表記をそれぞれのエントリーから引く（`stored_path` はパスの要素数だけの検索になる）。
 
 ## 6. 生成
 
@@ -178,7 +181,7 @@ OS マウントは、フォーマットとライブラリには何も入れず�
 - `header`: `Header::parse` と再符号化の一致。`table`: 任意バイト列のテーブルで全操作が panic しないこと、`validate` を通れば列挙・検索が一致し `TableBuilder` で同一バイト列に戻る（符号化の一意性）。`table_structured`: 生成したキー集合と BTreeMap モデルの一致＋変異。
 - `plan_ranges`: `get_many` の Range 統合計画（任意のエクステントと上限値で panic せず、各メンバーが割り当てられた範囲に完全に含まれること）。コーパスは git 管理外。
 - `prefix_scan`: 壊れたルート・ブロックで `PrefixScan` の `feed` 回数 ≤ ルート件数（停止性）、途中停止後は終了していること。`prefix_scan_structured`: 任意のキー集合・ブロック分割・接頭辞・再開位置・途中停止での列挙と素朴なモデルの一致。
-- `archive`（`RemoteArchive`、メモリ上の `RangeSource`）と `verify`（`Archive` を一時ファイル経由で: `open`・`verify`・`entries`・検索・`File`。`verify` を通ったアーカイブでは `entries` の各エントリーがパスで再び見つかること）。先頭バイトが奇数なら変異後に CRC と `archive_length` を付け直し、CRC の先のパーサーまで届かせる（ビット 1 が立っていれば大文字・小文字を区別しないフラグも反転する）。
+- `archive`（`Archive::open_remote`、メモリ上の `RangeSource`）と `verify`（`Archive` を一時ファイル経由で: `open`・`verify`・`entries`・検索・`File`。`verify` を通ったアーカイブでは `entries` の各エントリーがパスで再び見つかること）。先頭バイトが奇数なら変異後に CRC と `archive_length` を付け直し、CRC の先のパーサーまで届かせる（ビット 1 が立っていれば大文字・小文字を区別しないフラグも反転する）。
 - 対象外: `extract`（ファイルシステムへの書き込み）、ライター・`pack_dir`、`HttpSource`（HTTP 応答の解釈）、`BlockCache` の並行動作、2^32 件級の巨大テーブル（`-max_len` の範囲外）。
 
 ## 10. 現状と次のタスク

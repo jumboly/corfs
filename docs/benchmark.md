@@ -2,6 +2,7 @@
 
 ベンチマーク本体: `benchmarks/`（単一バイナリ、`std::time::Instant` で計測）。表の数値はすべて実測値で、推定値は「推定値」節にだけ置く。
 同じ条件で 2 回以上測った値は範囲で示す。
+表の `metadata` は、現在の `Archive::stat`（API 整理で改名。処理は同じ）を測ったもの。
 
 ## 測定条件
 
@@ -174,7 +175,7 @@ N = 100M のインデックス（2.87 GB）は空きページキャッシュに�
 
 ### B-2 リモート読み出しのリクエスト数（実測）
 
-`corfs::remote::RemoteArchive` を、ローカルファイルを `pread` してリクエスト数とバイト数を数える `RangeSource` で開いた（既定のオプション: ブロックキャッシュ 64 MiB）。
+`corfs::Archive::open_remote`（当時は `RemoteArchive`）で、ローカルファイルを `pread` してリクエスト数とバイト数を数える `RangeSource` を渡して開いた（既定のオプション: ブロックキャッシュ 64 MiB）。
 各操作は新しく開いたアーカイブ（キャッシュが空）で 1 回目を数え、同じ操作の 2 回目も数えた。長さ 0 のファイルなので `get` に本体の取得は含まれない。
 改訂前のフォーマットの値は、9ab26e1 の `remote` に同じ計数用ソースを付けて、9ab26e1 で構築した同じパス集合のアーカイブで測った。
 
@@ -350,7 +351,7 @@ $X b-gen 100000000
 /usr/bin/time -l $X b-query $D/100m.corfs 1000000
 HOTKEYS=2000 $X b-query $D/100m.corfs 1000000
 $X b-remote $D/100m.corfs read_dir:tiles/17 read_dir:tiles/18 read_dir:tiles/17/112654 \
-  get:tiles/17/112654/47104.png metadata:tiles/17/112654 read_dir:tiles
+  get:tiles/17/112654/47104.png stat:tiles/17/112654 read_dir:tiles
 FLAT=1 /usr/bin/time -l $X b-build 30000000 $D/flat.corfs
 ```
 

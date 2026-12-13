@@ -32,7 +32,7 @@ corfs-mount https://example.com/dataset.corfs /mnt/data   # リモートのア�
 ```
 
 - 読み取り専用でマウントする。書き込み系の操作は EROFS / アクセス拒否を返す。
-- ローカルは `corfs::Archive`（mmap）、URL は `corfs::remote::RemoteArchive` を使う。リモートをマウントできるのは副次的な利点（S3 等は GDAL VSI と違い自前の対応が要るので、まずは HTTP のみ）。
+- ローカルは `corfs::Archive::open`（mmap）、URL は `corfs::Archive::open_remote` を使う。リモートをマウントできるのは副次的な利点（S3 等は GDAL VSI と違い自前の対応が要るので、まずは HTTP のみ）。
 - Cargo workspace の `default-members` には入れない（各 OS の開発用ヘッダー・ドライバーが無いとビルドできないため）。
 
 ## 3. ノードの対応付け（メモリ上の inode 表を持たない）

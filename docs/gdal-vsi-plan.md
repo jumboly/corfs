@@ -46,12 +46,12 @@ Shapefile のように複数ファイルで 1 データセットを成す形式�
 | `<アーカイブ>` | 読み方 |
 |---|---|
 | 通常のローカルパス | `corfs::Archive`（mmap）。ゼロコピーで GDAL のバッファへ写す |
-| それ以外（`/vsi…/`） | `corfs::remote::RemoteArchive` に、**GDAL 自身の VSI 関数（`VSIFOpenL` / `VSIFReadL` 等）で実装した `RangeSource`** を渡す |
+| それ以外（`/vsi…/`） | `corfs::Archive::open_remote` に、**GDAL 自身の VSI 関数（`VSIFOpenL` / `VSIFReadL` 等）で実装した `RangeSource`** を渡す |
 
 後者により、S3・Azure・GCS・認証・プロキシ・再試行・GDAL 側の設定オプションを、すべて GDAL に任せられる。
 CORFS 側に S3 署名などを実装する必要が無くなる（GDAL 経由の利用に限れば、`docs/design.md` の「S3 署名付きアクセス」の課題が解消する）。
 
-開いたアーカイブはプロセス内のレジストリ（パス → `Archive` / `RemoteArchive`、件数上限つき）で共有し、同じアーカイブへのファイルオープンのたびに mmap やヘッダー解析を繰り返さない。
+開いたアーカイブはプロセス内のレジストリ（パス → `Archive`、件数上限つき）で共有し、同じアーカイブへのファイルオープンのたびに mmap やヘッダー解析を繰り返さない。
 
 ## 5. 実装するコールバック
 
@@ -117,7 +117,7 @@ unlink / mkdir / rename / write などは登録しない。
 **段階 2 で実装したもの**:
 
 - `<アーカイブ>` が `/vsi…` のとき、GDAL の VSI 関数（`VSIStatExL` / `VSIFOpenL` / `VSIFSeekL` / `VSIFReadL`）で実装した `RangeSource` を
-  `RemoteArchive` に渡す。HTTP のコードは持たない（`corfs` の `http` 機能も使わない）。ローカルの通常パスは段階 1 のまま mmap。
+  `Archive::open_remote` に渡す。HTTP のコードは持たない（`corfs` の `http` 機能も使わない）。ローカルの通常パスは段階 1 のまま mmap。
 - アーカイブごとの `VSILFILE*` のプール（空き最大 4。直前の読み出しの続きを同じハンドルへ）。1 本を共有すると GDAL の `/vsicurl/` の
   ハンドル単位の先読みが育たず、`ogrinfo -al` が 67 リクエスト（平置き 23）だった。プールで 18。同じ URL の再オープンは要求を出さないことも確認した。
 - `read_multi_range`（近い範囲を `plan_ranges` でまとめる）。COG の切り出しが 7 → 5 リクエスト、`gdalinfo -checksum` の転送量が 6.2 → 4.8 MB。
@@ -130,7 +130,7 @@ unlink / mkdir / rename / write などは登録しない。
 
 実測（リクエスト数はすべて平置きより少なく、転送量は先頭 64 KiB と索引ブロックの分だけ多い）と置き換え時の注意は `bindings/gdal/README.md`。
 `corfs` の公開 API だけで実装でき、妨げになる不足は無かった。気づいた点（いずれも回避済みか、実測で問題にならなかったもの）:
-`RemoteFile` はアーカイブ内の位置を公開しないので、`read_multi_range` を GDAL の `VSIFReadMultiRangeL` にそのまま渡せず、範囲をまとめて `read_at` を呼ぶ形にした。
+リモートの `File` はアーカイブ内の位置を公開しないので、`read_multi_range` を GDAL の `VSIFReadMultiRangeL` にそのまま渡せず、範囲をまとめて `read_at` を呼ぶ形にした。
 開くときの先頭の読み取り量（64 KiB）は `RemoteOptions` で変えられない（1 ファイルの小さな読み出しでは転送量の大半になる）。
 
 **段階 3 で実装したもの**:

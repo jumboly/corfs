@@ -44,7 +44,7 @@ use corfs::{Archive, WriteOptions};
 corfs::pack_dir("data".as_ref(), "dataset.corfs".as_ref(), WriteOptions::default())?;
 
 let fs = Archive::open("dataset.corfs".as_ref())?;       // 共有 mmap。Clone は Arc
-let bytes: Option<&[u8]> = fs.get("map/osaka/roads.shp")?; // ゼロコピー
+let bytes = fs.get("map/osaka/roads.shp")?;                 // Option<Cow<[u8]>>。ローカルはゼロコピー
 let mut f = fs.open_file("map/osaka/roads.shp")?.unwrap(); // std::io::Read + Seek
 for e in fs.read_dir("map/osaka")? { println!("{}", e.name); }
 ```
@@ -52,13 +52,15 @@ for e in fs.read_dir("map/osaka")? { println!("{}", e.name); }
 リモート（feature `http`）:
 
 ```rust
-use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
+use corfs::Archive;
+use corfs::remote::{HttpSource, RemoteOptions};
 
-let fs = RemoteArchive::open(HttpSource::new("https://example.com/dataset.corfs")?, RemoteOptions::default())?;
+let fs = Archive::open_remote(HttpSource::new("https://example.com/dataset.corfs")?, RemoteOptions::default())?;
 let bytes = fs.get("map/osaka/roads.shp")?;   // 未キャッシュで 2 リクエスト、ブロックがキャッシュ済みなら 1
 let set = fs.get_many(&["map/osaka/roads.dbf", "map/osaka/roads.shp", "map/osaka/roads.shx"])?; // 近くにある本体はまとめて 1 リクエスト
 ```
 
+ローカルと同じ `Archive` 型で、検索・一覧・読み出しは同じように使える。全体を走査する操作（`entries`・`verify`・取り出し・差分）はローカルだけで、リモートでは `Error::Unsupported` になる。
 静的ファイルとして置くだけでよく、専用サーバーは要らない。`RangeSource` トレイト（メソッド 1 つ）を実装すれば他のストレージも読める。
 
 ## 運用上の前提
