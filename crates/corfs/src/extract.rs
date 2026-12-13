@@ -1,7 +1,7 @@
 use crate::progress::{CHUNK, Progress, Reporter};
 use crate::reader::crc_reporting;
 use crate::tree::{Conflict, DirTracker, split_parent};
-use crate::{Archive, Entry, Error, Metadata, Result, io_at};
+use crate::{Archive, Entry, Error, Result, Stat, io_at};
 use corfs_core::{fold_ascii, validate_path};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -53,13 +53,13 @@ pub fn extract_dir_with_progress(
     out_dir: &Path,
     progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
 ) -> Result<u64> {
-    // `metadata` finds nothing at an invalid path; say what is wrong with it instead.
+    // `stat` finds nothing at an invalid path; say what is wrong with it instead.
     if !dir.is_empty() {
         validate_path(dir.as_bytes())?;
     }
-    match archive.metadata(dir)? {
-        Some(Metadata::Dir) => {}
-        Some(Metadata::File { .. }) => {
+    match archive.stat(dir)? {
+        Some(Stat::Dir) => {}
+        Some(Stat::File(_)) => {
             return Err(Error::InvalidInput(format!("{dir}: not a directory")));
         }
         None => return Err(Error::InvalidInput(format!("{dir}: no such directory"))),

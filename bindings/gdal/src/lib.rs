@@ -17,7 +17,7 @@ mod registry;
 mod source;
 
 use corfs::remote::{RemoteArchive, RemoteFile, RemoteOptions};
-use corfs::{Archive, Metadata};
+use corfs::{Archive, Stat};
 use ffi::*;
 use registry::{Registry, Stamp};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -354,21 +354,21 @@ enum Data {
 }
 
 impl Arch {
-    fn metadata(&self, inner: &str) -> corfs::Result<Option<Metadata>> {
+    fn stat(&self, inner: &str) -> corfs::Result<Option<Stat>> {
         match self {
-            Arch::Local(a) => a.metadata(inner),
-            Arch::Remote(a) => a.metadata(inner),
+            Arch::Local(a) => a.stat(inner),
+            Arch::Remote(a) => a.stat(inner),
         }
     }
 
-    fn for_each_dir_entry<B>(
+    fn list<B>(
         &self,
         dir: &str,
-        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
     ) -> corfs::Result<ControlFlow<B>> {
         match self {
-            Arch::Local(a) => a.for_each_dir_entry(dir, None, f),
-            Arch::Remote(a) => a.for_each_dir_entry(dir, None, f),
+            Arch::Local(a) => a.list(dir, None, None, f),
+            Arch::Remote(a) => a.list(dir, None, None, f),
         }
     }
 
@@ -389,9 +389,9 @@ impl Data {
     }
 }
 
-/// Metadata of `inner`, with lookup errors classified like [`resolve`]'s.
-fn lookup(archive: &Arch, full: &str, inner: &str) -> Result<Metadata, Fail> {
-    match archive.metadata(inner) {
+/// What `inner` is, with lookup errors classified like [`resolve`]'s.
+fn stat(archive: &Arch, full: &str, inner: &str) -> Result<Stat, Fail> {
+    match archive.stat(inner) {
         Ok(Some(m)) => Ok(m),
         Ok(None) | Err(corfs::Error::Format(corfs::FormatError::InvalidPath(_))) => Err(
             Fail::Missing(format!("{full}: no such file or directory in the archive")),
@@ -412,16 +412,13 @@ unsafe extern "C" fn cb_stat(
     flags: c_int,
 ) -> c_int {
     guard("stat", -1, || {
-        let r = resolve(name).and_then(|(a, full, inner)| lookup(&a, &full, &inner));
+        let r = resolve(name).and_then(|(a, full, inner)| stat(&a, &full, &inner));
         match r {
             Ok(m) => {
                 if buf.is_null() {
                     return -1;
                 }
-                let (dir, size) = match m {
-                    Metadata::File { len } => (false, len),
-                    Metadata::Dir => (true, 0),
-                };
+                let (dir, size) = (m == Stat::Dir, m.len());
                 // SAFETY: GDAL passes a valid, writable VSIStatBufL (checked non-null).
                 unsafe { set_stat(buf, dir, size) };
                 0
@@ -448,7 +445,7 @@ unsafe extern "C" fn cb_read_dir(
 ) -> *mut *mut c_char {
     guard("read_dir", std::ptr::null_mut(), || {
         let listed = resolve(name).and_then(|(a, full, inner)| {
-            if lookup(&a, &full, &inner)? != Metadata::Dir {
+            if stat(&a, &full, &inner)? != Stat::Dir {
                 return Err(Fail::Missing(String::new()));
             }
             let limit = usize::try_from(max_files)
@@ -456,7 +453,7 @@ unsafe extern "C" fn cb_read_dir(
                 .filter(|&n| n > 0)
                 .map(|n| n.saturating_add(1));
             let mut names = Vec::new();
-            let r = a.for_each_dir_entry(&inner, |n, _| {
+            let r = a.list(&inner, |n, _| {
                 // Names never contain NUL (spec §6.1); skip rather than fail if one did.
                 if let Ok(c) = CString::new(n) {
                     names.push(c);

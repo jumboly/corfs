@@ -9,7 +9,7 @@
 //! cargo test -p corfs --test golden -- --ignored regenerate_golden_fixtures
 //! ```
 
-use corfs::{Archive, ArchiveWriter, Dedup, Entry, Metadata, WriteOptions};
+use corfs::{Archive, ArchiveWriter, Dedup, Entry, Stat, WriteOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -230,8 +230,8 @@ fn fixture_reads_back_through_the_library() {
         extents["empty"].crc32c, 0,
         "spec §1: CRC of an empty range is 0"
     );
-    assert_eq!(a.metadata("a/b").unwrap(), Some(Metadata::Dir));
-    assert_eq!(a.metadata("a/b/empty").unwrap(), Some(Metadata::Dir));
+    assert_eq!(a.stat("a/b").unwrap(), Some(Stat::Dir));
+    assert_eq!(a.stat("a/b/empty").unwrap(), Some(Stat::Dir));
     assert_eq!(
         names(&a, ""),
         ["a.txt", "empty", "a", "dup", "n", "void", "日本語"]
@@ -274,7 +274,7 @@ fn fixture_reads_back_through_the_library() {
     }
     assert_eq!(seen, model.0, "entries are spelled as written");
     assert_eq!(dirs, all_dirs(&model));
-    assert_eq!(a.metadata("DOCS/old").unwrap(), Some(Metadata::Dir));
+    assert_eq!(a.stat("DOCS/old").unwrap(), Some(Stat::Dir));
     assert_eq!(names(&a, "docs"), ["Guide.TXT", "INDEX", "Old", "Sub"]);
 }
 

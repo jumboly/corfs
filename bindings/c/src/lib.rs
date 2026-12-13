@@ -14,7 +14,7 @@
 #![allow(non_camel_case_types)]
 
 use corfs::remote::{RemoteArchive, RemoteFile};
-use corfs::{Archive, File, ListKinds, Metadata};
+use corfs::{Archive, File, Kind, Stat};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
@@ -213,11 +213,12 @@ pub enum CorfsFile {
 pub struct CorfsDir {
     archive: CorfsArchive,
     dir: String,
-    kinds: ListKinds,
+    /// `None` lists both kinds.
+    kinds: Option<Kind>,
     /// The entry last returned (or the caller's `after`), NUL-terminated so that its
     /// name can be handed to C as is; the listing resumes after it.
-    last: Option<(String, Metadata)>,
-    buf: VecDeque<(String, Metadata)>,
+    last: Option<(String, Kind)>,
+    buf: VecDeque<(String, Stat)>,
     done: bool,
 }
 
@@ -229,10 +230,10 @@ impl CorfsArchive {
         }
     }
 
-    fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>> {
+    fn stat(&self, path: &str) -> corfs::Result<Option<Stat>> {
         match self {
-            CorfsArchive::Local(a) => a.metadata(path),
-            CorfsArchive::Remote(a) => a.metadata(path),
+            CorfsArchive::Local(a) => a.stat(path),
+            CorfsArchive::Remote(a) => a.stat(path),
         }
     }
 
@@ -243,16 +244,16 @@ impl CorfsArchive {
         })
     }
 
-    fn for_each_dir_entry<B>(
+    fn list<B>(
         &self,
         dir: &str,
-        kinds: ListKinds,
-        after: Option<(&str, Metadata)>,
-        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
+        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
     ) -> corfs::Result<ControlFlow<B>> {
         match self {
-            CorfsArchive::Local(a) => a.for_each_dir_entry_by_kind(dir, kinds, after, f),
-            CorfsArchive::Remote(a) => a.for_each_dir_entry_by_kind(dir, kinds, after, f),
+            CorfsArchive::Local(a) => a.list(dir, kinds, after, f),
+            CorfsArchive::Remote(a) => a.list(dir, kinds, after, f),
         }
     }
 }
@@ -271,30 +272,28 @@ impl CorfsDir {
         let after = self
             .last
             .as_ref()
-            .map(|(name, m)| (name.strip_suffix('\0').unwrap_or(name), *m));
+            .map(|(name, k)| (name.strip_suffix('\0').unwrap_or(name), *k));
         let buf = &mut self.buf;
-        let flow = self
-            .archive
-            .for_each_dir_entry(&self.dir, self.kinds, after, |name, m| {
-                let mut s = String::with_capacity(name.len() + 1);
-                s.push_str(name);
-                s.push('\0');
-                buf.push_back((s, m));
-                if buf.len() >= DIR_BATCH {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })?;
+        let flow = self.archive.list(&self.dir, self.kinds, after, |name, m| {
+            let mut s = String::with_capacity(name.len() + 1);
+            s.push_str(name);
+            s.push('\0');
+            buf.push_back((s, m));
+            if buf.len() >= DIR_BATCH {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
         self.done = flow.is_continue();
         Ok(())
     }
 }
 
-fn kind_of(m: Metadata) -> (i32, u64) {
-    match m {
-        Metadata::File { len } => (CORFS_KIND_FILE, len),
-        Metadata::Dir => (CORFS_KIND_DIR, 0),
+fn kind_of(s: Stat) -> (i32, u64) {
+    match s {
+        Stat::File(e) => (CORFS_KIND_FILE, e.length),
+        Stat::Dir => (CORFS_KIND_DIR, 0),
     }
 }
 
@@ -414,7 +413,7 @@ pub unsafe extern "C" fn corfs_stat(
         // SAFETY: NULL or a live handle; `path` points to `path_len` bytes (contract).
         let a = unsafe { handle(archive, "archive") }?;
         let path = unsafe { text(path, path_len, "path") }?;
-        let (k, n) = kind_of(a.metadata(path)?.ok_or_else(not_found)?);
+        let (k, n) = kind_of(a.stat(path)?.ok_or_else(not_found)?);
         // SAFETY: each output is NULL or writable (contract).
         unsafe {
             put(kind, k);
@@ -573,16 +572,15 @@ pub unsafe extern "C" fn corfs_dir_open(
         let a = unsafe { handle(archive, "archive") }?;
         let dir = unsafe { text(dir, dir_len, "dir") }?;
         let kinds = match kinds {
-            CORFS_LIST_FILES => ListKinds::Files,
-            CORFS_LIST_DIRS => ListKinds::Dirs,
-            CORFS_LIST_ALL => ListKinds::All,
+            CORFS_LIST_FILES => Some(Kind::File),
+            CORFS_LIST_DIRS => Some(Kind::Dir),
+            CORFS_LIST_ALL => None,
             k => return Err(invalid(format!("kinds {k} is not a CORFS_LIST_* value"))),
         };
         let after_kind = match after_kind {
             CORFS_KIND_NONE => None,
-            // The length is ignored when resuming (see `for_each_dir_entry`).
-            CORFS_KIND_FILE => Some(Metadata::File { len: 0 }),
-            CORFS_KIND_DIR => Some(Metadata::Dir),
+            CORFS_KIND_FILE => Some(Kind::File),
+            CORFS_KIND_DIR => Some(Kind::Dir),
             k => {
                 return Err(invalid(format!(
                     "after_kind {k} is not a CORFS_KIND_* value"
@@ -599,7 +597,7 @@ pub unsafe extern "C" fn corfs_dir_open(
         };
         // The core lists a missing directory as empty; a caller enumerating a path
         // that is not there (or is a file) should hear so, as from an OS.
-        if a.metadata(dir)? != Some(Metadata::Dir) {
+        if a.stat(dir)? != Some(Stat::Dir) {
             return Err(not_found());
         }
         let it = CorfsDir {
@@ -631,13 +629,14 @@ pub unsafe extern "C" fn corfs_dir_next(
         if it.buf.is_empty() && !it.done {
             it.refill()?;
         }
-        it.last = it.buf.pop_front();
-        let (k, n, ptr, len) = match &it.last {
-            Some((s, m)) => {
-                let (k, n) = kind_of(*m);
-                (k, n, s.as_ptr().cast::<c_char>(), s.len() - 1)
-            }
-            None => (CORFS_KIND_NONE, 0, std::ptr::null(), 0),
+        let next = it.buf.pop_front();
+        let (k, n) = next
+            .as_ref()
+            .map_or((CORFS_KIND_NONE, 0), |(_, m)| kind_of(*m));
+        it.last = next.map(|(s, m)| (s, m.kind()));
+        let (ptr, len) = match &it.last {
+            Some((s, _)) => (s.as_ptr().cast::<c_char>(), s.len() - 1),
+            None => (std::ptr::null(), 0),
         };
         // SAFETY: `kind` is non-NULL; every output is NULL or writable (contract). The
         // name lives in `it.last` until the next call on this iterator.

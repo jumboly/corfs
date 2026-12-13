@@ -3,8 +3,7 @@
 
 use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
 use corfs::{
-    Archive, ArchiveWriter, Dedup, Entry, Error, FormatError, Metadata, WriteOptions, extract,
-    pack_dir,
+    Archive, ArchiveWriter, Dedup, Entry, Error, FormatError, Stat, WriteOptions, extract, pack_dir,
 };
 use corfs_core::{Extent, Header, Kind, Table, TableBuilder, crc32c, decode_key, entry_key};
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,16 +163,14 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
             assert_eq!(remote.get(&q).unwrap().as_ref(), Some(d), "{q}");
             assert!(local.open_file(&q).unwrap().is_some(), "{q}");
             assert!(remote.open_file(&q).unwrap().is_some(), "{q}");
-            let m = Some(Metadata::File {
-                len: d.len() as u64,
-            });
-            assert_eq!(local.metadata(&q).unwrap(), m, "{q}");
-            assert_eq!(remote.metadata(&q).unwrap(), m, "{q}");
+            let m = Some((Kind::File, d.len() as u64));
+            assert_eq!(local.stat(&q).unwrap().map(kl), m, "{q}");
+            assert_eq!(remote.stat(&q).unwrap().map(kl), m, "{q}");
         }
     }
     for d in ["map", "MAP", "Map/OSAKA", "mAp/empty"] {
-        assert_eq!(local.metadata(d).unwrap(), Some(Metadata::Dir), "{d}");
-        assert_eq!(remote.metadata(d).unwrap(), Some(Metadata::Dir), "{d}");
+        assert_eq!(local.stat(d).unwrap(), Some(Stat::Dir), "{d}");
+        assert_eq!(remote.stat(d).unwrap(), Some(Stat::Dir), "{d}");
         assert_eq!(
             local.read_dir(d).unwrap(),
             remote.read_dir(d).unwrap(),
@@ -249,9 +246,10 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
 
     // Paging with a name in another spelling resumes at the same place.
     let mut after = Vec::new();
-    let _ = local.for_each_dir_entry(
+    let _ = local.list(
         "MAP/OSAKA",
-        Some(("ROADS.dbf", Metadata::File { len: 0 })),
+        None,
+        Some(("ROADS.dbf", Kind::File)),
         |n, _| {
             after.push(n.to_owned());
             ControlFlow::<()>::Continue(())
@@ -345,14 +343,14 @@ fn block_first_keys_are_found_in_any_case() {
                     assert!(local.get(&q).unwrap().is_some(), "{bs} {q}");
                     assert!(fresh.open_file(&q).unwrap().is_some(), "{bs} {q}");
                 } else {
-                    assert_eq!(local.metadata(&q).unwrap(), Some(Metadata::Dir), "{bs} {q}");
-                    assert_eq!(fresh.metadata(&q).unwrap(), Some(Metadata::Dir), "{bs} {q}");
+                    assert_eq!(local.stat(&q).unwrap(), Some(Stat::Dir), "{bs} {q}");
+                    assert_eq!(fresh.stat(&q).unwrap(), Some(Stat::Dir), "{bs} {q}");
                 }
                 let fetched = src.take().len();
                 if *is_file {
                     assert_eq!(fetched, 1, "{bs} {q}: one block per cold file lookup");
                 } else {
-                    // `metadata` tries the file key first (index.rs), so a directory
+                    // `stat` tries the file key first (index.rs), so a directory
                     // may touch a second block.
                     assert!((1..=2).contains(&fetched), "{bs} {q}: {fetched} blocks");
                 }
@@ -522,7 +520,7 @@ fn unflagged_archives_stay_case_sensitive() {
     assert_eq!(a.get("Readme").unwrap(), Some(&b"y"[..]));
     assert_eq!(a.get("readme").unwrap(), None);
     assert_eq!(a.get("map/roads.shp").unwrap(), None);
-    assert_eq!(a.metadata("map").unwrap(), None);
+    assert_eq!(a.stat("map").unwrap(), None);
     assert!(a.read_dir("MAP").unwrap().is_empty());
     assert!(
         all_keys(&fs::read(&dst).unwrap())
@@ -549,11 +547,11 @@ fn empty_archives_in_both_modes() {
             assert_eq!(a.get(p).unwrap(), None);
             assert_eq!(r.get(p).unwrap(), None);
             assert!(a.open_file(p).unwrap().is_none());
-            assert_eq!(a.metadata(p).unwrap(), r.metadata(p).unwrap());
+            assert_eq!(a.stat(p).unwrap(), r.stat(p).unwrap());
             assert!(a.read_dir(p).unwrap().is_empty());
             assert!(r.read_dir(p).unwrap().is_empty());
         }
-        assert_eq!(a.metadata("").unwrap(), Some(Metadata::Dir));
+        assert_eq!(a.stat("").unwrap(), Some(Stat::Dir));
         assert!(a.entries().next().unwrap().is_none());
         let out = tmp.path().join(format!("out-{case_insensitive}"));
         assert_eq!(extract(&a, &out).unwrap(), 0);
@@ -582,9 +580,9 @@ fn remote_full_listing_fetches_blocks_not_directories() {
             } else {
                 format!("{dir}/{}", e.name)
             };
-            match e.kind {
-                Metadata::Dir => walk(a, &p, n),
-                Metadata::File { .. } => *n += 1,
+            match e.stat {
+                Stat::Dir => walk(a, &p, n),
+                Stat::File(_) => *n += 1,
             }
         }
     }
@@ -664,7 +662,7 @@ fn verify_catches_each_invariant() {
         assert!(err.contains(why), "{keys:?}: {err}");
         // Every read API copes without panicking or escaping.
         for p in ["", "a", "A", "map", "Map/b.txt"] {
-            let _ = (a.get(p), a.metadata(p), a.read_dir(p));
+            let _ = (a.get(p), a.stat(p), a.read_dir(p));
         }
         let mut e = a.entries();
         while let Ok(Some(_)) = e.next() {}
@@ -718,4 +716,9 @@ fn unknown_flag_bits_are_rejected() {
     let msg = Archive::open(&path).err().unwrap().to_string();
     assert!(msg.contains("flags"), "{msg}");
     assert!(RemoteArchive::open(Mem::new(bytes), RemoteOptions::default()).is_err());
+}
+
+/// Kind and length, the part of a `Stat` a model of the tree knows.
+fn kl(s: Stat) -> (Kind, u64) {
+    (s.kind(), s.len())
 }

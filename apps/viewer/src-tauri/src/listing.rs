@@ -1,4 +1,4 @@
-//! Directory paging on top of `Archive::for_each_dir_entry_by_kind`: a page is read
+//! Directory paging on top of `Archive::list`: a page is read
 //! with an early stop, so a directory with millions of entries is never materialised.
 //!
 //! Order: folders first, then files, each group in key order (spec §6.2). The two
@@ -10,7 +10,6 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::natural;
 use crate::sorted::starts_with_ignore_ascii_case;
 use crate::source::Source;
-use corfs::{Found, ListKinds, Metadata};
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
 
@@ -42,10 +41,10 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn new(name: &str, m: Metadata) -> Item {
-        let (kind, len) = match m {
-            Metadata::File { len } => (Kind::File, Some(len)),
-            Metadata::Dir => (Kind::Dir, None),
+    pub fn new(name: &str, s: corfs::Stat) -> Item {
+        let (kind, len) = match s {
+            corfs::Stat::File(e) => (Kind::File, Some(e.length)),
+            corfs::Stat::Dir => (Kind::Dir, None),
         };
         Item {
             name: name.to_owned(),
@@ -78,19 +77,19 @@ pub fn check_path(path: &str) -> AppResult<()> {
         .map_err(|e| AppError::new(ErrorKind::InvalidPath, e.to_string()))
 }
 
-/// `for_each_dir_entry` lists a missing directory as empty; the UI must be able to
+/// `list` lists a missing directory as empty; the UI must be able to
 /// tell "empty" from "not there".
 pub fn ensure_dir(a: &Source, dir: &str) -> AppResult<()> {
-    dir_check(a.metadata(dir)?, dir)
+    dir_check(a.stat(dir)?, dir)
 }
 
-/// [`ensure_dir`] for what `metadata(dir)` returned (for callers holding a local
+/// [`ensure_dir`] for what `stat(dir)` returned (for callers holding a local
 /// `Archive`, such as the search).
-pub fn dir_check(found: Option<Metadata>, dir: &str) -> AppResult<()> {
+pub fn dir_check(found: Option<corfs::Stat>, dir: &str) -> AppResult<()> {
     match found {
         None => Err(AppError::new(ErrorKind::NotFound, dir)),
-        Some(Metadata::File { .. }) => Err(AppError::new(ErrorKind::NotADirectory, dir)),
-        Some(Metadata::Dir) => Ok(()),
+        Some(corfs::Stat::File(_)) => Err(AppError::new(ErrorKind::NotADirectory, dir)),
+        Some(corfs::Stat::Dir) => Ok(()),
     }
 }
 
@@ -100,11 +99,6 @@ fn join(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
-}
-
-fn file_kind() -> Metadata {
-    // `for_each_dir_entry` ignores a file cursor's length.
-    Metadata::File { len: 0 }
 }
 
 /// Up to `limit` (capped to [`MAX_LIMIT`]) children of `dir` after `after`: folders,
@@ -120,7 +114,7 @@ pub fn list_dir(
     ensure_dir(a, dir)?;
     let limit = limit.clamp(1, MAX_LIMIT);
     let mut entries: Vec<Item> = Vec::new();
-    let mut take = |name: &str, m: Metadata| {
+    let mut take = |name: &str, m: corfs::Stat| {
         // One entry past the page tells whether there is a next page; it is read
         // again as the first entry of that page.
         if entries.len() == limit {
@@ -132,15 +126,15 @@ pub fn list_dir(
     let mut flow = ControlFlow::Continue(());
     // After a file, every folder has been listed already.
     if !after.is_some_and(|c| !c.dir) {
-        let from = after.map(|c| (c.name.as_str(), Metadata::Dir));
-        flow = a.for_each_dir_entry_by_kind(dir, ListKinds::Dirs, from, &mut take)?;
+        let from = after.map(|c| (c.name.as_str(), corfs::Kind::Dir));
+        flow = a.list(dir, Some(corfs::Kind::Dir), from, &mut take)?;
     }
     if flow.is_continue() && !dirs_only {
         // Coming from the folder range the files start at their beginning.
         let from = after
             .filter(|c| !c.dir)
-            .map(|c| (c.name.as_str(), file_kind()));
-        flow = a.for_each_dir_entry_by_kind(dir, ListKinds::Files, from, &mut take)?;
+            .map(|c| (c.name.as_str(), corfs::Kind::File));
+        flow = a.list(dir, Some(corfs::Kind::File), from, &mut take)?;
     }
     let next = match flow {
         ControlFlow::Break(()) => entries.last().map(Item::cursor),
@@ -161,7 +155,7 @@ pub fn list_dir(
 /// positioned listing, plus one lookup in a case-sensitive archive, whatever the size
 /// of the directory.
 ///
-/// How the start is derived from the listing cursor. `for_each_dir_entry_by_kind`
+/// How the start is derived from the listing cursor. `list`
 /// resumes "after every key of name `n`", i.e. at the smallest key greater than
 /// `n + 0x00` (case-sensitive) or `fold(n) + FE FF` (case-insensitive, spec §6.4).
 /// Within one kind, the names starting with `p` are exactly the keys starting with
@@ -185,21 +179,16 @@ pub fn seek(a: &Source, dir: &str, kind: Kind, prefix: &str) -> AppResult<Option
         return Ok(None);
     }
     let ci = a.header().case_insensitive;
-    let kinds = match kind {
-        Kind::File => ListKinds::Files,
-        Kind::Dir => ListKinds::Dirs,
-    };
-    let cursor_kind = match kind {
-        Kind::File => file_kind(),
-        Kind::Dir => Metadata::Dir,
+    let want = match kind {
+        Kind::File => corfs::Kind::File,
+        Kind::Dir => corfs::Kind::Dir,
     };
     let first_after = |n: &str| -> AppResult<Option<Item>> {
         let mut hit = None;
-        let _stopped =
-            a.for_each_dir_entry_by_kind(dir, kinds, Some((n, cursor_kind)), |name, m| {
-                hit = Some(Item::new(name, m));
-                ControlFlow::Break(())
-            })?;
+        let _stopped = a.list(dir, Some(want), Some((n, want)), |name, m| {
+            hit = Some(Item::new(name, m));
+            ControlFlow::Break(())
+        })?;
         Ok(hit)
     };
     if ci {
@@ -208,14 +197,12 @@ pub fn seek(a: &Source, dir: &str, kind: Kind, prefix: &str) -> AppResult<Option
         return Ok(hit.filter(|h| starts_with_ignore_ascii_case(&h.name, prefix)));
     }
     let own = join(dir, prefix);
-    if corfs_core::validate_path(own.as_bytes()).is_ok() {
-        match (a.metadata(&own)?, kind) {
-            (Some(m @ Metadata::File { .. }), Kind::File)
-            | (Some(m @ Metadata::Dir), Kind::Dir) => {
-                return Ok(Some(Item::new(prefix, m)));
-            }
-            _ => {}
-        }
+    let own_stat = match corfs_core::validate_path(own.as_bytes()) {
+        Ok(()) => a.stat(&own)?,
+        Err(_) => None,
+    };
+    if let Some(m) = own_stat.filter(|m| m.kind() == want) {
+        return Ok(Some(Item::new(prefix, m)));
     }
     let hit = first_after(prefix)?;
     Ok(hit.filter(|h| h.name.starts_with(prefix)))
@@ -267,21 +254,21 @@ pub fn child(a: &Source, dir: &str, name: &str) -> AppResult<Option<Item>> {
     if corfs_core::validate_path(path.as_bytes()).is_err() {
         return Ok(None);
     }
-    Ok(a.lookup(&path)?.map(|f| {
-        let stored = f.path().rsplit('/').next().unwrap_or(name).to_owned();
-        match f {
-            Found::File { extent, .. } => Item {
-                name: stored,
-                kind: Kind::File,
-                len: Some(extent.length),
-            },
-            Found::Dir { .. } => Item {
-                name: stored,
-                kind: Kind::Dir,
-                len: None,
-            },
-        }
-    }))
+    let Some((s, stored)) = stat_stored(a, &path)? else {
+        return Ok(None);
+    };
+    let stored = stored.rsplit('/').next().unwrap_or(name);
+    Ok(Some(Item::new(stored, s)))
+}
+
+/// What `path` is, with its stored path. `stored_path` searches the same keys as
+/// `stat` (and more in a case-insensitive archive), so the blocks `stat` reads are
+/// read again from the cache: a remote archive makes no extra request.
+fn stat_stored(a: &Source, path: &str) -> AppResult<Option<(corfs::Stat, String)>> {
+    let Some(s) = a.stat(path)? else {
+        return Ok(None);
+    };
+    Ok(a.stored_path(path)?.map(|p| (s, p)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -299,15 +286,15 @@ pub struct Stat {
 /// File or directory at `path` (any ASCII case in a case-insensitive archive).
 pub fn stat(a: &Source, path: &str) -> AppResult<Stat> {
     check_path(path)?;
-    match a.lookup(path)? {
-        Some(Found::File { path, extent }) => Ok(Stat {
+    match stat_stored(a, path)? {
+        Some((corfs::Stat::File(extent), path)) => Ok(Stat {
             kind: Kind::File,
             path,
             len: Some(extent.length),
             offset: Some(extent.offset),
             crc32c: Some(extent.crc32c),
         }),
-        Some(Found::Dir { path }) => Ok(Stat {
+        Some((corfs::Stat::Dir, path)) => Ok(Stat {
             kind: Kind::Dir,
             path,
             len: None,
@@ -345,7 +332,7 @@ mod tests {
             .read_dir(dir)
             .unwrap()
             .into_iter()
-            .map(|e| Item::new(&e.name, e.kind))
+            .map(|e| Item::new(&e.name, e.stat))
             .collect();
         let (mut dirs, files): (Vec<_>, Vec<_>) =
             all.into_iter().partition(|e| e.kind == Kind::Dir);

@@ -9,7 +9,7 @@ mod common;
 use common::*;
 
 use bytes::Bytes;
-use corfs::{Archive, ArchiveWriter, Dedup, Entry, Metadata, WriteOptions};
+use corfs::{Archive, ArchiveWriter, Dedup, Entry, Stat, WriteOptions};
 use pmtiles::{DirectoryCache, HashMapCache, PmTilesReader, SyncBackend, TileCoord, TileId};
 use rusqlite::{Connection, OpenFlags, Statement};
 use std::collections::HashSet;
@@ -330,8 +330,8 @@ fn corfs_sum(b: &[u8], check: bool) -> u64 {
 impl Session for CorfsS<'_> {
     fn exists(&mut self, i: usize) -> Option<bool> {
         Some(matches!(
-            self.a.metadata(&self.k.paths[i]).unwrap(),
-            Some(Metadata::File { .. })
+            self.a.stat(&self.k.paths[i]).unwrap(),
+            Some(Stat::File(_))
         ))
     }
     fn handle(&mut self, i: usize) -> Option<u64> {

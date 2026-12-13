@@ -1,7 +1,7 @@
 use crate::index::{self, Index, enter_spelled};
 use crate::progress::{CHUNK, Progress, Reporter};
 use crate::tree::{Closed, DirTracker, join, stem};
-use crate::{DirEntry, Error, Found, ListKinds, Metadata, Result, io_at};
+use crate::{DirEntry, Error, Result, Stat, io_at};
 use corfs_core::{
     Cursor, Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, Table, crc32c, crc32c_append,
     decode_key, fold_ascii, name_spelling, validate_path,
@@ -94,21 +94,22 @@ impl Archive {
         }
     }
 
-    /// `""` is the root directory.
-    pub fn metadata(&self, path: &str) -> Result<Option<Metadata>> {
-        index::metadata(self, path)
+    /// What `path` is, a file (with its extent) or a directory; `""` is the root
+    /// directory.
+    pub fn stat(&self, path: &str) -> Result<Option<Stat>> {
+        index::stat(self, path)
     }
 
-    /// The entry at `path` (in any ASCII case in a case-insensitive archive) with its
-    /// path as stored, and for a file its extent (offset, length, CRC-32C). `""` is the
-    /// root directory.
+    /// The path of the entry at `path` as stored in the archive (which differs from
+    /// `path` only in ASCII case, in a case-insensitive archive). `""` is the root
+    /// directory.
     ///
-    /// Cost: as [`metadata`](Self::metadata) in a case-sensitive archive (the stored
-    /// path is the one given). In a case-insensitive archive the stored spelling of each
+    /// Cost: as [`stat`](Self::stat) in a case-sensitive archive (the stored path is
+    /// the one given). In a case-insensitive archive the stored spelling of each
     /// ancestor directory is held by that directory's own entry (spec §6.4), so a path
     /// of `n` components costs `n` lookups (plus one when it is a directory).
-    pub fn lookup(&self, path: &str) -> Result<Option<Found>> {
-        index::lookup(self, path)
+    pub fn stored_path(&self, path: &str) -> Result<Option<String>> {
+        index::stored_path(self, path)
     }
 
     /// Immediate children of `dir`: its files, then its subdirectories, each group in
@@ -120,31 +121,24 @@ impl Archive {
     }
 
     /// Streams the children of `dir` in [`read_dir`](Self::read_dir) order without
-    /// materialising the listing; `f` returning `Break` stops it. With `after` (a name
-    /// and kind from an earlier listing; a file's `len` is ignored) the listing
-    /// continues right after that entry, so a long directory can be paged.
-    pub fn for_each_dir_entry<B>(
+    /// materialising the listing; `f` returning `Break` stops it.
+    ///
+    /// `kinds` restricts the listing to the files or the subdirectories of `dir`
+    /// (`None` lists both). Only the index range of the kinds asked for is read: a
+    /// directory's files and its subdirectories are separate ranges (spec §6.2).
+    ///
+    /// With `after` (a name and kind from an earlier listing) the listing continues
+    /// right after that entry, so a long directory can be paged. `after` means what it
+    /// means in the combined order, so after a directory no file follows and after a
+    /// file every directory does.
+    pub fn list<B>(
         &self,
         dir: &str,
-        after: Option<(&str, Metadata)>,
-        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
+        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>> {
-        index::for_each_dir_entry(self, dir, after, f)
-    }
-
-    /// [`for_each_dir_entry`](Self::for_each_dir_entry) restricted to the files or the
-    /// subdirectories of `dir` (or both, which is `for_each_dir_entry`). Only the index
-    /// range of the kinds asked for is read: a directory's files and its subdirectories
-    /// are separate ranges (spec §6.2). `after` means what it means in the combined
-    /// order, so after a directory no file follows and after a file every directory does.
-    pub fn for_each_dir_entry_by_kind<B>(
-        &self,
-        dir: &str,
-        kinds: ListKinds,
-        after: Option<(&str, Metadata)>,
-        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>> {
-        index::for_each_dir_entry_by_kind(self, dir, kinds, after, f)
+        index::list(self, dir, kinds, after, f)
     }
 
     pub fn open_file(&self, path: &str) -> Result<Option<File>> {

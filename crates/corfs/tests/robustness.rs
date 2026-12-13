@@ -4,7 +4,7 @@
 //! Hostile archives are built with `corfs_core::TableBuilder`/`Header` directly, so
 //! they bypass every check of `ArchiveWriter` but still carry correct CRCs.
 
-use corfs::{Archive, ArchiveWriter, Dedup, Error, FormatError, Metadata, extract, pack_dir};
+use corfs::{Archive, ArchiveWriter, Dedup, Error, FormatError, Stat, extract, pack_dir};
 use corfs::{Entry, File, WriteOptions};
 use corfs_core::{Extent, Header, Kind, Table, TableBuilder, crc32c, entry_key};
 use std::collections::BTreeMap;
@@ -93,7 +93,7 @@ fn listing(dir: &Path) -> Vec<String> {
 
 /// Immediate children of `dir` according to the model: files by name, then
 /// directories by name.
-fn model_dir(model: &Model, dir: &str) -> Vec<(String, Metadata)> {
+fn model_dir(model: &Model, dir: &str) -> Vec<(String, KindLen)> {
     let prefix = if dir.is_empty() {
         String::new()
     } else {
@@ -116,16 +116,16 @@ fn model_dir(model: &Model, dir: &str) -> Vec<(String, Metadata)> {
     }
     files
         .into_iter()
-        .map(|(n, len)| (n, Metadata::File { len }))
-        .chain(dirs.into_iter().map(|n| (n, Metadata::Dir)))
+        .map(|(n, len)| (n, (Kind::File, len)))
+        .chain(dirs.into_iter().map(|n| (n, (Kind::Dir, 0))))
         .collect()
 }
 
-fn read_dir_pairs(a: &Archive, dir: &str) -> Vec<(String, Metadata)> {
+fn read_dir_pairs(a: &Archive, dir: &str) -> Vec<(String, KindLen)> {
     a.read_dir(dir)
         .unwrap()
         .into_iter()
-        .map(|e| (e.name, e.kind))
+        .map(|e| (e.name, kl(e.stat)))
         .collect()
 }
 
@@ -433,7 +433,7 @@ fn hostile_index_paths_never_escape_out_dir() {
         assert!(err.to_string().contains(why), "{name}: {err}");
         for d in ["", "a", "a/b"] {
             let _ = a.read_dir(d);
-            let _ = a.metadata(d);
+            let _ = a.stat(d);
         }
 
         let out = sandbox.join("out");
@@ -694,10 +694,8 @@ fn source_changing_while_packed_stays_self_consistent() {
         // Recorded length and CRC are those of the bytes actually read.
         assert_eq!(a.get(p).unwrap(), Some(d.as_slice()), "{p}");
         assert_eq!(
-            a.metadata(p).unwrap(),
-            Some(Metadata::File {
-                len: d.len() as u64
-            })
+            a.stat(p).unwrap().map(kl),
+            Some((Kind::File, d.len() as u64))
         );
     }
 }
@@ -938,10 +936,7 @@ fn over_4gib_file_uses_64_bit_offsets() {
         }
     }
     assert!(offsets[1] > u64::from(u32::MAX), "{offsets:?}");
-    assert_eq!(
-        a.metadata("a/big").unwrap(),
-        Some(Metadata::File { len: BIG })
-    );
+    assert_eq!(a.stat("a/big").unwrap().map(kl), Some((Kind::File, BIG)));
     let mut f = a.open_file("a/big").unwrap().unwrap();
     assert_eq!(f.len(), BIG);
     for at in [
@@ -1002,13 +997,13 @@ fn path_of_4095_bytes_end_to_end_and_4096_rejected() {
     a.verify().unwrap();
     assert_eq!(a.get(&long).unwrap(), Some(&b"long"[..]));
     assert_eq!(a.get(&too_long).unwrap(), None);
-    assert_eq!(a.metadata(&long).unwrap(), Some(Metadata::File { len: 4 }));
-    assert_eq!(a.metadata(&parent).unwrap(), Some(Metadata::Dir));
+    assert_eq!(a.stat(&long).unwrap().map(kl), Some((Kind::File, 4)));
+    assert_eq!(a.stat(&parent).unwrap(), Some(Stat::Dir));
     assert_eq!(
         read_dir_pairs(&a, &parent),
         [
-            ("a".to_owned(), Metadata::File { len: 5 }),
-            (name.clone(), Metadata::File { len: 4 })
+            ("a".to_owned(), (Kind::File, 5)),
+            (name.clone(), (Kind::File, 4))
         ]
     );
     // The OS path limit (1024 on macOS, 4096 on Linux, 260 on Windows) may refuse
@@ -1074,7 +1069,7 @@ fn directories_on_exact_block_boundaries() {
             a.verify().unwrap();
             for d in model_dirs(&model) {
                 assert_eq!(read_dir_pairs(&a, &d), model_dir(&model, &d), "n={n} {d:?}");
-                assert_eq!(a.metadata(&d).unwrap(), Some(Metadata::Dir), "n={n} {d}");
+                assert_eq!(a.stat(&d).unwrap(), Some(Stat::Dir), "n={n} {d}");
             }
             for (p, data) in &model {
                 assert_eq!(a.get(p).unwrap(), Some(data.as_slice()), "n={n} {p}");
@@ -1087,7 +1082,7 @@ fn directories_on_exact_block_boundaries() {
                 "e/y/z",
                 "a/p",
             ] {
-                assert_eq!(a.metadata(miss).unwrap(), None, "n={n} {miss}");
+                assert_eq!(a.stat(miss).unwrap(), None, "n={n} {miss}");
             }
         }
     }
@@ -1156,7 +1151,7 @@ fn mixed_concurrent_reads_match_model() {
     write_model(&dst, opts(512), &model);
     let a = Archive::open(&dst).unwrap();
     let keys: Vec<&String> = model.keys().collect();
-    let dirs: Vec<(String, Vec<(String, Metadata)>)> = model_dirs(&model)
+    let dirs: Vec<(String, Vec<(String, KindLen)>)> = model_dirs(&model)
         .into_iter()
         .map(|d| {
             let want = model_dir(&model, &d);
@@ -1177,15 +1172,13 @@ fn mixed_concurrent_reads_match_model() {
                         match rng.below(5) {
                             0 => assert_eq!(a.get(k).unwrap(), Some(d.as_slice())),
                             1 => assert_eq!(
-                                a.metadata(k).unwrap(),
-                                Some(Metadata::File {
-                                    len: d.len() as u64
-                                })
+                                a.stat(k).unwrap().map(kl),
+                                Some((Kind::File, d.len() as u64))
                             ),
                             2 => {
                                 let (dir, want) = &dirs[rng.below(dirs.len())];
                                 assert_eq!(&read_dir_pairs(&a, dir), want, "{dir}");
-                                assert_eq!(a.metadata(dir).unwrap(), Some(Metadata::Dir));
+                                assert_eq!(a.stat(dir).unwrap(), Some(Stat::Dir));
                             }
                             3 => {
                                 let mut f = a.open_file(k).unwrap().unwrap();
@@ -1198,7 +1191,7 @@ fn mixed_concurrent_reads_match_model() {
                             _ => {
                                 let miss = format!("{k}x");
                                 assert_eq!(a.get(&miss).unwrap(), None);
-                                assert_eq!(a.metadata(&miss).unwrap(), None);
+                                assert_eq!(a.stat(&miss).unwrap(), None);
                             }
                         }
                         ops += 1;
@@ -1269,4 +1262,11 @@ fn clones_dropped_across_threads_and_files_outlive_archive() {
         f.read_to_end(&mut buf).unwrap();
         assert_eq!(&buf, d);
     }
+}
+
+/// Kind and length, the part of a `Stat` a model of the tree knows.
+type KindLen = (Kind, u64);
+
+fn kl(s: Stat) -> KindLen {
+    (s.kind(), s.len())
 }

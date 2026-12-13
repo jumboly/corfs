@@ -1,6 +1,6 @@
 //! Comparing two archives by their indexes (`corfs diff`).
 
-use crate::{Archive, Entries, Entry, Error, Metadata, Result};
+use crate::{Archive, Entries, Entry, Error, Result, Stat};
 use corfs_core::{Kind, NAME_END, entry_key_into};
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
@@ -13,9 +13,9 @@ use std::ops::ControlFlow;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change<'a> {
     /// Only in `new`.
-    Added { path: &'a str, kind: Metadata },
+    Added { path: &'a str, stat: Stat },
     /// Only in `old`.
-    Removed { path: &'a str, kind: Metadata },
+    Removed { path: &'a str, stat: Stat },
     /// A file in both whose contents differ (see [`diff`] for what "differ" means).
     /// `path` is spelled as in `new`.
     Modified {
@@ -28,11 +28,11 @@ pub enum Change<'a> {
     /// for the entry whose name changed: the format stores each spelling only in its
     /// own entry (spec §6.4), so the children of a respelled directory are not
     /// respelled themselves. A respelled file whose contents also differ is reported
-    /// as `Respelled` followed by `Modified`. `kind` is the entry's kind in `new`.
+    /// as `Respelled` followed by `Modified`. `stat` is the entry's in `new`.
     Respelled {
         old: &'a str,
         new: &'a str,
-        kind: Metadata,
+        stat: Stat,
     },
 }
 
@@ -85,11 +85,11 @@ pub fn diff<B>(
         let flow = match ord {
             Ordering::Less => f(Change::Removed {
                 path: &a.path,
-                kind: a.kind(),
+                stat: a.stat(),
             }),
             Ordering::Greater => f(Change::Added {
                 path: &b.path,
-                kind: b.kind(),
+                stat: b.stat(),
             }),
             Ordering::Equal => same_key(&a, &b, exact, &mut f),
         };
@@ -118,7 +118,7 @@ fn same_key<B>(
         f(Change::Respelled {
             old: &a.path,
             new: &b.path,
-            kind: b.kind(),
+            stat: b.stat(),
         })?;
     }
     let (Some(Some(x)), Some(Some(y))) = (a.cur, b.cur) else {
@@ -167,10 +167,10 @@ impl<'a> Side<'a> {
         }
     }
 
-    fn kind(&self) -> Metadata {
+    fn stat(&self) -> Stat {
         match self.cur {
-            Some(Some((_, e))) => Metadata::File { len: e.length },
-            _ => Metadata::Dir,
+            Some(Some((_, e))) => Stat::File(e),
+            _ => Stat::Dir,
         }
     }
 

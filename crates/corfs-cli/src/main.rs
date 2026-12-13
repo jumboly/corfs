@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use corfs::diff::Change;
 use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
-use corfs::{Archive, Dedup, Entry, Error, Metadata, Progress, Result, WriteOptions};
+use corfs::{Archive, Dedup, Entry, Error, Progress, Result, Stat, WriteOptions};
 use std::io::{self, BufWriter, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -193,23 +193,23 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             let a = open(&archive)?;
             let dir = dir.trim_end_matches('/');
             let kind = match &a {
-                Opened::Local(a) => a.metadata(dir)?,
-                Opened::Remote(a) => a.metadata(dir)?,
+                Opened::Local(a) => a.stat(dir)?,
+                Opened::Remote(a) => a.stat(dir)?,
             };
             // `read_dir` lists nothing for a missing directory; the CLI should say so.
-            if kind != Some(Metadata::Dir) {
+            if kind != Some(Stat::Dir) {
                 return Err(Error::InvalidInput(format!("{dir}: no such directory")));
             }
-            let line = |name: &str, kind| {
-                let slash = if kind == Metadata::Dir { "/" } else { "" };
+            let line = |name: &str, stat| {
+                let slash = if stat == Stat::Dir { "/" } else { "" };
                 match writeln!(out, "{name}{slash}") {
                     Ok(()) => ControlFlow::Continue(()),
                     Err(e) => ControlFlow::Break(e),
                 }
             };
             let flow = match a {
-                Opened::Local(a) => a.for_each_dir_entry(dir, None, line)?,
-                Opened::Remote(a) => a.for_each_dir_entry(dir, None, line)?,
+                Opened::Local(a) => a.list(dir, None, None, line)?,
+                Opened::Remote(a) => a.list(dir, None, None, line)?,
             };
             if let ControlFlow::Break(e) = flow {
                 return Err(e.into());
@@ -278,24 +278,24 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
 /// and respelled entries.
 fn diff(old: &Archive, new: &Archive, exact: bool, out: &mut impl Write) -> Result<[u64; 4]> {
     let mut n = [0u64; 4];
-    let slash = |k| if k == Metadata::Dir { "/" } else { "" };
+    let slash = |s| if s == Stat::Dir { "/" } else { "" };
     let flow = corfs::diff::diff(old, new, exact, |c| {
         let r = match c {
-            Change::Added { path, kind } => {
+            Change::Added { path, stat } => {
                 n[0] += 1;
-                writeln!(out, "+ {path}{}", slash(kind))
+                writeln!(out, "+ {path}{}", slash(stat))
             }
-            Change::Removed { path, kind } => {
+            Change::Removed { path, stat } => {
                 n[1] += 1;
-                writeln!(out, "- {path}{}", slash(kind))
+                writeln!(out, "- {path}{}", slash(stat))
             }
             Change::Modified { path, .. } => {
                 n[2] += 1;
                 writeln!(out, "M {path}")
             }
-            Change::Respelled { old, new, kind } => {
+            Change::Respelled { old, new, stat } => {
                 n[3] += 1;
-                let s = slash(kind);
+                let s = slash(stat);
                 writeln!(out, "R {old}{s} -> {new}{s}")
             }
         };
@@ -395,9 +395,9 @@ fn list_remote(a: &RemoteArchive, dir: &str, out: &mut impl Write) -> Result<()>
     };
     let mut subdirs = Vec::new();
     for e in a.read_dir(dir)? {
-        match e.kind {
-            Metadata::File { .. } => writeln!(out, "{}", join(&e.name))?,
-            Metadata::Dir => subdirs.push(e.name),
+        match e.stat {
+            Stat::File(_) => writeln!(out, "{}", join(&e.name))?,
+            Stat::Dir => subdirs.push(e.name),
         }
     }
     subdirs.sort_by_cached_key(|n| format!("{n}/"));

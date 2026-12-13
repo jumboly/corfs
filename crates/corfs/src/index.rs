@@ -10,53 +10,38 @@ use corfs_core::{
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
+/// What a path is: a file with its extent (offset, length, CRC-32C), or a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Metadata {
-    File { len: u64 },
+pub enum Stat {
+    File(Extent),
     Dir,
 }
 
+impl Stat {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Stat::File(_) => Kind::File,
+            Stat::Dir => Kind::Dir,
+        }
+    }
+
+    /// The file's length; 0 for a directory.
+    // No `is_empty`: a `Stat` is not a collection, and for a directory "empty" would
+    // read as "has no children", which this does not know.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u64 {
+        match self {
+            Stat::File(e) => e.length,
+            Stat::Dir => 0,
+        }
+    }
+}
+
+/// One child of a directory, as listed by `read_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
-    pub kind: Metadata,
-}
-
-/// Which children a directory listing yields. A directory's files and its
-/// subdirectories are two separate ranges of the index (spec §6.2), so asking for one
-/// kind reads only that range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListKinds {
-    Files,
-    Dirs,
-    /// Files, then subdirectories.
-    All,
-}
-
-impl ListKinds {
-    fn wants(self, kind: Kind) -> bool {
-        match self {
-            ListKinds::Files => kind == Kind::File,
-            ListKinds::Dirs => kind == Kind::Dir,
-            ListKinds::All => true,
-        }
-    }
-}
-
-/// An entry found by `lookup`, with its path as stored in the archive.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Found {
-    File { path: String, extent: Extent },
-    Dir { path: String },
-}
-
-impl Found {
-    /// The path as stored in the archive (`""` for the root directory).
-    pub fn path(&self) -> &str {
-        match self {
-            Found::File { path, .. } | Found::Dir { path } => path,
-        }
-    }
+    pub stat: Stat,
 }
 
 /// What a reader provides: the header, the root table and index block `i`.
@@ -120,55 +105,49 @@ pub(crate) fn dir_spelling(ix: &impl Index, dir: &str) -> Result<Option<Vec<u8>>
 }
 
 /// `""` is the root directory, which always exists.
-pub(crate) fn metadata(ix: &impl Index, path: &str) -> Result<Option<Metadata>> {
+pub(crate) fn stat(ix: &impl Index, path: &str) -> Result<Option<Stat>> {
     if path.is_empty() {
-        return Ok(Some(Metadata::Dir));
+        return Ok(Some(Stat::Dir));
     }
     // File key first: stat-then-open of a file is the hot path, and the block that
     // answers the stat is the one the open needs, so a cold file still costs one block
     // fetch in total. A directory costs at most two (its file key misses in one block,
     // its directory key sits after its whole subtree, usually in another).
     if let Some((e, _)) = find(ix, Kind::File, path, false)? {
-        return Ok(Some(Metadata::File { len: e.length }));
+        return Ok(Some(Stat::File(e)));
     }
-    Ok(find(ix, Kind::Dir, path, false)?.map(|_| Metadata::Dir))
+    Ok(find(ix, Kind::Dir, path, false)?.map(|_| Stat::Dir))
 }
 
-/// The entry at `path` with its stored path: the file key first, then the directory
-/// key, as `metadata`. In a case-insensitive archive keys hold only folded parents
+/// The stored path of the entry at `path`: the file key first, then the directory
+/// key, as `stat`. In a case-insensitive archive keys hold only folded parents
 /// (spec §6.4), so each ancestor's spelling costs a lookup of its own.
-pub(crate) fn lookup(ix: &impl Index, path: &str) -> Result<Option<Found>> {
+pub(crate) fn stored_path(ix: &impl Index, path: &str) -> Result<Option<String>> {
     if path.is_empty() {
-        return Ok(Some(Found::Dir {
-            path: String::new(),
-        }));
+        return Ok(Some(String::new()));
     }
     let ci = ci(ix);
-    let (extent, name) = match find(ix, Kind::File, path, ci)? {
-        Some((e, name)) => (Some(e), name),
+    let name = match find(ix, Kind::File, path, ci)? {
+        Some((_, name)) => name,
         None => match find(ix, Kind::Dir, path, ci)? {
-            Some((_, name)) => (None, name),
+            Some((_, name)) => name,
             None => return Ok(None),
         },
     };
-    let path = if ci {
-        let mut folded = path.as_bytes().to_vec();
-        fold_ascii(&mut folded);
-        let (parent, own) = split_parent(&folded);
-        let (mut dir, mut spelled) = (Vec::new(), Vec::new());
-        enter_spelled(ix, parent, &mut dir, &mut spelled)?;
-        // As `enter_spelled`: a spelling that does not fit (a corrupt archive) is not used.
-        let name = if name.len() == own.len() { &name } else { own };
-        String::from_utf8(join(&spelled, name))
-            .map_err(|_| corfs_core::Error::Corrupt("path is not UTF-8"))?
-    } else {
+    if !ci {
         // Found by exact match, so this is the stored path.
-        path.to_owned()
-    };
-    Ok(Some(match extent {
-        Some(extent) => Found::File { path, extent },
-        None => Found::Dir { path },
-    }))
+        return Ok(Some(path.to_owned()));
+    }
+    let mut folded = path.as_bytes().to_vec();
+    fold_ascii(&mut folded);
+    let (parent, own) = split_parent(&folded);
+    let (mut dir, mut spelled) = (Vec::new(), Vec::new());
+    enter_spelled(ix, parent, &mut dir, &mut spelled)?;
+    // As `enter_spelled`: a spelling that does not fit (a corrupt archive) is not used.
+    let name = if name.len() == own.len() { &name } else { own };
+    Ok(Some(String::from_utf8(join(&spelled, name)).map_err(
+        |_| corfs_core::Error::Corrupt("path is not UTF-8"),
+    )?))
 }
 
 /// Moves `dir`/`spelled` to the directory `to` (as searched), looking up the spelling of
@@ -227,26 +206,16 @@ pub(crate) fn index_bytes(ix: &impl Index) -> u64 {
 /// Children of `dir`: its files, then its subdirectories, each group in key order
 /// (by name; in a case-insensitive archive by folded name, where a name sorts after
 /// longer names it begins, e.g. `ab` before `a`). Names are as spelled in the archive.
-/// Continues after `after` if given (its `len` is ignored). `f` returning `Break`
+/// Only `kinds` (both if `None`) are listed; a kind not asked for is not read. Continues
+/// after `after` if given, which keeps its meaning in the combined order: after a
+/// directory no file follows, after a file every directory does. `f` returning `Break`
 /// stops the listing.
-pub(crate) fn for_each_dir_entry<B>(
+pub(crate) fn list<B>(
     ix: &impl Index,
     dir: &str,
-    after: Option<(&str, Metadata)>,
-    f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
-) -> Result<ControlFlow<B>> {
-    for_each_dir_entry_by_kind(ix, dir, ListKinds::All, after, f)
-}
-
-/// [`for_each_dir_entry`] restricted to `kinds`; a kind not asked for is not read.
-/// `after` keeps its meaning in the combined order: after a directory no file follows,
-/// after a file every directory does.
-pub(crate) fn for_each_dir_entry_by_kind<B>(
-    ix: &impl Index,
-    dir: &str,
-    kinds: ListKinds,
-    after: Option<(&str, Metadata)>,
-    mut f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+    kinds: Option<Kind>,
+    after: Option<(&str, Kind)>,
+    mut f: impl FnMut(&str, Stat) -> ControlFlow<B>,
 ) -> Result<ControlFlow<B>> {
     if !dir.is_empty() {
         validate_path(dir.as_bytes())?;
@@ -254,15 +223,15 @@ pub(crate) fn for_each_dir_entry_by_kind<B>(
     let ci = ci(ix);
     let root = ix.root()?;
     for kind in [Kind::File, Kind::Dir] {
-        if !kinds.wants(kind) {
+        if kinds.is_some_and(|k| k != kind) {
             continue;
         }
         let prefix = listing_prefix(kind, dir.as_bytes(), ci);
         let resume = match after {
             // Resuming after a directory: every file has been listed already.
-            Some((_, Metadata::Dir)) if kind == Kind::File => continue,
+            Some((_, Kind::Dir)) if kind == Kind::File => continue,
             // The smallest key after every key of `name`.
-            Some((name, m)) if (m == Metadata::Dir) == (kind == Kind::Dir) => {
+            Some((name, k)) if k == kind => {
                 let mut r = [&prefix[..], name.as_bytes()].concat();
                 if ci {
                     fold_ascii(&mut r[prefix.len()..]);
@@ -282,11 +251,11 @@ pub(crate) fn for_each_dir_entry_by_kind<B>(
                     Ok(n) => n,
                     Err(e) => return ControlFlow::Break(Err(e)),
                 };
-                let m = match kind {
-                    Kind::File => Metadata::File { len: e.length },
-                    Kind::Dir => Metadata::Dir,
+                let stat = match kind {
+                    Kind::File => Stat::File(e),
+                    Kind::Dir => Stat::Dir,
                 };
-                f(name, m).map_break(Ok)
+                f(name, stat).map_break(Ok)
             })?;
             match flow {
                 ControlFlow::Break(Ok(b)) => return Ok(ControlFlow::Break(b)),
@@ -300,10 +269,10 @@ pub(crate) fn for_each_dir_entry_by_kind<B>(
 
 pub(crate) fn read_dir(ix: &impl Index, dir: &str) -> Result<Vec<DirEntry>> {
     let mut out = Vec::new();
-    for_each_dir_entry(ix, dir, None, |name, kind| {
+    list(ix, dir, None, None, |name, stat| {
         out.push(DirEntry {
             name: name.to_owned(),
-            kind,
+            stat,
         });
         ControlFlow::<Infallible>::Continue(())
     })?;

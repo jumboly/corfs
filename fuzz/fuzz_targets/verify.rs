@@ -2,7 +2,7 @@
 //! The local mmap reader: `verify`, `entries`, `entries_in` and the lookup API. Needs a
 //! real file, so each process rewrites one temp file under `fuzz/tmp/`. Mode byte as in
 //! `archive`.
-use corfs::{Archive, Entry, Found, ListKinds, Metadata};
+use corfs::{Archive, Entry, Kind, Stat};
 use corfs_fuzz::{Reader, crawl, fix_crcs, input_path};
 use libfuzzer_sys::fuzz_target;
 use std::path::PathBuf;
@@ -80,16 +80,14 @@ fuzz_target!(|data: &[u8]| {
         for (p, extent) in all.iter().take(64) {
             // Every entry is found again by its path, with its stored path and extent.
             let asked = if ci { p.to_ascii_uppercase() } else { p.clone() };
-            let found = ar.lookup(&asked).unwrap().unwrap_or_else(|| panic!("{p}"));
-            assert_eq!(found.path(), p);
-            match (found, extent) {
-                (Found::File { extent: e, .. }, Some(want)) => {
+            let stored = ar.stored_path(&asked).unwrap().unwrap_or_else(|| panic!("{p}"));
+            assert_eq!(&stored, p);
+            match (ar.stat(&asked).unwrap(), extent) {
+                (Some(Stat::File(e)), Some(want)) => {
                     assert_eq!(e, *want, "{p}");
                     assert_eq!(ar.get(p).unwrap().map(<[u8]>::len), Some(e.length as usize));
                 }
-                (Found::Dir { .. }, None) => {
-                    assert_eq!(ar.metadata(p).unwrap(), Some(Metadata::Dir), "{p}")
-                }
+                (Some(Stat::Dir), None) => assert_eq!(ar.stat(p).unwrap(), Some(Stat::Dir), "{p}"),
                 (f, e) => panic!("{p}: {f:?} vs {e:?}"),
             }
         }
@@ -101,10 +99,10 @@ fuzz_target!(|data: &[u8]| {
             };
             for (i, e) in list.iter().enumerate().take(16) {
                 let rest = &list[i + 1..];
-                let got = ar.by_kind(dir, ListKinds::All, Some((&e.name, e.kind)));
+                let got = ar.by_kind(dir, None, Some((&e.name, e.stat.kind())));
                 assert_eq!(got.as_deref(), Some(rest), "{dir} after {}", e.name);
-                let dirs: Vec<_> = rest.iter().filter(|x| x.kind == Metadata::Dir).cloned().collect();
-                let got = ar.by_kind(dir, ListKinds::Dirs, Some((&e.name, e.kind)));
+                let dirs: Vec<_> = rest.iter().filter(|x| x.stat == Stat::Dir).cloned().collect();
+                let got = ar.by_kind(dir, Some(Kind::Dir), Some((&e.name, e.stat.kind())));
                 assert_eq!(got, Some(dirs), "{dir} dirs after {}", e.name);
             }
         }

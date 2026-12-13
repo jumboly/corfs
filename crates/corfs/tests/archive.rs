@@ -1,5 +1,5 @@
 use corfs::Entry;
-use corfs::{Archive, ArchiveWriter, Dedup, Error, Metadata, WriteOptions, extract, pack_dir};
+use corfs::{Archive, ArchiveWriter, Dedup, Error, Stat, WriteOptions, extract, pack_dir};
 use corfs_core::{Kind, entry_key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -106,7 +106,7 @@ fn sample_model() -> Model {
 
 /// Immediate children of `dir` according to the model (plus `extra_dirs`, which may be
 /// empty): files by name, then directories by name.
-fn model_dir_with(model: &Model, extra_dirs: &[&str], dir: &str) -> Vec<(String, Metadata)> {
+fn model_dir_with(model: &Model, extra_dirs: &[&str], dir: &str) -> Vec<(String, (Kind, u64))> {
     let prefix = if dir.is_empty() {
         String::new()
     } else {
@@ -136,8 +136,8 @@ fn model_dir_with(model: &Model, extra_dirs: &[&str], dir: &str) -> Vec<(String,
     }
     files
         .into_iter()
-        .map(|(n, len)| (n, Metadata::File { len }))
-        .chain(dirs.into_iter().map(|n| (n, Metadata::Dir)))
+        .map(|(n, len)| (n, (Kind::File, len)))
+        .chain(dirs.into_iter().map(|n| (n, (Kind::Dir, 0))))
         .collect()
 }
 
@@ -168,10 +168,8 @@ fn check_archive(a: &Archive, model: &Model) {
         f.read_to_end(&mut buf).unwrap();
         assert_eq!(&buf, data);
         assert_eq!(
-            a.metadata(p).unwrap(),
-            Some(Metadata::File {
-                len: data.len() as u64
-            })
+            a.stat(p).unwrap().map(|s| (s.kind(), s.len())),
+            Some((Kind::File, data.len() as u64))
         );
     }
     let mut e = a.entries();
@@ -185,7 +183,7 @@ fn check_archive(a: &Archive, model: &Model) {
                 seen.push(path.to_owned());
             }
             Entry::Dir { path } => {
-                assert_eq!(a.metadata(path).unwrap(), Some(Metadata::Dir), "{path}");
+                assert_eq!(a.stat(path).unwrap(), Some(Stat::Dir), "{path}");
                 dirs.insert(path.to_owned());
             }
         }
@@ -201,14 +199,14 @@ fn check_archive(a: &Archive, model: &Model) {
 
 fn check_dirs(a: &Archive, model: &Model, empty: &[&str], dirs: &[&str]) {
     for d in dirs {
-        let got: Vec<(String, Metadata)> = a
+        let got: Vec<(String, (Kind, u64))> = a
             .read_dir(d)
             .unwrap()
             .into_iter()
-            .map(|e| (e.name, e.kind))
+            .map(|e| (e.name, (e.stat.kind(), e.stat.len())))
             .collect();
         assert_eq!(got, model_dir_with(model, empty, d), "read_dir {d:?}");
-        assert_eq!(a.metadata(d).unwrap(), Some(Metadata::Dir), "{d}");
+        assert_eq!(a.stat(d).unwrap(), Some(Stat::Dir), "{d}");
     }
 }
 
@@ -273,12 +271,12 @@ fn round_trip() {
         );
     }
     for d in empty {
-        assert_eq!(a.metadata(d).unwrap(), Some(Metadata::Dir), "{d}");
+        assert_eq!(a.stat(d).unwrap(), Some(Stat::Dir), "{d}");
         assert!(a.read_dir(d).unwrap().is_empty(), "{d}");
     }
     for missing in ["nope", "many/07/zzz", "a/b", "ab/x/y", "dee", "many/0"] {
         assert_eq!(a.get(missing).unwrap(), None, "{missing}");
-        assert_eq!(a.metadata(missing).unwrap(), None, "{missing}");
+        assert_eq!(a.stat(missing).unwrap(), None, "{missing}");
         assert!(a.open_file(missing).unwrap().is_none());
     }
     assert!(a.read_dir("nope").unwrap().is_empty());
@@ -318,11 +316,11 @@ fn first_data(a: &Archive) -> u64 {
     start
 }
 
-fn read_dir_pairs(a: &Archive, dir: &str) -> Vec<(String, Metadata)> {
+fn read_dir_pairs(a: &Archive, dir: &str) -> Vec<(String, (Kind, u64))> {
     a.read_dir(dir)
         .unwrap()
         .into_iter()
-        .map(|e| (e.name, e.kind))
+        .map(|e| (e.name, (e.stat.kind(), e.stat.len())))
         .collect()
 }
 
@@ -356,8 +354,8 @@ fn empty_archive() {
     check_archive(&a, &Model::new());
     assert_eq!(a.block_count(), 0);
     assert!(a.read_dir("").unwrap().is_empty());
-    assert_eq!(a.metadata("").unwrap(), Some(Metadata::Dir));
-    assert_eq!(a.metadata("x").unwrap(), None);
+    assert_eq!(a.stat("").unwrap(), Some(Stat::Dir));
+    assert_eq!(a.stat("x").unwrap(), None);
     let out = tmp.path().join("x");
     assert_eq!(extract(&a, &out).unwrap(), 0);
     assert_eq!(read_tree_and_dirs(&out), Default::default());
@@ -386,7 +384,7 @@ fn archive_of_only_empty_directories() {
     assert_eq!(names("only"), ["empty", "more"]);
     assert_eq!(names("only/empty"), ["dirs"]);
     assert!(names("only/empty/dirs").is_empty());
-    assert_eq!(a.metadata("only/empty/dirs").unwrap(), Some(Metadata::Dir));
+    assert_eq!(a.stat("only/empty/dirs").unwrap(), Some(Stat::Dir));
     let out = tmp.path().join("x");
     assert_eq!(extract(&a, &out).unwrap(), 0);
     assert_eq!(read_tree_and_dirs(&out), read_tree_and_dirs(&src));
@@ -400,7 +398,7 @@ fn archive_of_only_empty_directories() {
     a.verify().unwrap();
     assert_eq!(
         read_dir_pairs(&a, ""),
-        [("lonely".to_owned(), Metadata::Dir)]
+        [("lonely".to_owned(), (Kind::Dir, 0))]
     );
 }
 
@@ -656,7 +654,7 @@ fn pack_dir_rejects_non_utf8_name() {
 fn poke(a: &Archive) {
     for p in ["a", "b/c", "b/d", "e", "f", "zz", "b"] {
         let _ = a.get(p);
-        let _ = a.metadata(p);
+        let _ = a.stat(p);
         if let Ok(Some(mut f)) = a.open_file(p) {
             let mut v = Vec::new();
             let _ = f.read_to_end(&mut v);

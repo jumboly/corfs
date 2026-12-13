@@ -9,7 +9,7 @@
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use corfs::remote::{RemoteArchive, RemoteFile};
-use corfs::{Archive, Found, Header, ListKinds, Metadata};
+use corfs::{Archive, Header, Kind, Stat};
 use std::ops::ControlFlow;
 
 #[derive(Clone)]
@@ -53,30 +53,30 @@ impl Source {
         }
     }
 
-    pub fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>> {
+    pub fn stat(&self, path: &str) -> corfs::Result<Option<Stat>> {
         match self {
-            Source::Local(a) => a.metadata(path),
-            Source::Remote(a) => a.metadata(path),
+            Source::Local(a) => a.stat(path),
+            Source::Remote(a) => a.stat(path),
         }
     }
 
-    pub fn lookup(&self, path: &str) -> corfs::Result<Option<Found>> {
+    pub fn stored_path(&self, path: &str) -> corfs::Result<Option<String>> {
         match self {
-            Source::Local(a) => a.lookup(path),
-            Source::Remote(a) => a.lookup(path),
+            Source::Local(a) => a.stored_path(path),
+            Source::Remote(a) => a.stored_path(path),
         }
     }
 
-    pub fn for_each_dir_entry_by_kind<B>(
+    pub fn list<B>(
         &self,
         dir: &str,
-        kinds: ListKinds,
-        after: Option<(&str, Metadata)>,
-        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
+        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
     ) -> corfs::Result<ControlFlow<B>> {
         match self {
-            Source::Local(a) => a.for_each_dir_entry_by_kind(dir, kinds, after, f),
-            Source::Remote(a) => a.for_each_dir_entry_by_kind(dir, kinds, after, f),
+            Source::Local(a) => a.list(dir, kinds, after, f),
+            Source::Remote(a) => a.list(dir, kinds, after, f),
         }
     }
 

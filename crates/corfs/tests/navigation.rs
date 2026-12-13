@@ -1,28 +1,27 @@
-//! Listing by kind, `lookup` and `index_bytes`, local and remote, in both case modes:
+//! Listing by kind, `stored_path` and `index_bytes`, local and remote, in both case modes:
 //! model comparisons on random trees and pinned request counts.
 
 mod common;
 
 use common::{Src, Tree, blocks, dirs, pack, random_tree, swap_case};
 use corfs::remote::RemoteArchive;
-use corfs::{Archive, ArchiveWriter, Entry, Found, ListKinds, Metadata, WriteOptions};
+use corfs::{Archive, ArchiveWriter, Entry, Stat, WriteOptions};
 use corfs_core::{Kind, entry_key, listing_prefix};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-type Listing = Vec<(String, Metadata)>;
+type Listing = Vec<(String, Stat)>;
 
 /// What both readers offer; the tests run the same checks against each.
 trait Reader {
-    fn by_kind(&self, dir: &str, k: ListKinds, after: Option<(&str, Metadata)>) -> Listing;
-    fn all(&self, dir: &str, after: Option<(&str, Metadata)>) -> Listing;
-    fn lookup(&self, path: &str) -> Option<Found>;
-    fn metadata(&self, path: &str) -> Option<Metadata>;
+    fn by_kind(&self, dir: &str, k: Option<Kind>, after: Option<(&str, Kind)>) -> Listing;
+    fn stored_path(&self, path: &str) -> Option<String>;
+    fn stat(&self, path: &str) -> Option<Stat>;
     fn data(&self, path: &str) -> Option<Vec<u8>>;
 }
 
 fn collect(
-    f: impl FnOnce(&mut dyn FnMut(&str, Metadata) -> ControlFlow<()>) -> corfs::Result<ControlFlow<()>>,
+    f: impl FnOnce(&mut dyn FnMut(&str, Stat) -> ControlFlow<()>) -> corfs::Result<ControlFlow<()>>,
 ) -> Listing {
     let mut out = Vec::new();
     let flow = f(&mut |n, m| {
@@ -35,17 +34,14 @@ fn collect(
 }
 
 impl Reader for Archive {
-    fn by_kind(&self, dir: &str, k: ListKinds, after: Option<(&str, Metadata)>) -> Listing {
-        collect(|f| self.for_each_dir_entry_by_kind(dir, k, after, f))
+    fn by_kind(&self, dir: &str, k: Option<Kind>, after: Option<(&str, Kind)>) -> Listing {
+        collect(|f| self.list(dir, k, after, f))
     }
-    fn all(&self, dir: &str, after: Option<(&str, Metadata)>) -> Listing {
-        collect(|f| self.for_each_dir_entry(dir, after, f))
+    fn stored_path(&self, path: &str) -> Option<String> {
+        Archive::stored_path(self, path).unwrap()
     }
-    fn lookup(&self, path: &str) -> Option<Found> {
-        Archive::lookup(self, path).unwrap()
-    }
-    fn metadata(&self, path: &str) -> Option<Metadata> {
-        Archive::metadata(self, path).unwrap()
+    fn stat(&self, path: &str) -> Option<Stat> {
+        Archive::stat(self, path).unwrap()
     }
     fn data(&self, path: &str) -> Option<Vec<u8>> {
         self.get(path).unwrap().map(<[u8]>::to_vec)
@@ -53,45 +49,38 @@ impl Reader for Archive {
 }
 
 impl Reader for RemoteArchive {
-    fn by_kind(&self, dir: &str, k: ListKinds, after: Option<(&str, Metadata)>) -> Listing {
-        collect(|f| self.for_each_dir_entry_by_kind(dir, k, after, f))
+    fn by_kind(&self, dir: &str, k: Option<Kind>, after: Option<(&str, Kind)>) -> Listing {
+        collect(|f| self.list(dir, k, after, f))
     }
-    fn all(&self, dir: &str, after: Option<(&str, Metadata)>) -> Listing {
-        collect(|f| self.for_each_dir_entry(dir, after, f))
+    fn stored_path(&self, path: &str) -> Option<String> {
+        RemoteArchive::stored_path(self, path).unwrap()
     }
-    fn lookup(&self, path: &str) -> Option<Found> {
-        RemoteArchive::lookup(self, path).unwrap()
-    }
-    fn metadata(&self, path: &str) -> Option<Metadata> {
-        RemoteArchive::metadata(self, path).unwrap()
+    fn stat(&self, path: &str) -> Option<Stat> {
+        RemoteArchive::stat(self, path).unwrap()
     }
     fn data(&self, path: &str) -> Option<Vec<u8>> {
         self.get(path).unwrap()
     }
 }
 
-fn is_dir(m: &Metadata) -> bool {
-    *m == Metadata::Dir
+fn is_dir(m: &Stat) -> bool {
+    *m == Stat::Dir
 }
 
 /// Listing by kind equals the full listing filtered, from every resume point.
 fn check_by_kind(r: &impl Reader, dir: &str) {
-    let all = r.all(dir, None);
-    assert_eq!(r.by_kind(dir, ListKinds::All, None), all, "{dir}");
+    let all = r.by_kind(dir, None, None);
     let files: Listing = all.iter().filter(|(_, m)| !is_dir(m)).cloned().collect();
     let subdirs: Listing = all.iter().filter(|(_, m)| is_dir(m)).cloned().collect();
-    assert_eq!(r.by_kind(dir, ListKinds::Files, None), files, "{dir}");
-    assert_eq!(r.by_kind(dir, ListKinds::Dirs, None), subdirs, "{dir}");
+    assert_eq!(r.by_kind(dir, Some(Kind::File), None), files, "{dir}");
+    assert_eq!(r.by_kind(dir, Some(Kind::Dir), None), subdirs, "{dir}");
     for (i, (name, m)) in all.iter().enumerate() {
         let rest = &all[i + 1..];
-        let after = Some((name.as_str(), *m));
+        let after = Some((name.as_str(), m.kind()));
         for (k, keep) in [
-            (
-                ListKinds::All,
-                (|_: &Metadata| true) as fn(&Metadata) -> bool,
-            ),
-            (ListKinds::Files, |m| !is_dir(m)),
-            (ListKinds::Dirs, is_dir),
+            (None, (|_: &Stat| true) as fn(&Stat) -> bool),
+            (Some(Kind::File), |m| !is_dir(m)),
+            (Some(Kind::Dir), is_dir),
         ] {
             let want: Listing = rest.iter().filter(|(_, m)| keep(m)).cloned().collect();
             assert_eq!(r.by_kind(dir, k, after), want, "{dir} after {name} {k:?}");
@@ -99,9 +88,15 @@ fn check_by_kind(r: &impl Reader, dir: &str) {
     }
 }
 
-/// `lookup` agrees with `metadata`, `get` and the stored paths of `entries()`.
-fn check_lookup(r: &impl Reader, t: &Tree, entries: &[(String, Option<corfs::Extent>)], ci: bool) {
-    assert_eq!(r.lookup(""), Some(Found::Dir { path: "".into() }));
+/// `stored_path` agrees with `stat`, `get` and the stored paths of `entries()`.
+fn check_stored_path(
+    r: &impl Reader,
+    t: &Tree,
+    entries: &[(String, Option<corfs::Extent>)],
+    ci: bool,
+) {
+    assert_eq!(r.stored_path(""), Some(String::new()));
+    assert_eq!(r.stat(""), Some(Stat::Dir));
     for (path, extent) in entries {
         let mut asked = vec![path.clone()];
         if ci {
@@ -109,15 +104,16 @@ fn check_lookup(r: &impl Reader, t: &Tree, entries: &[(String, Option<corfs::Ext
             asked.push(path.to_ascii_lowercase());
         }
         for q in asked {
-            let found = r.lookup(&q).unwrap_or_else(|| panic!("{q}: not found"));
-            assert_eq!(found.path(), path, "stored spelling of {q}");
-            match (found, extent) {
-                (Found::File { extent: e, .. }, Some(want)) => {
+            let stored = r
+                .stored_path(&q)
+                .unwrap_or_else(|| panic!("{q}: not found"));
+            assert_eq!(&stored, path, "stored spelling of {q}");
+            match (r.stat(&q), extent) {
+                (Some(Stat::File(e)), Some(want)) => {
                     assert_eq!(e, *want, "{q}");
-                    assert_eq!(r.metadata(&q), Some(Metadata::File { len: e.length }));
                     assert_eq!(r.data(&q).as_deref(), t[path].as_deref(), "{q}");
                 }
-                (Found::Dir { .. }, None) => assert_eq!(r.metadata(&q), Some(Metadata::Dir)),
+                (Some(Stat::Dir), None) => {}
                 (f, e) => panic!("{q}: {f:?} vs {e:?}"),
             }
         }
@@ -132,7 +128,7 @@ fn check_lookup(r: &impl Reader, t: &Tree, entries: &[(String, Option<corfs::Ext
         "a//b",
         "..",
     ] {
-        assert_eq!(r.lookup(q).is_some(), r.metadata(q).is_some(), "{q}");
+        assert_eq!(r.stored_path(q).is_some(), r.stat(q).is_some(), "{q}");
     }
 }
 
@@ -169,17 +165,17 @@ fn listing_by_kind_and_lookup_match_the_model() {
                     // A wrong-case directory lists the same children.
                     let w = swap_case(&d);
                     assert_eq!(
-                        a.by_kind(&w, ListKinds::Dirs, None),
-                        a.by_kind(&d, ListKinds::Dirs, None)
+                        a.by_kind(&w, Some(Kind::Dir), None),
+                        a.by_kind(&d, Some(Kind::Dir), None)
                     );
                     assert_eq!(
-                        a.by_kind(&w, ListKinds::Files, None),
-                        a.by_kind(&d, ListKinds::Files, None)
+                        a.by_kind(&w, Some(Kind::File), None),
+                        a.by_kind(&d, Some(Kind::File), None)
                     );
                 }
             }
-            check_lookup(a, &t, &entries, ci);
-            check_lookup(&remote, &t, &entries, ci);
+            check_stored_path(a, &t, &entries, ci);
+            check_stored_path(&remote, &t, &entries, ci);
         }
     }
 }
@@ -191,8 +187,8 @@ fn listing_by_kind_stops_early_and_rejects_bad_dirs() {
     let mut n = 0;
     let flow = p
         .archive
-        .for_each_dir_entry_by_kind("", ListKinds::Dirs, None, |_, m| {
-            assert_eq!(m, Metadata::Dir);
+        .list("", Some(Kind::Dir), None, |_, m| {
+            assert_eq!(m, Stat::Dir);
             n += 1;
             ControlFlow::Break(n)
         })
@@ -201,7 +197,7 @@ fn listing_by_kind_stops_early_and_rejects_bad_dirs() {
     for bad in ["/", "a/", "a//b", ".."] {
         assert!(
             p.archive
-                .for_each_dir_entry_by_kind(bad, ListKinds::Files, None, |_, _| {
+                .list(bad, Some(Kind::File), None, |_, _| {
                     ControlFlow::<()>::Continue(())
                 })
                 .is_err(),
@@ -210,7 +206,7 @@ fn listing_by_kind_stops_early_and_rejects_bad_dirs() {
     }
     // Missing directories and files list nothing.
     for none in ["missing", "Deep/d0/d1/zzz"] {
-        assert!(p.archive.by_kind(none, ListKinds::All, None).is_empty());
+        assert!(p.archive.by_kind(none, None, None).is_empty());
     }
 }
 
@@ -279,34 +275,35 @@ fn remote_listing_by_kind_fetches_only_that_range() {
         let n_blocks = blocks(&bytes).len();
         assert!(n_blocks > 30, "{n_blocks} blocks");
         let mut sets = Vec::new();
-        for (kind, k, n) in [
-            (Kind::File, ListKinds::Files, 100),
-            (Kind::Dir, ListKinds::Dirs, 40),
-        ] {
+        for (kind, n) in [(Kind::File, 100), (Kind::Dir, 40)] {
             let a = src.open();
-            assert_eq!(a.by_kind(if ci { "P" } else { "p" }, k, None).len(), n);
+            assert_eq!(
+                a.by_kind(if ci { "P" } else { "p" }, Some(kind), None)
+                    .len(),
+                n
+            );
             let got = fetched(&bytes, &src.take_log());
             let allowed = range_blocks(&bytes, &listing_prefix(kind, b"p", ci));
             assert!(
                 got.is_subset(&allowed),
-                "{ci} {k:?}: {got:?} not within {allowed:?}"
+                "{ci} {kind:?}: {got:?} not within {allowed:?}"
             );
             // Each range is a few blocks of the many.
-            assert!(got.len() <= 8, "{ci} {k:?}: {got:?}");
+            assert!(got.len() <= 8, "{ci} {kind:?}: {got:?}");
             sets.push(got);
         }
         // The two ranges are far apart: the subtrees between them are never read.
         assert!(sets[0].is_disjoint(&sets[1]), "{ci}: {sets:?}");
         // Paging dirs-only from the middle reads only the rest of the range.
         let a = src.open();
-        let rest = a.by_kind("p", ListKinds::Dirs, Some(("S019", Metadata::Dir)));
+        let rest = a.by_kind("p", Some(Kind::Dir), Some(("S019", Kind::Dir)));
         assert_eq!(rest.len(), 20);
         assert!(fetched(&bytes, &src.take_log()).is_subset(&sets[1]));
     }
 }
 
 #[test]
-fn remote_lookup_request_counts() {
+fn remote_stored_path_request_counts() {
     for ci in [false, true] {
         let (_tmp, bytes) = wide(ci);
         let src = Src::new(bytes.clone());
@@ -314,8 +311,7 @@ fn remote_lookup_request_counts() {
         let asked = if ci { "P/s007/F03" } else { file };
 
         let a = src.open();
-        let found = a.lookup(asked).unwrap().unwrap();
-        assert_eq!(found.path(), file);
+        assert_eq!(a.stored_path(asked).unwrap().unwrap(), file);
         let log = src.take_log();
         if ci {
             // The file's block, the block with `p/S007`'s entry (among p's subdirectory
@@ -331,25 +327,25 @@ fn remote_lookup_request_counts() {
 
         // A top-level file: one block in either mode (no ancestors to spell).
         let a = src.open();
-        assert_eq!(a.lookup("top").unwrap().is_some(), ci);
-        assert_eq!(a.lookup("TOP").unwrap().unwrap().path(), "TOP");
+        assert_eq!(a.stored_path("top").unwrap().is_some(), ci);
+        assert_eq!(a.stored_path("TOP").unwrap().unwrap(), "TOP");
         assert!(src.take_log().len() <= 2);
         let a = src.open();
-        a.lookup("TOP").unwrap().unwrap();
+        a.stored_path("TOP").unwrap().unwrap();
         assert_eq!(src.take_log().len(), 1);
 
-        // A directory: as metadata, at most two blocks, plus its parent's in ci mode.
+        // A directory: as stat, at most two blocks, plus its parent's in ci mode.
         let a = src.open();
         assert_eq!(
-            a.lookup(if ci { "p/s011" } else { "p/S011" }).unwrap(),
-            Some(Found::Dir {
-                path: "p/S011".into()
-            })
+            a.stored_path(if ci { "p/s011" } else { "p/S011" })
+                .unwrap()
+                .as_deref(),
+            Some("p/S011")
         );
         assert!(src.take_log().len() <= 2 + usize::from(ci));
         // Missing: one block at most for each key tried, and nothing else.
         let a = src.open();
-        assert!(a.lookup("p/S007/zz").unwrap().is_none());
+        assert!(a.stored_path("p/S007/zz").unwrap().is_none());
         assert!(src.take_log().len() <= 2);
     }
 }

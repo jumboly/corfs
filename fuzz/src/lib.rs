@@ -2,7 +2,7 @@
 //! few lines on top of these.
 
 use corfs::remote::{RangeSource, RemoteArchive};
-use corfs::{DirEntry, Found, ListKinds, Metadata};
+use corfs::{DirEntry, Kind, Stat};
 use std::ops::ControlFlow;
 use corfs_core::{Extent, HEADER_LEN, MAX_BLOCK_LEN, Table, TableBuilder, crc32c};
 use std::ops::Range;
@@ -228,24 +228,24 @@ pub trait Reader {
     fn by_kind(
         &self,
         dir: &str,
-        kinds: ListKinds,
-        after: Option<(&str, Metadata)>,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
     ) -> Option<Vec<DirEntry>>;
-    fn lookup(&self, path: &str) -> corfs::Result<Option<Found>>;
-    fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>>;
-    /// `get`, `metadata`, `lookup`, `open_file` and partial reads of one path.
+    fn stored_path(&self, path: &str) -> corfs::Result<Option<String>>;
+    fn stat(&self, path: &str) -> corfs::Result<Option<Stat>>;
+    /// `get`, `stat`, `stored_path`, `open_file` and partial reads of one path.
     fn touch(&self, path: &str);
 }
 
-/// Collects a listing (`for_each_dir_entry_by_kind` of either reader).
+/// Collects a listing (`list` of either reader).
 fn listing(
-    f: impl FnOnce(&mut dyn FnMut(&str, Metadata) -> ControlFlow<()>) -> corfs::Result<ControlFlow<()>>,
+    f: impl FnOnce(&mut dyn FnMut(&str, Stat) -> ControlFlow<()>) -> corfs::Result<ControlFlow<()>>,
 ) -> Option<Vec<DirEntry>> {
     let mut out = Vec::new();
-    let flow = f(&mut |name, kind| {
+    let flow = f(&mut |name, stat| {
         out.push(DirEntry {
             name: name.to_owned(),
-            kind,
+            stat,
         });
         ControlFlow::Continue(())
     })
@@ -254,20 +254,18 @@ fn listing(
     Some(out)
 }
 
-/// `lookup` finds what `metadata` finds, of the same kind and size, whenever both
-/// succeed (in a case-insensitive archive `lookup` also reads the ancestors' entries,
-/// which may fail on their own).
-fn check_lookup(r: &impl Reader, path: &str) {
-    let (Ok(found), Ok(meta)) = (r.lookup(path), r.metadata(path)) else {
+/// `stored_path` finds what `stat` finds whenever both succeed (in a case-insensitive
+/// archive `stored_path` also reads the ancestors' entries, which may fail on their
+/// own).
+fn check_stored_path(r: &impl Reader, path: &str) {
+    let (Ok(stored), Ok(stat)) = (r.stored_path(path), r.stat(path)) else {
         return;
     };
-    match (found, meta) {
-        (None, None) | (Some(Found::Dir { .. }), Some(Metadata::Dir)) => {}
-        (Some(Found::File { extent, .. }), Some(Metadata::File { len })) => {
-            assert_eq!(extent.length, len, "{path}")
-        }
-        (f, m) => panic!("{path}: lookup {f:?}, metadata {m:?}"),
-    }
+    assert_eq!(
+        stored.is_some(),
+        stat.is_some(),
+        "{path}: {stored:?} vs {stat:?}"
+    );
 }
 
 /// Listing by kind is the full listing filtered whenever the listings succeed: the
@@ -275,20 +273,20 @@ fn check_lookup(r: &impl Reader, path: &str) {
 /// out of order its answers are unspecified); the `verify` target checks it on archives
 /// that pass `verify`.
 pub fn check_by_kind(r: &impl Reader, dir: &str, all: &[DirEntry], after: &str) {
-    let is_dir = |e: &&DirEntry| e.kind == Metadata::Dir;
-    if let Some(files) = r.by_kind(dir, ListKinds::Files, None) {
+    let is_dir = |e: &&DirEntry| e.stat == Stat::Dir;
+    if let Some(files) = r.by_kind(dir, Some(Kind::File), None) {
         let want: Vec<DirEntry> = all.iter().filter(|e| !is_dir(e)).cloned().collect();
         assert_eq!(files, want, "files of {dir}");
     }
-    if let Some(dirs) = r.by_kind(dir, ListKinds::Dirs, None) {
+    if let Some(dirs) = r.by_kind(dir, Some(Kind::Dir), None) {
         let want: Vec<DirEntry> = all.iter().filter(is_dir).cloned().collect();
         assert_eq!(dirs, want, "subdirectories of {dir}");
     }
     if let Some(first) = all.first() {
-        let _ = r.by_kind(dir, ListKinds::All, Some((&first.name, first.kind)));
+        let _ = r.by_kind(dir, None, Some((&first.name, first.stat.kind())));
     }
-    for kinds in [ListKinds::Files, ListKinds::Dirs] {
-        for kind in [Metadata::Dir, Metadata::File { len: 0 }] {
+    for kinds in [Kind::File, Kind::Dir].map(Some) {
+        for kind in [Kind::Dir, Kind::File] {
             let _ = r.by_kind(dir, kinds, Some((after, kind)));
         }
     }
@@ -302,23 +300,23 @@ impl Reader for RemoteArchive {
     fn by_kind(
         &self,
         dir: &str,
-        kinds: ListKinds,
-        after: Option<(&str, Metadata)>,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
     ) -> Option<Vec<DirEntry>> {
-        listing(|f| self.for_each_dir_entry_by_kind(dir, kinds, after, f))
+        listing(|f| self.list(dir, kinds, after, f))
     }
 
-    fn lookup(&self, path: &str) -> corfs::Result<Option<Found>> {
-        RemoteArchive::lookup(self, path)
+    fn stored_path(&self, path: &str) -> corfs::Result<Option<String>> {
+        RemoteArchive::stored_path(self, path)
     }
 
-    fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>> {
-        RemoteArchive::metadata(self, path)
+    fn stat(&self, path: &str) -> corfs::Result<Option<Stat>> {
+        RemoteArchive::stat(self, path)
     }
 
     fn touch(&self, path: &str) {
         let _ = self.get(path);
-        check_lookup(self, path);
+        check_stored_path(self, path);
         if let Ok(Some(f)) = self.open_file(path) {
             let mut buf = [0u8; 64];
             for at in [0, f.len() / 2, f.len().saturating_sub(1), u64::MAX] {
@@ -357,9 +355,9 @@ pub fn crawl(r: &impl Reader, extra: &[&str]) {
             } else {
                 format!("{dir}/{}", e.name)
             };
-            match e.kind {
-                Metadata::Dir => queue.push(path),
-                Metadata::File { .. } => r.touch(&path),
+            match e.stat {
+                Stat::Dir => queue.push(path),
+                Stat::File(_) => r.touch(&path),
             }
         }
     }
@@ -379,24 +377,24 @@ impl Reader for corfs::Archive {
     fn by_kind(
         &self,
         dir: &str,
-        kinds: ListKinds,
-        after: Option<(&str, Metadata)>,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
     ) -> Option<Vec<DirEntry>> {
-        listing(|f| self.for_each_dir_entry_by_kind(dir, kinds, after, f))
+        listing(|f| self.list(dir, kinds, after, f))
     }
 
-    fn lookup(&self, path: &str) -> corfs::Result<Option<Found>> {
-        corfs::Archive::lookup(self, path)
+    fn stored_path(&self, path: &str) -> corfs::Result<Option<String>> {
+        corfs::Archive::stored_path(self, path)
     }
 
-    fn metadata(&self, path: &str) -> corfs::Result<Option<Metadata>> {
-        corfs::Archive::metadata(self, path)
+    fn stat(&self, path: &str) -> corfs::Result<Option<Stat>> {
+        corfs::Archive::stat(self, path)
     }
 
     fn touch(&self, path: &str) {
         use std::io::{Read, Seek, SeekFrom};
         let _ = self.get(path);
-        check_lookup(self, path);
+        check_stored_path(self, path);
         if let Ok(Some(mut f)) = self.open_file(path) {
             let mut buf = [0u8; 64];
             let _ = f.read(&mut buf);

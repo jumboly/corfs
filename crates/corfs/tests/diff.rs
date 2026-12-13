@@ -2,7 +2,7 @@
 //! from plain maps of paths.
 
 use corfs::diff::{Change, diff};
-use corfs::{Archive, ArchiveWriter, Dedup, Entry, Error, Metadata, WriteOptions, pack_dir};
+use corfs::{Archive, ArchiveWriter, Dedup, Entry, Error, Stat, WriteOptions, pack_dir};
 use corfs_core::{Header, Kind, NAME_END, Table, crc32c, entry_key};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -76,13 +76,13 @@ fn write(dst: &Path, o: WriteOptions, t: &Tree) {
 }
 
 fn line(c: Change<'_>) -> String {
-    let slash = |k| if k == Metadata::Dir { "/" } else { "" };
+    let slash = |s: Stat| if s == Stat::Dir { "/" } else { "" };
     match c {
-        Change::Added { path, kind } => format!("+ {path}{}", slash(kind)),
-        Change::Removed { path, kind } => format!("- {path}{}", slash(kind)),
+        Change::Added { path, stat } => format!("+ {path}{}", slash(stat)),
+        Change::Removed { path, stat } => format!("- {path}{}", slash(stat)),
         Change::Modified { path, .. } => format!("M {path}"),
-        Change::Respelled { old, new, kind } => {
-            format!("R {old}{} -> {new}{}", slash(kind), slash(kind))
+        Change::Respelled { old, new, stat } => {
+            format!("R {old}{} -> {new}{}", slash(stat), slash(stat))
         }
     }
 }

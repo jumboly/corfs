@@ -342,7 +342,7 @@ mod tests {
 
         // One flipped byte in a file's data: the first problem, named by path.
         let a = Archive::open(&p).unwrap();
-        let Some(corfs::Found::File { extent, .. }) = a.lookup("d/f07").unwrap() else {
+        let Some(corfs::Stat::File(extent)) = a.stat("d/f07").unwrap() else {
             panic!("file")
         };
         drop(a);

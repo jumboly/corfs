@@ -3,7 +3,7 @@
 //! Every number is printed as `key=value` lines so the shell transcript is the record.
 
 use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
-use corfs::{Archive, ArchiveWriter, Dedup, Entry, Metadata, WriteOptions};
+use corfs::{Archive, ArchiveWriter, Dedup, Entry, Stat, WriteOptions};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -501,10 +501,7 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                 );
                 let t = Instant::now();
                 for &i in &seq {
-                    assert!(matches!(
-                        a.metadata(&paths[i]).unwrap(),
-                        Some(Metadata::File { .. })
-                    ));
+                    assert!(matches!(a.stat(&paths[i]).unwrap(), Some(Stat::File(_))));
                 }
                 report_rate(
                     &format!("lookup corfs metadata file round{round}"),
@@ -514,7 +511,7 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                 );
                 let t = Instant::now();
                 for p in &dirs {
-                    assert_eq!(a.metadata(p).unwrap(), Some(Metadata::Dir));
+                    assert_eq!(a.stat(p).unwrap(), Some(Stat::Dir));
                 }
                 report_rate(
                     &format!("lookup corfs metadata dir round{round}"),
@@ -921,7 +918,7 @@ fn b_query(path: &Path, lookups: usize) {
         );
         let t = Instant::now();
         for p in &parents {
-            assert_eq!(a.metadata(p).unwrap(), Some(Metadata::Dir));
+            assert_eq!(a.stat(p).unwrap(), Some(Stat::Dir));
         }
         report_rate(
             &format!("b-metadata dir threads=1 round{round}"),
@@ -1037,7 +1034,7 @@ impl RangeSource for CountingFile {
 
 /// Requests and bytes for `open`, then for each operation on a freshly opened (cold
 /// cache, default options) `RemoteArchive`. Ops: `get:<path>`, `read_dir:<dir>`,
-/// `metadata:<path>`.
+/// `stat:<path>`.
 fn b_remote(path: &Path, ops: &[&str]) {
     use std::sync::atomic::Ordering::Relaxed;
     let reqs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1073,12 +1070,12 @@ fn b_remote(path: &Path, ops: &[&str]) {
         let t = Instant::now();
         let what = match kind {
             "get" => format!("len={:?}", r.get(arg).unwrap().map(|v| v.len())),
-            "metadata" => format!("{:?}", r.metadata(arg).unwrap()),
+            "stat" => format!("{:?}", r.stat(arg).unwrap()),
             "read_dir" => {
                 let v = r.read_dir(arg).unwrap();
                 format!("entries={} first={:?}", v.len(), v.first().map(|e| &e.name))
             }
-            _ => panic!("op: get|metadata|read_dir"),
+            _ => panic!("op: get|stat|read_dir"),
         };
         let d = t.elapsed();
         let (n, b) = take();
@@ -1086,7 +1083,7 @@ fn b_remote(path: &Path, ops: &[&str]) {
         let t = Instant::now();
         match kind {
             "get" => drop(r.get(arg).unwrap()),
-            "metadata" => drop(r.metadata(arg).unwrap()),
+            "stat" => drop(r.stat(arg).unwrap()),
             _ => drop(r.read_dir(arg).unwrap()),
         }
         let d2 = t.elapsed();

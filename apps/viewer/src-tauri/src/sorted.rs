@@ -16,7 +16,6 @@ use crate::listing::{Item, Kind, check_path, ensure_dir};
 use crate::natural;
 use crate::preview::extension;
 use crate::source::Source;
-use corfs::ListKinds;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
@@ -93,7 +92,7 @@ pub fn load(a: &Source, dir: &str, limit: usize) -> AppResult<Option<Vec<Item>>>
     check_path(dir)?;
     ensure_dir(a, dir)?;
     let mut out = Vec::new();
-    let flow = a.for_each_dir_entry_by_kind(dir, ListKinds::All, None, |name, m| {
+    let flow = a.list(dir, None, None, |name, m| {
         if out.len() == limit {
             return ControlFlow::Break(());
         }

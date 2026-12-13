@@ -12,9 +12,9 @@ pub mod remote;
 mod tree;
 mod writer;
 
-pub use corfs_core::{Error as FormatError, Extent, Header};
+pub use corfs_core::{Error as FormatError, Extent, Header, Kind};
 pub use extract::{extract, extract_dir, extract_dir_with_progress};
-pub use index::{DirEntry, Found, ListKinds, Metadata};
+pub use index::{DirEntry, Stat};
 pub use progress::Progress;
 pub use reader::{Archive, Entries, Entry, File};
 pub use writer::{ArchiveWriter, Dedup, Stats, WriteOptions, pack_dir, pack_dir_with_progress};

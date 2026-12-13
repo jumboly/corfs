@@ -136,7 +136,7 @@ pub fn scan(
     mut tick: impl FnMut(u64, &str) -> ControlFlow<()>,
 ) -> AppResult<ScanEnd> {
     listing::check_path(scope)?;
-    listing::dir_check(a.metadata(scope)?, scope)?;
+    listing::dir_check(a.stat(scope)?, scope)?;
     let mut entries = a.entries_in(scope)?;
     let mut buf = Vec::new();
     let mut end = ScanEnd {

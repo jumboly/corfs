@@ -12,8 +12,8 @@ mod http;
 pub use http::HttpSource;
 
 use crate::index::{self, Index};
-use crate::{DirEntry, Error, Found, ListKinds, Metadata, Result};
-use corfs_core::{Extent, Header, MAX_BLOCK_LEN, Table, crc32c};
+use crate::{DirEntry, Error, Result, Stat};
+use corfs_core::{Extent, Header, Kind, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
@@ -246,49 +246,37 @@ impl RemoteArchive {
         Ok(out)
     }
 
-    /// `""` is the root directory. A file costs at most one block fetch (shared with a
-    /// following `get`/`open_file`), a directory at most two.
-    pub fn metadata(&self, path: &str) -> Result<Option<Metadata>> {
-        index::metadata(self, path)
+    /// As [`Archive::stat`](crate::Archive::stat). A file costs at most one block
+    /// fetch (shared with a following `get`/`open_file`), a directory at most two.
+    pub fn stat(&self, path: &str) -> Result<Option<Stat>> {
+        index::stat(self, path)
     }
 
-    /// As [`Archive::lookup`](crate::Archive::lookup). A file in a case-sensitive
-    /// archive costs at most one block fetch, as [`get`](Self::get) (and shares it with a
-    /// following `get`); in a case-insensitive archive each ancestor directory adds a
-    /// lookup of its own, so up to one block fetch per path component (fewer when blocks
-    /// are shared or cached).
-    pub fn lookup(&self, path: &str) -> Result<Option<Found>> {
-        index::lookup(self, path)
+    /// As [`Archive::stored_path`](crate::Archive::stored_path). A file in a
+    /// case-sensitive archive costs at most one block fetch, as [`get`](Self::get) (and
+    /// shares it with a following `get`); in a case-insensitive archive each ancestor
+    /// directory adds a lookup of its own, so up to one block fetch per path component
+    /// (fewer when blocks are shared or cached).
+    pub fn stored_path(&self, path: &str) -> Result<Option<String>> {
+        index::stored_path(self, path)
     }
 
-    /// Immediate children of `dir`: its files, then its subdirectories, each group in
-    /// key order (spec §6.2; not a mixed name order, and in a case-insensitive archive
-    /// `ab` comes before `a`). Names are as spelled in the archive.
-    /// A missing directory lists nothing. Fetches only the blocks holding the listing.
+    /// As [`Archive::read_dir`](crate::Archive::read_dir). Fetches only the blocks
+    /// holding the listing.
     pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
         index::read_dir(self, dir)
     }
 
-    /// As [`Archive::for_each_dir_entry`](crate::Archive::for_each_dir_entry).
-    pub fn for_each_dir_entry<B>(
+    /// As [`Archive::list`](crate::Archive::list): fetches only the blocks holding the
+    /// range of the kinds asked for.
+    pub fn list<B>(
         &self,
         dir: &str,
-        after: Option<(&str, Metadata)>,
-        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
+        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>> {
-        index::for_each_dir_entry(self, dir, after, f)
-    }
-
-    /// As [`Archive::for_each_dir_entry_by_kind`](crate::Archive::for_each_dir_entry_by_kind):
-    /// fetches only the blocks holding the range of the kinds asked for.
-    pub fn for_each_dir_entry_by_kind<B>(
-        &self,
-        dir: &str,
-        kinds: ListKinds,
-        after: Option<(&str, Metadata)>,
-        f: impl FnMut(&str, Metadata) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>> {
-        index::for_each_dir_entry_by_kind(self, dir, kinds, after, f)
+        index::list(self, dir, kinds, after, f)
     }
 
     pub fn open_file(&self, path: &str) -> Result<Option<RemoteFile>> {

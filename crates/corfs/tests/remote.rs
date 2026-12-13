@@ -1,7 +1,7 @@
 //! `RemoteArchive` against an in-memory `RangeSource` with a request log and fault hooks.
 
 use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
-use corfs::{Archive, ArchiveWriter, Error, Metadata, Result, WriteOptions};
+use corfs::{Archive, ArchiveWriter, Error, Result, Stat, WriteOptions};
 use corfs_core::{Header, Kind, Table, decode_key, entry_key};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -206,7 +206,7 @@ fn agrees_with_local_archive() {
     assert_eq!(a.block_count(), f.blocks.len());
     for (p, d) in &f.model {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
-        assert_eq!(a.metadata(p).unwrap(), f.local.metadata(p).unwrap(), "{p}");
+        assert_eq!(a.stat(p).unwrap(), f.local.stat(p).unwrap(), "{p}");
         let mut file = a.open_file(p).unwrap().unwrap();
         assert_eq!(file.len(), d.len() as u64);
         let mut got = Vec::new();
@@ -214,7 +214,7 @@ fn agrees_with_local_archive() {
         assert_eq!(&got, d, "{p}");
     }
     for d in f.dirs() {
-        assert_eq!(a.metadata(&d).unwrap(), Some(Metadata::Dir), "{d}");
+        assert_eq!(a.stat(&d).unwrap(), Some(Stat::Dir), "{d}");
         assert_eq!(
             a.read_dir(&d).unwrap(),
             f.local.read_dir(&d).unwrap(),
@@ -226,7 +226,7 @@ fn agrees_with_local_archive() {
             a.get(p).unwrap().is_some(),
             f.local.get(p).unwrap().is_some()
         );
-        assert_eq!(a.metadata(p).unwrap(), f.local.metadata(p).unwrap(), "{p}");
+        assert_eq!(a.stat(p).unwrap(), f.local.stat(p).unwrap(), "{p}");
         if !p.is_empty() {
             assert_eq!(a.read_dir(p).unwrap(), f.local.read_dir(p).unwrap(), "{p}");
         }
@@ -300,10 +300,10 @@ fn request_counts() {
     let fresh = open(&src);
     src.take_log();
     for d in ["a", "a/b", "c", "日本"] {
-        assert_eq!(fresh.metadata(d).unwrap(), Some(Metadata::Dir));
+        assert_eq!(fresh.stat(d).unwrap(), Some(Stat::Dir));
         assert!(
             src.take_log().len() <= 2,
-            "metadata of a directory: at most two blocks"
+            "stat of a directory: at most two blocks"
         );
     }
 
@@ -311,14 +311,10 @@ fn request_counts() {
     let fresh = open(&src);
     src.take_log();
     assert!(matches!(
-        fresh.metadata(file).unwrap(),
-        Some(Metadata::File { .. })
+        fresh.stat(file).unwrap().map(kl),
+        Some((Kind::File, _))
     ));
-    assert_eq!(
-        src.take_log().len(),
-        1,
-        "metadata of a cold file: one block"
-    );
+    assert_eq!(src.take_log().len(), 1, "stat of a cold file: one block");
     fresh.get(file).unwrap().unwrap();
     assert_eq!(src.take_log().len(), 1, "then the read: data only");
 
@@ -335,14 +331,14 @@ fn request_counts() {
 }
 
 /// Looks up block `b`'s first key, which touches just that block (no data request):
-/// `metadata` for a directory entry, `open_file` for a file. Returns its fetch count.
+/// `stat` for a directory entry, `open_file` for a file. Returns its fetch count.
 fn touch_with(a: &RemoteArchive, src: &Src, f: &Fixture, b: usize) -> usize {
     src.take_log();
     let d = decode_key(&f.blocks[b].0, false, b"").unwrap();
     let kind = d.kind;
     let path = String::from_utf8([d.parent, d.name.as_bytes()].concat()).unwrap();
     match kind {
-        Kind::Dir => assert_eq!(a.metadata(&path).unwrap(), Some(Metadata::Dir)),
+        Kind::Dir => assert_eq!(a.stat(&path).unwrap(), Some(Stat::Dir)),
         Kind::File => assert!(a.open_file(&path).unwrap().is_some()),
     }
     f.block_requests(&src.take_log(), b)
@@ -620,9 +616,9 @@ fn stress_tiny_cache_with_random_failures() {
                             }
                             Err(_) => tally(false),
                         },
-                        1 => match a.metadata(p) {
+                        1 => match a.stat(p) {
                             Ok(m) => {
-                                assert_eq!(m, f.local.metadata(p).unwrap(), "{p}");
+                                assert_eq!(m, f.local.stat(p).unwrap(), "{p}");
                                 tally(true);
                             }
                             Err(_) => tally(false),
@@ -717,7 +713,7 @@ fn read_dir_fetches_only_the_listing() {
     );
     // Paging with `after` continues from the given entry.
     let mut names = Vec::new();
-    let flow = a.for_each_dir_entry("p", Some(("s149", Metadata::Dir)), |n, _| {
+    let flow = a.list("p", None, Some(("s149", Kind::Dir)), |n, _| {
         names.push(n.to_owned());
         if names.len() == 2 {
             std::ops::ControlFlow::Break(())
@@ -729,8 +725,8 @@ fn read_dir_fetches_only_the_listing() {
     assert_eq!(names, ["s150", "s151"]);
     // After a file, the rest of the files come first, then every directory.
     let mut n = 0;
-    let flow = a.for_each_dir_entry("p", Some(("top", Metadata::File { len: 0 })), |_, m| {
-        assert_eq!(m, Metadata::Dir);
+    let flow = a.list("p", None, Some(("top", Kind::File)), |_, m| {
+        assert_eq!(m, Stat::Dir);
         n += 1;
         std::ops::ControlFlow::<()>::Continue(())
     });
@@ -1055,7 +1051,7 @@ fn counted_archive(tmp: &tempfile::TempDir) -> (Vec<u8>, BTreeMap<String, corfs:
 /// Looks every path up once, so that the following requests are data only.
 fn warm(a: &RemoteArchive, src: &Src, m: &Model) {
     for p in m.keys() {
-        a.metadata(p).unwrap();
+        a.stat(p).unwrap();
     }
     src.take_log();
 }
@@ -1131,7 +1127,7 @@ fn get_many_request_counts() {
     let fresh = open_gap(&src, 1000);
     src.take_log();
     for p in five {
-        fresh.metadata(p).unwrap();
+        fresh.stat(p).unwrap();
     }
     assert_eq!(
         src.take_log(),
@@ -1396,4 +1392,9 @@ fn scenario_tiles() {
     assert_eq!(c[2].data_reqs, 1);
     let first = runs[0].0;
     assert_eq!(c[2].data_bytes, runs.last().unwrap().1 - first);
+}
+
+/// Kind and length, the part of a `Stat` a model of the tree knows.
+fn kl(s: Stat) -> (Kind, u64) {
+    (s.kind(), s.len())
 }
