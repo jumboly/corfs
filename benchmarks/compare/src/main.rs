@@ -1174,14 +1174,15 @@ fn corfs_size(file: &Path) -> (u64, String) {
             stored += extent.length;
         }
     }
-    let h = a.header();
+    // A single archive (opened mapped above), which always has these.
+    let h = a.header().unwrap();
     (
         stored,
         format!(
             " index_bytes={} root_bytes={} blocks={}",
-            a.index_bytes(),
+            a.index_bytes().unwrap(),
             h.root.length,
-            a.block_count()
+            a.block_count().unwrap()
         ),
     )
 }
