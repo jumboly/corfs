@@ -262,6 +262,11 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
         },
     );
     assert_eq!(after, ["ROADS.SHP"]);
+    // An empty name: an error, not "nothing after it" (`fold(c) FE > FE` never holds).
+    let r = local.list("MAP/OSAKA", None, Some(("", Kind::File)), |_, _| {
+        ControlFlow::<()>::Continue(())
+    });
+    assert!(r.is_err(), "{r:?}");
 }
 
 #[test]

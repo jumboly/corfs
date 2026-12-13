@@ -818,6 +818,8 @@ impl Collection {
         if !dir.is_empty() {
             validate_path(dir.as_bytes())?;
         }
+        // Before any archive is opened, as for an invalid `dir`.
+        crate::index::check_after(after)?;
         let ci = self.ci;
         let k = compared(dir, ci);
         let made: &[(Vec<u8>, String)] = self

@@ -79,7 +79,8 @@ int main(void) {
 - **スレッド**: `corfs_archive` と `corfs_file` は複数スレッドから同時に使える（`read_at` は共有の位置を持たない）。`corfs_dir` は同時には 1 スレッド。
   `*_close` だけは他の使用と重ねない。
 - **一覧**: 反復ハンドル（`corfs_dir_open` → `corfs_dir_next` → `corfs_dir_close`）。内部では 1,024 件ずつ取り出して続きから再開するので、
-  巨大なディレクトリでもメモリは一定。`after` で途中から始められる。存在しない（またはファイルである）ディレクトリは `CORFS_NOT_FOUND`。
+  巨大なディレクトリでもメモリは一定。`after` で途中から始められる（空の `after` は最初の `corfs_dir_next` が `CORFS_INVALID_ARGUMENT`）。
+  存在しない（またはファイルである、パスとして不正な）ディレクトリは `CORFS_NOT_FOUND`（`spec/format.md` 6.5。空の一覧にはしない）。
 - **ローカルのアーカイブの開き方は 2 つ**で、どちらで開くかを関数の名前で選ぶ（ライブラリは置き場所を判定しない）。
   - `corfs_archive_open_mapped`: mmap。ローカルディスク向けで最も速く、`corfs_file_data` でゼロコピー参照できる。
     開いている間にファイルを変更・切り詰めしないこと（切り詰めは SIGBUS になりうる）。

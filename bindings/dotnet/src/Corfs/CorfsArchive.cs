@@ -333,6 +333,7 @@ namespace Corfs
         /// <param name="afterKind">The kind of the entry to resume after.</param>
         /// <param name="afterName">The <see cref="CorfsEntry.Name"/> of the entry to resume after.</param>
         /// <exception cref="DirectoryNotFoundException">(On enumeration) <paramref name="directory"/> is not a directory.</exception>
+        /// <exception cref="ArgumentException">(On enumeration) <paramref name="afterName"/> is empty.</exception>
         public IEnumerable<CorfsEntry> EnumerateEntries(string directory, CorfsListKinds kinds, CorfsEntryKind afterKind, string afterName)
         {
             if (afterKind != CorfsEntryKind.File && afterKind != CorfsEntryKind.Directory)

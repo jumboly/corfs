@@ -197,6 +197,29 @@ fn not_found_and_bad_arguments() {
     assert_eq!(file(a, "").err(), Some(CORFS_NOT_FOUND));
     assert_eq!(list(a, "a.txt", CORFS_LIST_ALL, None), Err(CORFS_NOT_FOUND));
     assert_eq!(list(a, "nope", CORFS_LIST_ALL, None), Err(CORFS_NOT_FOUND));
+    assert_eq!(
+        list(a, "dir//x", CORFS_LIST_ALL, None),
+        Err(CORFS_NOT_FOUND)
+    );
+    // Resuming after an empty name: the first `corfs_dir_next` says so.
+    let mut it = null_mut();
+    let st = unsafe {
+        corfs_dir_open(
+            a,
+            s("").0,
+            0,
+            CORFS_LIST_ALL,
+            s("").0,
+            0,
+            CORFS_KIND_FILE,
+            &mut it,
+        )
+    };
+    assert_eq!(st, CORFS_OK);
+    let mut kind = -1;
+    let st = unsafe { corfs_dir_next(it, &mut kind, null_mut(), null_mut(), null_mut()) };
+    assert_eq!(st, CORFS_INVALID_ARGUMENT);
+    unsafe { corfs_dir_close(it) };
 
     // Not UTF-8.
     let bad = [b'a', 0xFF];

@@ -355,8 +355,15 @@ impl Archive {
     /// Immediate children of `dir`: its files, then its subdirectories, each group in
     /// key order (spec §6.2; not a mixed name order, and in a case-insensitive archive
     /// `ab` comes before `a`). Names are as spelled in the archive.
-    /// A missing directory lists nothing. Remote: fetches only the blocks holding the
-    /// listing.
+    /// Remote: fetches only the blocks holding the listing.
+    ///
+    /// A building block that leaves the existence check to the caller (spec §6.5): a
+    /// path that is not a directory (a file, or nothing) lists nothing, with no error,
+    /// so that listing a directory known to exist costs no extra lookup. Use
+    /// [`stat`](Self::stat) to tell an empty directory from a missing one; an API that
+    /// lists a path its user gave should then fail for a missing directory, as the
+    /// spec asks (an empty answer would hide a mistyped path). An invalid `dir`
+    /// (neither `""` nor a valid path) is an error.
     pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
         with_index!(self, ix => index::read_dir(ix, dir), c => c.read_dir(dir))
     }
@@ -372,7 +379,10 @@ impl Archive {
     /// With `after` (a name and kind from an earlier listing) the listing continues
     /// right after that entry, so a long directory can be paged. `after` means what it
     /// means in the combined order, so after a directory no file follows and after a
-    /// file every directory does.
+    /// file every directory does. The entry need not exist any more (the name is a
+    /// position, and need not even be a valid name), but an empty name is an error.
+    ///
+    /// As [`read_dir`](Self::read_dir), a path that is not a directory lists nothing.
     pub fn list<B>(
         &self,
         dir: &str,

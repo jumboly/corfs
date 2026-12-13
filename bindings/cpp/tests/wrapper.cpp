@@ -262,6 +262,9 @@ static void listings(const corfs::archive &a) {
     CHECK(rest == (std::vector<std::string>{"big", "dir", "emptydir", JA}));
     rest = names(a.list("", corfs::list_kinds::all, corfs::entry_kind::dir, "dir"));
     CHECK(rest == (std::vector<std::string>{"emptydir", JA}));
+    // The name to resume after must not be empty; checked when iteration starts.
+    CHECK_THROWS(CORFS_INVALID_ARGUMENT,
+                 (void)names(a.list("", corfs::list_kinds::all, corfs::entry_kind::file, "")));
 
     // Entries own their names: collecting them through the iterators is safe.
     corfs::listing l = a.list("dir");

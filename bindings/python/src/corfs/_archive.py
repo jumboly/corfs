@@ -295,6 +295,14 @@ def _check_after(after: Entry | tuple[str, Kind] | None) -> tuple[bytes, int] | 
     if after is None:
         return None
     name, kind = after[0], after[1]
+    if not isinstance(name, str):
+        raise TypeError(f"after: name must be str, not {type(name).__name__}")
+    # Not empty (spec/format.md section 6.5): "" would be before every name in a
+    # case-sensitive archive and after every name in a case-insensitive one. Any other
+    # string is a position, a name or not. A lone surrogate raises UnicodeEncodeError,
+    # a ValueError.
+    if not name:
+        raise ValueError("after: the name to resume after is empty")
     return name.encode("utf-8"), _KIND_BYTE[Kind(kind)]
 
 
@@ -638,8 +646,11 @@ class Archive:
         Memory does not grow with the size of the directory. ``kinds`` selects files or
         directories (and then only that part of the index is read). ``after`` resumes
         after an entry (``(name, kind)``) of an earlier listing of the same directory;
-        it need not exist any more. Raises :class:`NotFoundError` if ``dir`` is not a
-        directory (when iteration starts).
+        it need not exist any more (the name is a position), but an empty name raises
+        :class:`ValueError`. Raises :class:`NotFoundError` if ``dir`` is not a
+        directory (a file or nothing: when iteration starts; a path that is not valid:
+        at once). A missing directory is an error rather than an empty listing so
+        that a mistyped path is noticed (``spec/format.md`` section 6.5).
         """
         b = self._live()
         d = F.encode_path(dir)

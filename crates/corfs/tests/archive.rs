@@ -285,6 +285,17 @@ fn round_trip() {
     }
     assert!(a.read_dir("nope").unwrap().is_empty());
     assert!(a.read_dir("a").unwrap().is_empty()); // a file, not a directory
+    // The name to resume after must not be empty (spec §6.5); `""` would otherwise mean
+    // "before every name" here and "after every name" in a case-insensitive archive.
+    for k in [Kind::File, Kind::Dir] {
+        let r = a.list("", None, Some(("", k)), |_, _| {
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        assert!(
+            matches!(r, Err(Error::Format(corfs::FormatError::InvalidPath(_)))),
+            "{r:?}"
+        );
+    }
 
     // Read + Seek on the large file.
     let big = &model["big.bin"];

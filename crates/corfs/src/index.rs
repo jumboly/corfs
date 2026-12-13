@@ -220,6 +220,7 @@ pub(crate) fn list<B>(
     if !dir.is_empty() {
         validate_path(dir.as_bytes())?;
     }
+    check_after(after)?;
     let ci = ci(ix);
     let root = ix.root()?;
     for kind in [Kind::File, Kind::Dir] {
@@ -265,6 +266,17 @@ pub(crate) fn list<B>(
         }
     }
     Ok(ControlFlow::Continue(()))
+}
+
+/// The name to resume after must not be empty (spec §6.5): `""` would be before every
+/// name in a case-sensitive archive and after every name in a case-insensitive one
+/// (`fold(c) FE` vs `FE`). Any other string is a position, a name or not (a seek by
+/// prefix resumes after strings that are not names).
+pub(crate) fn check_after(after: Option<(&str, Kind)>) -> Result<()> {
+    if after.is_some_and(|(name, _)| name.is_empty()) {
+        return Err(corfs_core::Error::InvalidPath("empty name to resume after").into());
+    }
+    Ok(())
 }
 
 pub(crate) fn read_dir(ix: &impl Index, dir: &str) -> Result<Vec<DirEntry>> {

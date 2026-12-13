@@ -412,7 +412,8 @@ public:
     }
 
     /* Resumes a listing right after the entry (`after_kind`, `after_name`) that an
-     * earlier listing of the same directory returned; it need not still exist. */
+     * earlier listing of the same directory returned; it need not still exist. An
+     * empty `after_name` throws CORFS_INVALID_ARGUMENT when iteration starts. */
     [[nodiscard]] listing list(std::string_view dir, list_kinds kinds,
                                entry_kind after_kind, std::string_view after_name) const {
         return open_listing(dir, kinds, after_name, static_cast<std::int32_t>(after_kind));

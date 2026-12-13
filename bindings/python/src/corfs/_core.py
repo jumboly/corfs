@@ -308,7 +308,7 @@ def children(
 ) -> Iterator[tuple[int, bytes, int]]:
     """``(kind byte, stored name, size)`` of the children of directory ``d``: files, then
     directories, each in key order; with ``after = (name, kind byte)``, only those
-    after that item in this order (``spec/collection.md`` section 7.3)."""
+    after that item in this order (``spec/format.md`` section 6.5)."""
     base = F.dir_prefix(d, core.ci)
     for kind, wanted in ((F.KIND_FILE, files), (F.KIND_DIR, dirs)):
         if not wanted:

@@ -89,11 +89,19 @@ def check_archive(a: corfs.Archive, t: Tree, ci: bool, seed: int) -> None:
         want = expected_children(t, d, ci)
         ghost = ("\U0010ffff-not-there", Kind.FILE)
         assert list(a.list(d, after=ghost)) == [e for e in want if e.kind == Kind.DIR]
-        # By spec/collection.md 7.3 nothing sorts after "" when case is ignored
-        # (`fold(c) FE > FE` never holds), and everything does otherwise.
-        files_after_empty = [] if ci else [e for e in want if e.kind == Kind.FILE]
-        dirs = [e for e in want if e.kind == Kind.DIR]
-        assert list(a.list(d, after=("", Kind.FILE))) == files_after_empty + dirs
+        # The name to resume after must not be empty (spec/format.md 6.5); "" would
+        # mean "everything" here and "nothing" when case is ignored. Other strings are
+        # positions, names or not.
+        for kind in (Kind.FILE, Kind.DIR):
+            with pytest.raises(ValueError):
+                a.list(d, after=("", kind))
+        with pytest.raises(ValueError):
+            a.list(d, after=("\udc80", Kind.FILE))
+        if not ci:
+            files = [e for e in want if e.kind == Kind.FILE]
+            assert list(a.list(d, kinds=ListKinds.FILES, after=(".", Kind.FILE))) == [
+                e for e in files if e.name.encode() > b"."
+            ]
 
     # Things that are not there.
     for p in ["nope", "d0/nope", "top.txt/x", "d0/" + "x" * 300]:

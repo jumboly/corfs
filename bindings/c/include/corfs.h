@@ -238,9 +238,12 @@ corfs_status corfs_file_data(const corfs_file *file, const uint8_t **data, size_
  * reads only that part of the index.
  * Resuming: with after_kind = CORFS_KIND_FILE or CORFS_KIND_DIR, the listing starts
  * right after the entry `after` of that kind, as returned by an earlier listing of
- * the same directory (the entry need not still be known to exist). With
+ * the same directory (the entry need not still be known to exist). An empty `after`
+ * makes the first corfs_dir_next fail with CORFS_INVALID_ARGUMENT. With
  * CORFS_KIND_NONE, `after` is ignored and may be NULL.
- * CORFS_NOT_FOUND if `dir` is not a directory. */
+ * CORFS_NOT_FOUND if `dir` is not a directory: a file, nothing, or not a valid path
+ * (spec/format.md 6.5: a listing of a missing directory fails rather than being empty,
+ * so that a mistyped path is noticed). */
 corfs_status corfs_dir_open(const corfs_archive *archive, const char *dir, size_t dir_len,
                             int32_t kinds, const char *after, size_t after_len,
                             int32_t after_kind, corfs_dir **out);

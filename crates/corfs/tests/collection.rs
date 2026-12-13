@@ -305,7 +305,7 @@ fn same(want: &Archive, got: &Archive, paths: &[String], dirs: &[String], what: 
             );
             // After each entry, and after names that are not there (in both kinds).
             let mut afters: Vec<(String, Kind)> = full.iter().map(|e| (e.0.clone(), e.1)).collect();
-            for n in ["", "a", "A", "m", "zz", "\u{65e5}"] {
+            for n in ["a", "A", "m", "zz", "\u{65e5}"] {
                 afters.push((n.into(), Kind::File));
                 afters.push((n.into(), Kind::Dir));
             }
@@ -508,6 +508,14 @@ fn rules_at_their_boundaries() {
         assert_eq!(names(&a, "readme.txt"), Vec::<String>::new());
         assert_eq!(names(&a, "nowhere"), Vec::<String>::new());
         assert!(a.read_dir("a//b").is_err());
+        // Resuming after an empty name (spec/format.md §6.5).
+        let r = a.list("", None, Some(("", Kind::Dir)), |_, _| {
+            ControlFlow::<()>::Continue(())
+        });
+        assert!(
+            matches!(r, Err(Error::Format(FormatError::InvalidPath(_)))),
+            "{r:?}"
+        );
         // Paths no archive can hold are simply not there.
         for p in ["/readme.txt", "map//kinki", "map/", "map/./kinki"] {
             assert_eq!(a.stat(p).unwrap(), None, "{p}");

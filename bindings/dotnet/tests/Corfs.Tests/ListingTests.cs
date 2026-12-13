@@ -67,6 +67,9 @@ namespace Corfs.Tests
             // The entry need not exist.
             Assert.Equal(new[] { "empty.bin" },
                 Names(_archive.EnumerateEntries("", CorfsListKinds.Files, CorfsEntryKind.File, "b")));
+            // But its name must not be empty (checked when enumeration starts).
+            Assert.Throws<ArgumentException>(
+                () => _archive.EnumerateEntries("", CorfsListKinds.All, CorfsEntryKind.File, "").ToList());
             // Paging through a big directory across a batch boundary.
             var paged = new List<string>();
             CorfsEntry? last = null;
