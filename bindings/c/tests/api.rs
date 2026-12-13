@@ -801,8 +801,9 @@ mod remote {
     }
 }
 
-/// A file's zero-copy bytes stay valid after the collection closes its archive (it keeps
-/// 128 open by default; using 129 others closes the first).
+/// A file's zero-copy bytes stay valid after the collection closes its archive: with
+/// more distinct archives than the 128 kept open by default, using 129 others closes
+/// the first.
 #[test]
 fn file_data_outlives_a_closed_archive() {
     use corfs::collection::{DEFAULT_MAX_OPEN_ARCHIVES, Manifest, Row};

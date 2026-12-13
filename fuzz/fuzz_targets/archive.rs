@@ -23,6 +23,7 @@ fuzz_target!(|data: &[u8]| {
         // Bit 2 makes open fetch only the header first, so the root always takes the
         // second request (the path a small collection prefix takes for larger roots).
         open_prefix_bytes: if mode & 4 != 0 { 64 } else { 64 << 10 },
+        ..RemoteOptions::default()
     };
     let Ok(ar) = Archive::open_remote(MemSource(bytes), opts) else {
         return;

@@ -1,4 +1,4 @@
-use crate::collection::Collection;
+use crate::collection::{Collection, DEFAULT_MAX_OPEN_ARCHIVES};
 use crate::index::{self, Index, enter_spelled};
 use crate::progress::{CHUNK, Progress, Reporter};
 use crate::remote::{BlockCache, FileSource, RangeSource, Remote, RemoteOptions};
@@ -132,14 +132,31 @@ impl Archive {
     /// does. Reads and checks the manifest (spec/collection.md §3); the archives are
     /// opened on first use. References are relative to the manifest's directory.
     pub fn open_collection_mapped(manifest: &Path) -> Result<Archive> {
-        Ok(Self::from_collection(Collection::open_mapped(manifest)?))
+        Self::open_collection_mapped_with(manifest, DEFAULT_MAX_OPEN_ARCHIVES)
+    }
+
+    /// As [`open_collection_mapped`](Self::open_collection_mapped), keeping at most
+    /// `max_open_archives` archives open (see [`RemoteOptions::max_open_archives`]).
+    pub fn open_collection_mapped_with(
+        manifest: &Path,
+        max_open_archives: usize,
+    ) -> Result<Archive> {
+        let c = Collection::open_mapped(manifest, max_open_archives)?;
+        Ok(Self::from_collection(c))
     }
 
     /// As [`open_collection_mapped`](Self::open_collection_mapped), but reads each
     /// archive with positioned reads as [`open_unmapped`](Self::open_unmapped) does,
     /// with [`RemoteOptions::for_collection`] (one block cache for all of them).
     pub fn open_collection_unmapped(manifest: &Path) -> Result<Archive> {
-        let c = Collection::open_unmapped(manifest, RemoteOptions::for_collection())?;
+        Self::open_collection_unmapped_with(manifest, RemoteOptions::for_collection())
+    }
+
+    /// As [`open_collection_unmapped`](Self::open_collection_unmapped), with `opts`
+    /// for every archive (including how many stay open,
+    /// [`RemoteOptions::max_open_archives`]).
+    pub fn open_collection_unmapped_with(manifest: &Path, opts: RemoteOptions) -> Result<Archive> {
+        let c = Collection::open_unmapped(manifest, opts)?;
         Ok(Self::from_collection(c))
     }
 
@@ -148,9 +165,11 @@ impl Archive {
     /// reference as the manifest writes it (relative to the manifest's location, which
     /// `open` resolves: see spec/collection.md §4 and
     /// [`collection::resolve_url`](crate::collection::resolve_url)). `open` is called
-    /// once per archive, on its first use. `opts` applies to every archive, and
-    /// `block_cache_bytes` bounds their cached index blocks together;
-    /// [`RemoteOptions::for_collection`] is a suitable default.
+    /// once per archive, on its first use (again after it was closed, with more
+    /// archives than `max_open_archives`). `opts` applies to every archive,
+    /// `block_cache_bytes` bounds their cached index blocks together, and
+    /// `max_open_archives` how many stay open; [`RemoteOptions::for_collection`] is a
+    /// suitable default.
     pub fn open_collection_remote<S, F>(
         manifest: &[u8],
         open: F,
@@ -194,9 +213,10 @@ impl Archive {
     }
 
     /// Whether file bytes are read from memory mappings: [`File::as_bytes`] then gives
-    /// them without copying, and [`get`](Self::get) of a single archive borrows them (a
-    /// collection's `get` copies them). True for an archive or a collection opened by
-    /// `open_mapped` / `open_collection_mapped`.
+    /// them without copying. True for an archive or a collection opened by
+    /// `open_mapped` / `open_collection_mapped`. Whether [`get`](Self::get) lends them
+    /// too is [`get_borrows`](Self::get_borrows) (not for a collection that closes
+    /// archives).
     pub fn is_mapped(&self) -> bool {
         match &self.backend {
             Backend::Local(_) => true,
@@ -223,21 +243,18 @@ impl Archive {
         }
     }
 
-    /// For a collection: how many of its archives it keeps open (default
-    /// [`DEFAULT_MAX_OPEN_ARCHIVES`](crate::collection::DEFAULT_MAX_OPEN_ARCHIVES), at
-    /// least 1). When an archive is to be opened and this many are, the least recently
-    /// used ones are closed first; a closed archive is opened again on its next use and
-    /// checked against its row again (spec/collection.md §5). Takes effect at the next
-    /// opening. The bound is on the archives the collection keeps: an archive in use by
-    /// a lookup, or held by a [`File`], stays open until that ends, and so may be open
-    /// beyond it. Returns `false`, and does nothing, for a single archive.
-    pub fn set_max_open_archives(&self, n: usize) -> bool {
+    /// Whether [`get`](Self::get) and [`get_many`](Self::get_many) lend the bytes of a
+    /// memory mapping instead of copying them: a single archive opened by
+    /// [`open_mapped`](Self::open_mapped), or a collection opened mapped whose archives
+    /// are all kept open (no more distinct archives than
+    /// [`RemoteOptions::max_open_archives`]). A mapped collection with more closes
+    /// archives and so copies in `get`, while [`File::as_bytes`] still lends (see
+    /// [`is_mapped`](Self::is_mapped)). The bytes read are the same either way.
+    pub fn get_borrows(&self) -> bool {
         match &self.backend {
-            Backend::Collection(c) => {
-                c.set_max_open(n);
-                true
-            }
-            _ => false,
+            Backend::Local(_) => true,
+            Backend::Remote(_) => false,
+            Backend::Collection(c) => c.is_mapped() && c.keeps_all_open(),
         }
     }
 
@@ -272,10 +289,12 @@ impl Archive {
 
     /// Whole file contents; `None` if `path` is not a file. Local: a slice of the
     /// mapping, without copying. Remote: one request, CRC-checked against the index
-    /// entry. Collection: owned bytes even when its archives are mapped (a copy), since
-    /// the archive may be closed afterwards ([`set_max_open_archives`](Self::set_max_open_archives));
-    /// for the mapped bytes without a copy, use [`open_file`](Self::open_file) and
-    /// [`File::as_bytes`], which keep the archive open.
+    /// entry. Collection: as its archives are read, except that a collection with more
+    /// archives than it keeps open ([`RemoteOptions::max_open_archives`]) returns
+    /// copies even when mapped, since the archive may be closed afterwards
+    /// ([`get_borrows`](Self::get_borrows) tells); for mapped bytes without a copy
+    /// there, use [`open_file`](Self::open_file) and [`File::as_bytes`], since a
+    /// `File` keeps its archive open.
     pub fn get(&self, path: &str) -> Result<Option<Cow<'_, [u8]>>> {
         match &self.backend {
             Backend::Local(l) => match index::file(&**l, path)? {

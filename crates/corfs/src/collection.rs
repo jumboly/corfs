@@ -21,11 +21,11 @@ use std::convert::Infallible;
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 /// How many archives a collection keeps open by default
-/// ([`Archive::set_max_open_archives`](crate::Archive::set_max_open_archives)).
+/// ([`RemoteOptions::max_open_archives`]).
 ///
 /// Each open archive holds a file descriptor (positioned reads), a memory mapping
 /// (mapped) or its header and root table in memory (remote), so an unbounded number
@@ -416,21 +416,63 @@ enum Opener {
 
 type OpenSource = Box<dyn Fn(&str) -> Result<Box<dyn RangeSource>> + Send + Sync>;
 
-/// One distinct archive of the collection, opened on use and closed when it has been
-/// used least recently of more than the collection keeps open.
+/// One distinct archive of the collection.
 struct Member {
     reference: String,
     size: u64,
     root_crc32c: u32,
-    /// The open archive, if any. A lookup takes the read lock just long enough to clone
-    /// the handle (an `Arc`), so lookups of one archive share the lock, lookups of
-    /// different archives touch different locks, and closing it (taking it out of here)
-    /// never invalidates a handle in use: the archive is freed with the last one.
-    archive: RwLock<Option<Archive>>,
-    /// Held while opening, so that concurrent uses of a closed archive open it once.
+    /// Held while opening, so that concurrent uses of an archive that is not open open
+    /// it once.
     opening: Mutex<()>,
-    /// The collection's clock when the archive was last used, for choosing what to close.
-    used: AtomicU64,
+}
+
+/// Where a collection keeps its open archives, chosen when it is opened by comparing
+/// its number of distinct archives with the limit
+/// ([`RemoteOptions::max_open_archives`]).
+enum Slots {
+    /// No more archives than the limit: each is opened on first use and kept until the
+    /// collection is dropped. A `OnceLock` is never emptied, so lookups may lend the
+    /// archive (and `get` the bytes of a mapping) for as long as the collection lives,
+    /// and a lookup of an open archive takes no lock and writes nothing.
+    Fixed(Vec<OnceLock<Archive>>),
+    /// More archives than the limit: the least recently used are closed.
+    Lru(Lru),
+}
+
+struct Lru {
+    /// Per member: the open archive, if any. A lookup takes the read lock just long
+    /// enough to clone the handle (an `Arc`), so lookups of one archive share the lock,
+    /// lookups of different archives touch different locks, and closing it (taking it
+    /// out of here) never invalidates a handle in use: the archive is freed with the
+    /// last one. Lookups therefore cannot lend from it: `get` copies.
+    slots: Vec<RwLock<Option<Archive>>>,
+    /// Per member: the clock when the archive was last used, for choosing what to close.
+    used: Vec<AtomicU64>,
+    /// Members whose slot holds an archive; changed only under this lock, which only
+    /// opening takes (a lookup of an open archive does not).
+    open: Mutex<Vec<usize>>,
+    /// Advanced by each opening; a use records its value. Not advanced by uses, so that
+    /// a lookup writes to no line shared by all lookups: the least recently used is
+    /// approximate between two openings, which is enough to choose what to close.
+    clock: AtomicU64,
+    max: usize,
+}
+
+/// An archive of the collection as a lookup holds it: lent by the collection (fixed),
+/// or a handle of its own (LRU), which keeps the archive alive even if it is closed.
+enum Held<'a> {
+    Lent(&'a Archive),
+    Own(Archive),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Archive;
+    fn deref(&self) -> &Archive {
+        match self {
+            Held::Lent(a) => a,
+            Held::Own(a) => a,
+        }
+    }
 }
 
 /// The collection backend of [`Archive`].
@@ -440,19 +482,13 @@ pub(crate) struct Collection {
     layout: Layout,
     members: Vec<Member>,
     opener: Opener,
-    /// Members whose `archive` is open; changed only under this lock, which only
-    /// opening takes (a lookup of an open archive does not).
-    open: Mutex<Vec<usize>>,
-    /// Advanced by each opening; a use records its value. Not advanced by uses, so that
-    /// a lookup writes to no line shared by all lookups: the least recently used is
-    /// approximate between two openings, which is enough to choose what to close.
-    clock: AtomicU64,
-    max_open: AtomicUsize,
+    slots: Slots,
 }
 
 impl Collection {
-    fn new(manifest: &Manifest, opener: Opener) -> Result<Collection> {
+    fn new(manifest: &Manifest, opener: Opener, max_open: usize) -> Result<Collection> {
         let layout = Layout::new(manifest)?;
+        let n = layout.archives.len();
         let members = layout
             .archives
             .iter()
@@ -460,32 +496,41 @@ impl Collection {
                 reference: reference.clone(),
                 size: *size,
                 root_crc32c: *crc,
-                archive: RwLock::new(None),
                 opening: Mutex::new(()),
-                used: AtomicU64::new(0),
             })
             .collect();
+        let max = max_open.max(1);
+        let slots = if n <= max {
+            Slots::Fixed((0..n).map(|_| OnceLock::new()).collect())
+        } else {
+            Slots::Lru(Lru {
+                slots: (0..n).map(|_| RwLock::new(None)).collect(),
+                used: (0..n).map(|_| AtomicU64::new(0)).collect(),
+                open: Mutex::new(Vec::new()),
+                clock: AtomicU64::new(0),
+                max,
+            })
+        };
         Ok(Collection {
             ci: manifest.case_insensitive,
             rows: manifest.rows.len(),
             layout,
             members,
             opener,
-            open: Mutex::new(Vec::new()),
-            clock: AtomicU64::new(0),
-            max_open: AtomicUsize::new(DEFAULT_MAX_OPEN_ARCHIVES),
+            slots,
         })
     }
 
-    pub(crate) fn open_mapped(manifest: &Path) -> Result<Collection> {
+    pub(crate) fn open_mapped(manifest: &Path, max_open: usize) -> Result<Collection> {
         let m = Manifest::parse(&read_manifest(manifest)?)?;
-        Self::new(&m, Opener::Mapped(base_dir(manifest)))
+        Self::new(&m, Opener::Mapped(base_dir(manifest)), max_open)
     }
 
     pub(crate) fn open_unmapped(manifest: &Path, opts: RemoteOptions) -> Result<Collection> {
         let m = Manifest::parse(&read_manifest(manifest)?)?;
         let cache = Arc::new(BlockCache::new(opts.block_cache_bytes));
-        Self::new(&m, Opener::Unmapped(base_dir(manifest), opts, cache))
+        let max = opts.max_open_archives;
+        Self::new(&m, Opener::Unmapped(base_dir(manifest), opts, cache), max)
     }
 
     pub(crate) fn open_remote(
@@ -495,7 +540,11 @@ impl Collection {
     ) -> Result<Collection> {
         let m = Manifest::parse(manifest)?;
         let cache = Arc::new(BlockCache::new(opts.block_cache_bytes));
-        Self::new(&m, Opener::Remote(open, opts, cache))
+        Self::new(
+            &m,
+            Opener::Remote(open, opts, cache),
+            opts.max_open_archives,
+        )
     }
 
     pub(crate) fn case_insensitive(&self) -> bool {
@@ -510,73 +559,53 @@ impl Collection {
         matches!(self.opener, Opener::Mapped(_))
     }
 
-    /// See [`Archive::set_max_open_archives`](crate::Archive::set_max_open_archives).
-    pub(crate) fn set_max_open(&self, n: usize) {
-        self.max_open.store(n.max(1), Ordering::Relaxed);
+    /// Whether the archives are kept open for the collection's life (fixed), so that
+    /// lookups lend them; `false` when the least recently used are closed (LRU).
+    pub(crate) fn keeps_all_open(&self) -> bool {
+        matches!(self.slots, Slots::Fixed(_))
     }
 
-    /// The archive of member `m`: the open one, or opened now (and checked against its
-    /// row), closing the least recently used ones beyond the limit.
-    fn member(&self, m: usize) -> Result<Archive> {
+    /// The archive of member `m`, opened (and checked against its row) if it is not
+    /// open; with LRU, closing the least recently used ones beyond the limit.
+    fn member(&self, m: usize) -> Result<Held<'_>> {
         let Some(mem) = self.members.get(m) else {
             return Err(Error::Collection(
                 "no such archive in the collection".into(),
             ));
         };
-        if let Some(a) = self.open_handle(mem) {
-            return Ok(a);
-        }
-        let _opening = mem.opening.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(a) = self.open_handle(mem) {
-            return Ok(a);
-        }
-        // Opened outside the collection-wide lock: opening reads (a request, for a
-        // remote archive), and other archives' openings need not wait for it.
-        let a = self.open_member(m, mem)?;
-        let mut closed = Vec::new();
-        {
-            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            let max = self.max_open.load(Ordering::Relaxed).max(1);
-            while open.len() >= max {
-                let lru = open.iter().enumerate().min_by_key(|&(_, &i)| {
-                    self.members.get(i).map(|v| v.used.load(Ordering::Relaxed))
-                });
-                let Some((at, _)) = lru else { break };
-                let v = open.swap_remove(at);
-                if let Some(victim) = self.members.get(v) {
-                    let mut slot = victim
-                        .archive
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    closed.push(slot.take());
+        match &self.slots {
+            Slots::Fixed(slots) => {
+                let Some(slot) = slots.get(m) else {
+                    return Err(Error::Collection(
+                        "no such archive in the collection".into(),
+                    ));
+                };
+                if let Some(a) = slot.get() {
+                    return Ok(Held::Lent(a));
                 }
+                let _opening = mem.opening.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(a) = slot.get() {
+                    return Ok(Held::Lent(a));
+                }
+                let a = self.open_member(m, mem)?;
+                Ok(Held::Lent(slot.get_or_init(|| a)))
             }
-            let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            mem.used.store(now, Ordering::Relaxed);
-            *mem.archive.write().unwrap_or_else(PoisonError::into_inner) = Some(a.clone());
-            open.push(m);
+            Slots::Lru(lru) => {
+                if let Some(a) = lru.handle(m) {
+                    return Ok(Held::Own(a));
+                }
+                let _opening = mem.opening.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(a) = lru.handle(m) {
+                    return Ok(Held::Own(a));
+                }
+                // Opened outside the collection-wide lock: opening reads (a request,
+                // for a remote archive), and other archives' openings need not wait.
+                let a = self.open_member(m, mem)?;
+                lru.insert(m, a.clone());
+                Ok(Held::Own(a))
+            }
         }
-        // The closed archives are freed (unmapped, closed) here, outside the lock, unless
-        // a lookup or a `File` still holds them.
-        drop(closed);
-        Ok(a)
     }
-
-    /// The open archive of `mem`, marked as used now; `None` if it is closed.
-    fn open_handle(&self, mem: &Member) -> Option<Archive> {
-        let a = mem
-            .archive
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        let now = self.clock.load(Ordering::Relaxed);
-        // Written only when it changes: repeated lookups leave the line shared.
-        if mem.used.load(Ordering::Relaxed) != now {
-            mem.used.store(now, Ordering::Relaxed);
-        }
-        Some(a)
-    }
-
     fn open_member(&self, m: usize, mem: &Member) -> Result<Archive> {
         let r = &mem.reference;
         let opened = match &self.opener {
@@ -669,7 +698,7 @@ impl Collection {
     }
 
     /// Where `path` is answered (spec/collection.md §7.1); opens the owner's archive.
-    fn route(&self, path: &str) -> Result<Route> {
+    fn route(&self, path: &str) -> Result<Route<'_>> {
         let Some(k) = self.key(path) else {
             return Ok(Route::Nothing);
         };
@@ -690,13 +719,15 @@ impl Collection {
         }
     }
 
-    /// Owned bytes: the archive may be closed once this returns (only a [`File`] keeps
+    /// Borrowed bytes of a mapping when the archives are kept (fixed); owned bytes with
+    /// LRU, where the archive may be closed once this returns (only a [`File`] keeps
     /// its archive, and so its mapping, alive).
     ///
     /// [`File`]: crate::File
     pub(crate) fn get(&self, path: &str) -> Result<Option<Cow<'_, [u8]>>> {
         match self.route(path)? {
-            Route::Archive(a) => Ok(a.get(path)?.map(|d| Cow::Owned(d.into_owned()))),
+            Route::Archive(Held::Lent(a)) => a.get(path),
+            Route::Archive(Held::Own(a)) => Ok(a.get(path)?.map(|d| Cow::Owned(d.into_owned()))),
             Route::MadeDir | Route::Nothing => Ok(None),
         }
     }
@@ -725,12 +756,18 @@ impl Collection {
             }
         }
         for (m, (at, ps)) in groups {
-            let a = self.member(m)?;
-            let got = a.get_many(&ps)?;
+            let got = match self.member(m)? {
+                Held::Lent(a) => a.get_many(&ps)?,
+                // Owned, as in `get`.
+                Held::Own(a) => a
+                    .get_many(&ps)?
+                    .into_iter()
+                    .map(|d| d.map(|d| Cow::Owned(d.into_owned())))
+                    .collect(),
+            };
             for (i, d) in at.into_iter().zip(got) {
                 if let Some(slot) = out.get_mut(i) {
-                    // Owned, as in `get`.
-                    *slot = d.map(|d| Cow::Owned(d.into_owned()));
+                    *slot = d;
                 }
             }
         }
@@ -866,11 +903,60 @@ impl Collection {
     }
 }
 
-enum Route {
+impl Lru {
+    /// The open archive of member `m`, marked as used now; `None` if it is closed.
+    fn handle(&self, m: usize) -> Option<Archive> {
+        let a = self
+            .slots
+            .get(m)?
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        if let Some(used) = self.used.get(m) {
+            let now = self.clock.load(Ordering::Relaxed);
+            // Written only when it changes: repeated lookups leave the line shared.
+            if used.load(Ordering::Relaxed) != now {
+                used.store(now, Ordering::Relaxed);
+            }
+        }
+        Some(a)
+    }
+
+    /// Puts the just opened archive of member `m` in its slot, first closing the least
+    /// recently used ones while `max` are open.
+    fn insert(&self, m: usize, a: Archive) {
+        let used = |i: usize| self.used.get(i).map(|u| u.load(Ordering::Relaxed));
+        let mut closed = Vec::new();
+        {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            while open.len() >= self.max {
+                let lru = open.iter().enumerate().min_by_key(|&(_, &i)| used(i));
+                let Some((at, _)) = lru else { break };
+                let v = open.swap_remove(at);
+                if let Some(slot) = self.slots.get(v) {
+                    closed.push(slot.write().unwrap_or_else(PoisonError::into_inner).take());
+                }
+            }
+            let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(u) = self.used.get(m) {
+                u.store(now, Ordering::Relaxed);
+            }
+            if let Some(slot) = self.slots.get(m) {
+                *slot.write().unwrap_or_else(PoisonError::into_inner) = Some(a);
+                open.push(m);
+            }
+        }
+        // The closed archives are freed (unmapped, closed) here, outside the lock,
+        // unless a lookup or a `File` still holds them.
+        drop(closed);
+    }
+}
+
+enum Route<'a> {
     /// A directory the rows make: no archive is read.
     MadeDir,
     /// The owner's archive answers.
-    Archive(Archive),
+    Archive(Held<'a>),
     /// No row covers the path, or no entry can have it.
     Nothing,
 }

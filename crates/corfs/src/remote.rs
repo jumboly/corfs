@@ -78,6 +78,18 @@ pub struct RemoteOptions {
     /// always fetched. Default 64 KiB; [`for_collection`](Self::for_collection) uses
     /// less.
     pub open_prefix_bytes: u64,
+    /// Collections only: how many of their archives stay open (at least 1; default
+    /// [`DEFAULT_MAX_OPEN_ARCHIVES`](crate::collection::DEFAULT_MAX_OPEN_ARCHIVES)).
+    /// A collection with no more distinct archives than this keeps each open from its
+    /// first use until it is dropped, and its `get` borrows from mappings. One with
+    /// more closes the least recently used archives when it opens another, opens a
+    /// closed one again when it is used (checking it against its row again), and its
+    /// `get` returns copies; an archive in use by a lookup or held by a
+    /// [`File`](crate::File) stays open until that ends, so may be open beyond the
+    /// limit. Which of the two is decided when the collection is opened
+    /// ([`Archive::get_borrows`](crate::Archive::get_borrows) tells). A single archive
+    /// ignores this.
+    pub max_open_archives: usize,
 }
 
 impl Default for RemoteOptions {
@@ -87,6 +99,7 @@ impl Default for RemoteOptions {
             max_root_bytes: 256 << 20,
             merge_gap_bytes: 64 << 10,
             open_prefix_bytes: OPEN_PREFIX,
+            max_open_archives: crate::collection::DEFAULT_MAX_OPEN_ARCHIVES,
         }
     }
 }
