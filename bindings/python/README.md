@@ -66,8 +66,10 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # URL なら Archive.ope
 - パスは `/` 区切りで先頭の `/` なし、`""` がルート。アーカイブに存在しえないパス（`"/a"`・`"a//b"`・`"a/"`・`"."` を含むもの）は単に見つからない。
 - `list` の順序は仕様の一覧の順序（名前のバイト列の順。大文字・小文字を区別しないアーカイブでは小文字にした名前 + `0xFE` の順なので、`ab` が `a` より前）。
   利用者に見せる並びが要るなら並べ替える。`kinds=ListKinds.FILES` / `DIRS` はインデックスのその部分だけを読む。
-  `after=entry`（または `(name, kind)`）は、以前の一覧で得た項目の直後から続ける（その項目が今もある必要は無い。`spec/collection.md` 7.3）。
-  ディレクトリでないパスを一覧すると `NotFoundError`（反復を始めた時点。一覧は在ると分かっているディレクトリに対して求めるもので、C++・.NET のラッパーと同じ）。
+  `after=entry`（または `(name, kind)`）は、以前の一覧で得た項目の直後から続ける（その項目が今もある必要は無い。名前は位置を表すだけだが、
+  空の名前は `ValueError`。`spec/format.md` 6.5）。
+  ディレクトリでないパスを一覧すると `NotFoundError`（ファイル・何も無いは反復を始めた時点、パスとして不正なものは呼んだ時点。
+  空の一覧にしないのはパスの書き間違いに気づけるようにするためで、仕様 6.5 の定めであり、CLI・C ABI・C++・.NET と同じ）。
 - 例外はすべて `CorfsError` の派生で、種類で分かれる: `NotFoundError`（アーカイブやマニフェストのファイルが無い、一覧するディレクトリが無い。`FileNotFoundError` の派生）、
   `CorruptError`（壊れている。`ValueError` の派生）、`UnsupportedVersionError`（未知の版・フラグ）、`CorfsIOError`（OS の読み出し失敗。`OSError` の派生）、
   `RemoteError`（`CorfsIOError` の派生。`status` に HTTP の状態コード）、`UnsupportedError`（書き込み、mmap でないアーカイブのゼロコピー。`NotImplementedError` の派生）、
@@ -130,7 +132,7 @@ a = corfs.Archive.open_collection_remote(manifest_bytes, lambda ref: MySource(re
 
 fsspec があれば、`corfs` プロトコルがエントリーポイントで登録される。fsspec の `zip` と同じく、入れ物（アーカイブまたはマニフェスト）は `fo=` か連結 URL で指定する。
 入れ物はそのファイルシステムの範囲読み出し（`cat_file`）で読むので、全体をダウンロードしない。名前が `.json` で終わる（大小無視）入れ物はコレクションのマニフェストとして開く
-（CLI・ビューアーと同じ規則）。
+（URL ではクエリとフラグメントより前で判定する。`spec/collection.md` 2 節の取り決めで、CLI・ビューアーと同じ）。
 
 ```python
 import fsspec

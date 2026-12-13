@@ -137,12 +137,17 @@ pub fn open(url: &str) -> AppResult<(Archive, Arc<Stats>)> {
     open_source(http(url)?)
 }
 
-/// Whether a path or URL names a collection manifest rather than an archive: its file
-/// name (a URL's path, before any query) ends in `.json`, ASCII case ignored. Decided
-/// by name so that opening needs no extra read and a recent entry reopens the same way
-/// (spec/collection.md recommends `name.corfs.json`).
+/// Whether a path or URL names a collection manifest rather than an archive: it ends
+/// in `.json`, ASCII case ignored; a URL (anything with `://`) is looked at before its
+/// first `?` or `#`, while in a file path those are plain characters (the rule of
+/// spec/collection.md §2, shared with the CLI). Decided by name so that opening needs
+/// no extra read and a recent entry reopens the same way.
 pub fn is_manifest(path_or_url: &str) -> bool {
-    let name = path_or_url.split(['?', '#']).next().unwrap_or_default();
+    let name = if path_or_url.contains("://") {
+        path_or_url.split(['?', '#']).next().unwrap_or_default()
+    } else {
+        path_or_url
+    };
     name.len() >= 5
         && name
             .get(name.len() - 5..)
@@ -288,14 +293,18 @@ mod tests {
             "m.JSON",
             "https://h/m.corfs.json?sig=1",
             "https://h/m.json#x",
+            "/d/a#1.corfs.json",
+            "/d/a?b.json",
         ] {
             assert!(is_manifest(yes), "{yes}");
         }
         for no in [
             "/d/a.corfs",
             "https://h/a.corfs?x=.json",
+            "https://h/a.corfs#.json",
             "json",
             "/d/.jsonx",
+            "/d/a.json#x",
         ] {
             assert!(!is_manifest(no), "{no}");
         }

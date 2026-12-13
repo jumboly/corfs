@@ -208,3 +208,27 @@ def test_missing_container(tmp_path: Path) -> None:
         CorfsFileSystem(fo="memory://nothing/here.corfs.json")
     with pytest.raises(corfs.CorfsError):
         CorfsFileSystem(fo="memory://nothing/here.corfs")
+
+
+def test_manifests_are_told_by_name() -> None:
+    # The same cases as the CLI's and the viewer's: spec/collection.md section 2.
+    from corfs.fs import is_manifest_name
+
+    for yes in [
+        "/d/world.corfs.json",
+        "m.JSON",
+        "https://h/m.corfs.json?sig=1",
+        "https://h/m.json#x",
+        "/d/a#1.corfs.json",
+        "/d/a?b.json",
+    ]:
+        assert is_manifest_name(yes), yes
+    for no in [
+        "/d/a.corfs",
+        "https://h/a.corfs?x=.json",
+        "https://h/a.corfs#.json",
+        "json",
+        "/d/.jsonx",
+        "/d/a.json#x",
+    ]:
+        assert not is_manifest_name(no), no

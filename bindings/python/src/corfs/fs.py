@@ -9,8 +9,10 @@ given as ``fo`` (a path or URL on any fsspec file system), optionally with
     with fsspec.open("corfs://map/osaka/roads.shp::s3://bucket/world.corfs") as f: ...
 
 The container is read by range requests through its file system, so nothing is
-downloaded as a whole. A name ending in ``.json`` (any case) is opened as a collection
-manifest, the rule of the ``corfs`` command and the viewer. Read-only: every writing
+downloaded as a whole. A name ending in ``.json`` (any case; for a URL, before any
+query or fragment) is opened as a collection manifest, the rule of
+``spec/collection.md`` section 2 that the ``corfs`` command and the viewer follow too.
+Read-only: every writing
 method raises :class:`~corfs.UnsupportedError`.
 """
 
@@ -34,8 +36,9 @@ _BUFFER = 64 * 1024
 
 
 def is_manifest_name(path: str) -> bool:
-    """A name ending in ``.json`` (any case) is a collection manifest; for a URL, the
-    part before any query or fragment is looked at."""
+    """A name ending in ``.json`` (ASCII case ignored) is a collection manifest; for a
+    URL (a name with ``://``), the part before the first ``?`` or ``#`` is looked at,
+    while in other names those are plain characters (``spec/collection.md`` section 2)."""
     if "://" in path:
         path = path.split("#", 1)[0].split("?", 1)[0]
     return path.lower().endswith(".json")
