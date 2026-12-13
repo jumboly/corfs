@@ -6,6 +6,7 @@
 pub mod diff;
 mod extract;
 mod index;
+mod pack;
 mod progress;
 mod reader;
 pub mod remote;
@@ -15,9 +16,10 @@ mod writer;
 pub use corfs_core::{Error as FormatError, Extent, Header, Kind};
 pub use extract::{extract, extract_dir, extract_dir_with_progress};
 pub use index::{DirEntry, Stat};
+pub use pack::{DirSource, PackEntry, PackSource, pack_dir, pack_dir_with_progress, pack_source};
 pub use progress::Progress;
 pub use reader::{Archive, Entries, Entry, File};
-pub use writer::{ArchiveWriter, Dedup, Stats, WriteOptions, pack_dir, pack_dir_with_progress};
+pub use writer::{ArchiveWriter, Dedup, Stats, WriteOptions};
 
 use std::fmt;
 use std::io;

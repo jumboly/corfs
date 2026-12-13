@@ -1,14 +1,12 @@
-use crate::progress::{CHUNK, Progress, Reporter, cancelled_io, is_cancelled_io};
-use crate::tree::{Closed, DirTracker, split_parent, subtree_order};
+use crate::tree::{Closed, DirTracker, split_parent};
 use crate::{Error, Result, io_at};
 use corfs_core::{
     Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, MAX_KEY_LEN, TableBuilder, crc32c,
-    crc32c_append, entry_key_into, fold_ascii, key_name, listing_prefix, validate_path,
+    crc32c_append, entry_key_into, fold_ascii, listing_prefix, validate_path,
 };
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 const BUF_LEN: usize = 256 << 10;
@@ -36,7 +34,7 @@ pub struct WriteOptions {
     /// fits when the archive is finished it is written there, so a remote reader gets
     /// header and root with one request for the start of the object; otherwise it goes
     /// at the end and the reservation stays unreferenced zeros. File data starts at
-    /// `64 + root_reserve`. [`pack_dir`] sets this itself from a count of the source tree.
+    /// `64 + root_reserve`. [`pack_dir`](crate::pack_dir) sets this itself from a count of the source tree.
     pub root_reserve: u64,
 }
 
@@ -110,7 +108,7 @@ impl Drop for Temp {
 /// name), for [`add_dir`](Self::add_dir) it is the path + `/`. In other words, add a
 /// directory's files first (by name), then its subdirectories one whole subtree at a
 /// time (ordered by name + `/`, so `a.b` comes before `a`). A depth-first walk that does
-/// this is what [`pack_dir`] does. With [`WriteOptions::case_insensitive`] the keys
+/// this is what [`pack_dir`](crate::pack_dir) does. With [`WriteOptions::case_insensitive`] the keys
 /// are those of spec §6.4: files go by `fold(name) + 0xFE [+ name]`, so a name comes
 /// after longer names it begins (`ab` before `a`), and directories by `fold(path) + "/"`.
 ///
@@ -272,6 +270,11 @@ impl ArchiveWriter {
         self.emit_closed()?;
         self.done(key, path);
         Ok(())
+    }
+
+    /// Whether the archive is being written case-insensitively (for the walk's order).
+    pub(crate) fn case_insensitive(&self) -> bool {
+        self.opts.case_insensitive
     }
 
     fn check_usable(&self) -> Result<()> {
@@ -587,228 +590,6 @@ fn same_bytes(f: &mut fs::File, a: u64, b: u64, len: u64, buf: &mut [u8]) -> io:
     Ok(true)
 }
 
-/// Packs every regular file and directory under `src` into a new archive at `dst`.
-///
-/// Walks depth first: in each directory its files (by name), then its subdirectories
-/// (by name + `/`), which is the writer's order without a global sort and holds one
-/// directory listing per depth level. Every directory is declared, so empty ones are
-/// kept. Symlinks, special files and non-UTF-8 names are errors rather than silent
-/// omissions, as are two names that become the same path under `case_insensitive`.
-///
-/// `opts.root_reserve` is replaced by an estimate from a count of the tree (an extra
-/// pass over the directory listings only), so that the root usually lands at the front.
-pub fn pack_dir(src: &Path, dst: &Path, opts: WriteOptions) -> Result<Stats> {
-    pack_dir_with_progress(src, dst, opts, |_| ControlFlow::Continue(()))
-}
-
-/// [`pack_dir`] with progress reports and cancellation (see [`Progress`] for when
-/// `progress` is called; `bytes` counts bytes read from source files, `total_files` is
-/// the number of files found by the counting pass, and paths are archive paths).
-///
-/// Cancelling fails with an error for which [`Error::is_cancelled`] is true, as any
-/// other failure does: nothing appears at `dst`, and the temporary files are removed.
-pub fn pack_dir_with_progress(
-    src: &Path,
-    dst: &Path,
-    opts: WriteOptions,
-    progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
-) -> Result<Stats> {
-    // The temp file is created next to `dst`; inside `src` the walk would read the
-    // archive into itself.
-    let dst_dir = match dst.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let dst_real = fs::canonicalize(dst_dir).map_err(|e| io_at(dst_dir, e))?;
-    if dst_real.starts_with(fs::canonicalize(src).map_err(|e| io_at(src, e))?) {
-        return Err(Error::InvalidInput(format!(
-            "{}: the archive must not be created inside the source directory",
-            dst.display()
-        )));
-    }
-    let (entries, dirs) = count_entries(src)?;
-    let opts = WriteOptions {
-        root_reserve: root_reserve(entries, opts.block_size),
-        ..opts
-    };
-    let mut rep = Reporter::new(progress, Some(entries - dirs));
-    let mut w = ArchiveWriter::create(dst, opts)?;
-    let mut prefix = String::new();
-    walk(&mut w, src, &mut prefix, &mut rep)?;
-    w.finish()
-}
-
-/// A source file read for packing, counted into the progress, with a report after
-/// each further `CHUNK` bytes. A cancellation surfaces as the read's error, which fails
-/// the `add` like any read error would.
-struct Counted<'r, F> {
-    file: fs::File,
-    rep: &'r mut Reporter<F>,
-    path: &'r str,
-    since: usize,
-}
-
-impl<F: FnMut(&Progress<'_>) -> ControlFlow<()>> Read for Counted<'_, F> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
-        self.rep.add_bytes(n);
-        self.since += n;
-        if self.since >= CHUNK {
-            self.since = 0;
-            self.rep.report(self.path).map_err(|_| cancelled_io())?;
-        }
-        Ok(n)
-    }
-}
-
-/// Files and directories below `dir` (each is one index entry), and how many of them
-/// are directories, counted from the listings alone, without `stat` or opening files, so
-/// that sizing the reservation costs little next to packing. Names and entry types are
-/// not checked: the real walk rejects them. A tree that changes in between only makes
-/// the estimate (and the progress total) off.
-fn count_entries(dir: &Path) -> Result<(u64, u64)> {
-    let (mut n, mut dirs) = (0, 0);
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
-        for e in fs::read_dir(&d).map_err(|e| io_at(&d, e))? {
-            let e = e.map_err(|e| io_at(&d, e))?;
-            if e.file_type().map_err(|err| io_at(&e.path(), err))?.is_dir() {
-                todo.push(e.path());
-                dirs += 1;
-            }
-            n += 1;
-        }
-    }
-    Ok((n, dirs))
-}
-
-/// Encoded bytes per index entry: 20 (extent) + 2 (varints) + 0.25 (restart slot) +
-/// unshared key bytes. Measured on synthetic tile paths: 10M files took 4,357 blocks of
-/// 64 KiB, i.e. 28.5 bytes per entry.
-const EST_ENTRY_BYTES: u64 = 29;
-/// Root bytes per index block: 20 (extent) + 2 (varints) + 0.25 (restart slot) + the
-/// unshared part of the block's first key. Measured on the same paths: 148 KB for 4,357
-/// blocks and 1.44 MB for 43,677 blocks, i.e. 33-34 bytes per block.
-const EST_ROOT_ENTRY_BYTES: u64 = 34;
-/// Covers a one-block root (34 bytes + its first key) with keys up to ~220 bytes, so
-/// small archives get a front root too, while costing a tiny archive only this much.
-const MIN_ROOT_RESERVE: u64 = 256;
-/// A remote reader opens with one request for the first 64 KiB. A root that does not
-/// fit there costs a second request wherever it is, so reserving more would only
-/// leave unused zeros (megabytes at 100M files, and unbounded for tiny block sizes).
-const MAX_ROOT_RESERVE: u64 = (64 << 10) - HEADER_LEN as u64;
-
-/// Bytes to reserve for the root of an archive with `entries` index entries.
-///
-/// The root has one entry per index block (8-byte table header + one root entry per
-/// block), and blocks ≈ entries × bytes per entry / `block_size` (never more blocks than
-/// entries: a block holds at least one). The per-entry and per-block sizes depend on
-/// path lengths, which are unknown here, so the estimate is doubled; a root that still
-/// does not fit merely goes at the end. The result is capped at what a one-request
-/// open can use, so an archive never carries more than 64 KiB of reservation.
-fn root_reserve(entries: u64, block_size: usize) -> u64 {
-    // No entries: the root is 8 bytes right after the header anyway.
-    if entries == 0 {
-        return 0;
-    }
-    let bs = (block_size as u64).max(1);
-    let blocks = entries
-        .saturating_mul(EST_ENTRY_BYTES)
-        .div_ceil(bs)
-        .min(entries);
-    let root = blocks
-        .saturating_mul(EST_ROOT_ENTRY_BYTES)
-        .saturating_add(8);
-    root.saturating_mul(2)
-        .clamp(MIN_ROOT_RESERVE, MAX_ROOT_RESERVE)
-}
-
-fn walk<F: FnMut(&Progress<'_>) -> ControlFlow<()>>(
-    w: &mut ArchiveWriter,
-    dir: &Path,
-    prefix: &mut String,
-    rep: &mut Reporter<F>,
-) -> Result<()> {
-    // (name as searched: folded in a case-insensitive archive, name as found).
-    let mut files: Vec<(Vec<u8>, String)> = Vec::new();
-    let mut dirs: Vec<(Vec<u8>, String)> = Vec::new();
-    for e in fs::read_dir(dir).map_err(|e| io_at(dir, e))? {
-        let e = e.map_err(|e| io_at(dir, e))?;
-        let name = e.file_name().into_string().map_err(|n| {
-            Error::InvalidInput(format!("{}: file name is not UTF-8", dir.join(n).display()))
-        })?;
-        // `file_type` does not follow symlinks, so a link is reported as one.
-        let ft = e.file_type().map_err(|err| io_at(&e.path(), err))?;
-        let mut stored = name.clone().into_bytes();
-        if w.opts.case_insensitive {
-            fold_ascii(&mut stored);
-        }
-        if ft.is_dir() {
-            dirs.push((stored, name));
-        } else if ft.is_file() {
-            files.push((stored, name));
-        } else {
-            return Err(Error::InvalidInput(format!(
-                "{}: not a regular file or directory (symlinks and special files are not supported)",
-                e.path().display()
-            )));
-        }
-    }
-    if let Some((a, b)) = fold_collision(&files, &dirs) {
-        return Err(Error::InvalidInput(format!(
-            "{prefix}{a} and {prefix}{b}: the same path ignoring case"
-        )));
-    }
-    // The writer's order (spec §6.2, §6.4): files by key name, which in a
-    // case-insensitive archive is not plain name order (`ab` before `a`), then
-    // subtrees by searched name + '/'.
-    let ci = w.opts.case_insensitive;
-    files.sort_by_cached_key(|(_, n)| key_name(n.as_bytes(), ci));
-    dirs.sort_unstable_by(|a, b| subtree_order(&a.0, &b.0));
-    for (_, name) in files {
-        let path = dir.join(&name);
-        let file = fs::File::open(&path).map_err(|e| io_at(&path, e))?;
-        let len = prefix.len();
-        prefix.push_str(&name);
-        let mut f = Counted {
-            file,
-            rep,
-            path: prefix,
-            since: 0,
-        };
-        w.add(prefix, &mut f).map_err(|e| match e {
-            // Rewrapping would lose the cancellation the error carries.
-            Error::Io(io) if !is_cancelled_io(&io) => io_at(&path, io),
-            other => other,
-        })?;
-        rep.file(prefix)?;
-        prefix.truncate(len);
-    }
-    for (_, name) in dirs {
-        let len = prefix.len();
-        prefix.push_str(&name);
-        w.add_dir(prefix)?;
-        rep.report(prefix)?;
-        prefix.push('/');
-        walk(w, &dir.join(&name), prefix, rep)?;
-        prefix.truncate(len);
-    }
-    Ok(())
-}
-
-/// Two names (files or directories alike) that are searched as the same name. Names
-/// in one directory are distinct, so this can only come from folding.
-fn fold_collision<'a>(
-    files: &'a [(Vec<u8>, String)],
-    dirs: &'a [(Vec<u8>, String)],
-) -> Option<(&'a str, &'a str)> {
-    let mut all: Vec<&(Vec<u8>, String)> = files.iter().chain(dirs).collect();
-    all.sort_unstable();
-    all.windows(2)
-        .find(|p| p[0].0 == p[1].0)
-        .map(|p| (p[0].1.as_str(), p[1].1.as_str()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,53 +617,6 @@ mod tests {
         assert_eq!(a.get("a").unwrap().as_deref(), Some(&b"same-len-1"[..]));
         assert_eq!(a.get("b").unwrap().as_deref(), Some(&b"same-len-2"[..]));
         assert_eq!(a.get("c").unwrap().as_deref(), Some(&b"same-len-1"[..]));
-    }
-
-    #[test]
-    fn fold_collisions_name_both_originals() {
-        let named = |v: &[&str]| -> Vec<(Vec<u8>, String)> {
-            v.iter()
-                .map(|n| {
-                    let mut f = n.as_bytes().to_vec();
-                    fold_ascii(&mut f);
-                    (f, n.to_string())
-                })
-                .collect()
-        };
-        let none: Vec<(Vec<u8>, String)> = Vec::new();
-        assert_eq!(
-            fold_collision(&named(&["a", "README", "b", "Readme"]), &none),
-            Some(("README", "Readme"))
-        );
-        assert_eq!(
-            fold_collision(&named(&["Readme"]), &named(&["README"])),
-            Some(("README", "Readme"))
-        );
-        assert_eq!(
-            fold_collision(&none, &named(&["Docs", "x", "DOCS"])),
-            Some(("DOCS", "Docs"))
-        );
-        // Non-ASCII letters are not folded, so these stay distinct.
-        assert_eq!(
-            fold_collision(&named(&["É", "é", "Ａ", "ａ", "a"]), &none),
-            None
-        );
-    }
-
-    #[test]
-    fn root_reserve_estimate() {
-        let k = 64 << 10;
-        assert_eq!(root_reserve(0, k), 0);
-        assert_eq!(root_reserve(1, k), MIN_ROOT_RESERVE);
-        assert_eq!(root_reserve(1_000, k), MIN_ROOT_RESERVE);
-        // 443 blocks: 2 × (8 + 443 × 34).
-        assert_eq!(root_reserve(1_000_000, k), 30_140);
-        // Beyond what a one-request open can use, the reservation stops growing.
-        assert_eq!(root_reserve(100_000_000, k), MAX_ROOT_RESERVE);
-        assert_eq!(root_reserve(u64::MAX, 1), MAX_ROOT_RESERVE);
-        // One entry per block at most, and no overflow.
-        assert_eq!(root_reserve(100, 1), 2 * (8 + 100 * 34));
-        assert_eq!(root_reserve(100, 0), 2 * (8 + 100 * 34));
     }
 
     #[test]
