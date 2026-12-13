@@ -29,7 +29,7 @@
   Phase 2（大規模インデックス、キャッシュミス時の検索、部分読み出し、重複排除）と Phase 3（リモートの計数、地理的な局所性）は未着手。
 - CORFS コレクション（順位 10）: 読み出し側を実装した（2026-12-13）。仕様は `spec/collection.md`（ドラフト・未凍結）。
   `Archive::open_collection_mapped` / `_unmapped` / `_remote` / `_url` が同じ `Archive` を返し、C ABI・C++・.NET・ビューアーからも開ける（GDAL プラグインは未対応）。
-  開いたままにするアーカイブは既定 128 個まで（LRU。コレクションの `get` は複製を返す）。詳細・計数・未検証のことは 10 節。CLI でマニフェストを作り（`corfs collection create`）、確かめ（`corfs collection check`）、
+  開いたままにするアーカイブは既定 128 個まで（数がそれ以下なら全部を開いたまま、超えれば LRU で入れ替え、そのときは `get` が複製を返す）。詳細・計数・未検証のことは 10 節。CLI でマニフェストを作り（`corfs collection create`）、確かめ（`corfs collection check`）、
   `info`・`list`・`cat` で読める（2026-12-13）。
 - 入れ物を展開してのパッキング（順位 9）: 第 1 段階（ZIP と CORFS）を実装した（2026-12-13）。`corfs pack --expand zip,corfs`（`--zip-encoding`）と、
   パスを保って複数のアーカイブを結合する `corfs merge`（`corfs::merge`）。走査は基盤の `PackSource` / `pack_source` に一般化し、`pack_dir` はその上の実装（出力は不変）。
@@ -234,9 +234,10 @@
     `corfs::collection::{Manifest, Row, resolve_url, MAX_MANIFEST_LEN}` を公開。エラーは `Error::Collection`（不正なマニフェスト、欠けた・行と合わないアーカイブ）、
     未知の版は `Error::Corrupt` + `UnsupportedVersion`。全件走査はコレクションでは `Error::Unsupported`。設計の要点は `docs/design.md` 5 節。
   - JSON は自前の厳密なパーサー（依存を足していない）。ファジングのターゲット `manifest`（4 ワーカーで 4 分、約 680 万回、クラッシュなし）。
-  - アーカイブは使うときに開き（単一フライト）、開いたままにする数に上限がある（2026-12-13。既定 128、`Archive::set_max_open_archives`。近似的な LRU で、
-    超えると最近使っていないものから閉じ、次に使うときに開き直して行と照合する。ヒットは全体のロックを取らない。詳細は `docs/design.md` 5 節）。
-    そのためコレクションの `get`・`get_many` は複製したバイト列を返す（ゼロコピーは `open_file` + `File::as_bytes`。`File` は自分のアーカイブを保つ）。
+  - アーカイブは使うときに開き（単一フライト）、開いたままにする数に上限がある（2026-12-13。既定 128、`RemoteOptions::max_open_archives` /
+    `open_collection_mapped_with` / `open_collection_unmapped_with`）。開くときにアーカイブの数と比べ、上限以下なら従来どおり全部を開いたまま（`get` は mmap なら借用）、
+    超えれば近似的な LRU で、最近使っていないものから閉じ、次に使うときに開き直して行と照合する（ヒットは全体のロックを取らない。詳細は `docs/design.md` 5 節）。
+    LRU のときは `get`・`get_many` が複製したバイト列を返す（ゼロコピーは `open_file` + `File::as_bytes`。`File` は自分のアーカイブを保つ）。どちらかは `get_borrows()` で分かる。
     C ABI・C++・.NET は既定値のまま（設定の口は足していない）。リモートのアーカイブはブロックキャッシュの予算を共有し、先読みは 16 KiB。
   - C ABI `corfs_collection_open_mapped` / `_unmapped` / `_url`（`corfs_archive_info` はファイル数と大きさに `CORFS_UNKNOWN`）、C++ `archive::open_collection_*`、
     .NET `CorfsArchive.OpenCollection*`（`FileCount`・`Length` は `null`）、ビューアー（`.json` を開く。`docs/viewer-plan.md`）。

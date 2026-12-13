@@ -68,8 +68,9 @@
  *   first use, the same way for all (mapped, unmapped or URL), and checked against
  *   its row (size, root CRC-32C, case mode): a missing or mismatched archive makes
  *   that call fail with CORFS_CORRUPT (never CORFS_NOT_FOUND), and the call is tried
- *   again on the next use. At most 128 archives are kept open: beyond that the least
- *   recently used are closed, and opened (and checked) again when used. A corfs_file
+ *   again on the next use. A collection of up to 128 distinct archives keeps each open
+ *   once used; one of more keeps at most 128 open, closing the least recently used and
+ *   opening (and checking) them again when used. A corfs_file
  *   keeps its own archive open, so corfs_file_data stays valid until the file is
  *   closed, whatever the collection closes. An invalid manifest fails the open with CORFS_CORRUPT; a
  *   manifest of another version with CORFS_UNSUPPORTED_VERSION. Paths the manifest
