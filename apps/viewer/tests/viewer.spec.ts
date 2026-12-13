@@ -598,6 +598,9 @@ test('preview variants and details', async ({ page }) => {
 test('keyboard navigation in the list', async ({ page }) => {
   await openSample(page);
   const list = page.getByTestId('file-list');
+  // The archive info shows before the listing has loaded, and an arrow key on an
+  // empty list moves nothing; wait for the rows so the key is not lost.
+  await expect(rows(page).first()).toBeVisible();
   await list.focus();
   await page.keyboard.press('ArrowDown');
   await expect(rows(page).nth(0)).toHaveAttribute('aria-selected', 'true');
