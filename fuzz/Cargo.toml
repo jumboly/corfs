@@ -12,7 +12,7 @@ libfuzzer-sys = "0.4"
 arbitrary = "1"
 corfs-core = { path = "../crates/corfs-core" }
 corfs = { path = "../crates/corfs" }
-# The `zip` target compiles the CLI's ZIP reader, which uses these.
+# The `zip` and `pmtiles` targets compile the CLI's readers, which use these.
 flate2 = "1"
 crc32fast = "1"
 
@@ -95,6 +95,13 @@ bench = false
 [[bin]]
 name = "zip"
 path = "fuzz_targets/zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pmtiles"
+path = "fuzz_targets/pmtiles.rs"
 test = false
 doc = false
 bench = false

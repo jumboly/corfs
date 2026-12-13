@@ -28,3 +28,4 @@ bindings/dotnet/**/obj/
 bindings/dotnet/out/
 *.nupkg
 fuzz/corpus/zip/
+fuzz/corpus/pmtiles/
