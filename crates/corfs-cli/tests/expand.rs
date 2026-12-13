@@ -389,6 +389,8 @@ struct Raw {
     flags: u16,
     crc: Option<u32>,
     unix_mode: Option<u32>,
+    /// The uncompressed size to declare, if not the data's length.
+    size: Option<u64>,
 }
 
 fn raw(name: &[u8], data: &[u8]) -> Raw {
@@ -399,6 +401,7 @@ fn raw(name: &[u8], data: &[u8]) -> Raw {
         flags: 0,
         crc: None,
         unix_mode: None,
+        size: None,
     }
 }
 
@@ -411,17 +414,18 @@ fn raw_zip(entries: &[Raw], zip64: bool) -> Vec<u8> {
         let offset = out.len() as u64;
         let crc = e.crc.unwrap_or_else(|| crc32fast::hash(&e.data));
         let len = e.data.len() as u64;
+        let size = e.size.unwrap_or(len);
         let small = |x: u64| if zip64 { 0xFFFF_FFFF } else { x as u32 };
         let mut local_extra = Vec::new();
         let mut central_extra = Vec::new();
         if zip64 {
             u16le(&mut local_extra, 1);
             u16le(&mut local_extra, 16);
-            u64le(&mut local_extra, len);
+            u64le(&mut local_extra, size);
             u64le(&mut local_extra, len);
             u16le(&mut central_extra, 1);
             u16le(&mut central_extra, 24);
-            u64le(&mut central_extra, len);
+            u64le(&mut central_extra, size);
             u64le(&mut central_extra, len);
             u64le(&mut central_extra, offset);
         }
@@ -433,7 +437,7 @@ fn raw_zip(entries: &[Raw], zip64: bool) -> Vec<u8> {
         u32le(&mut out, 0);
         u32le(&mut out, crc);
         u32le(&mut out, small(len));
-        u32le(&mut out, small(len));
+        u32le(&mut out, small(size));
         u16le(&mut out, e.name.len() as u16);
         u16le(&mut out, local_extra.len() as u16);
         out.extend_from_slice(&e.name);
@@ -455,7 +459,7 @@ fn raw_zip(entries: &[Raw], zip64: bool) -> Vec<u8> {
         u32le(&mut cd, 0);
         u32le(&mut cd, crc);
         u32le(&mut cd, small(len));
-        u32le(&mut cd, small(len));
+        u32le(&mut cd, small(size));
         u16le(&mut cd, e.name.len() as u16);
         u16le(&mut cd, central_extra.len() as u16);
         u16le(&mut cd, 0);
@@ -844,5 +848,45 @@ fn broken_containers_are_errors() {
         &src,
         &["--expand", "corfs"],
         &["d.corfs: x", "CRC-32C mismatch"],
+    );
+}
+
+/// Entries whose declared size is a lie (a "ZIP bomb" declares little and inflates to
+/// much): the declared size is never trusted for an allocation, and reading stops as
+/// soon as the data runs past it.
+#[test]
+fn declared_sizes_are_not_trusted() {
+    use std::io::Write;
+    // 64 MiB of zeros deflate to about 64 KB; declared as 1000 bytes.
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    let zeros = vec![0u8; 1 << 20];
+    for _ in 0..64 {
+        enc.write_all(&zeros).unwrap();
+    }
+    let bomb = enc.finish().unwrap();
+    assert!(bomb.len() < 200 << 10);
+    let mut e = raw(b"bomb.bin", &bomb);
+    e.method = 8;
+    e.size = Some(1000);
+    let s = Scratch::new();
+    let src = s.path("src");
+    write(&src.join("b.zip"), &raw_zip(&[e], false));
+    s.pack_fails(
+        &src,
+        &["--expand", "zip"],
+        &["b.zip: bomb.bin", "longer than its declared size"],
+    );
+
+    // 2^50 bytes declared (ZIP64), 3 stored: reserving the declared size would abort
+    // the process; instead the entry reads short and fails.
+    let mut e = raw(b"huge.bin", b"abc");
+    e.size = Some(1 << 50);
+    let s = Scratch::new();
+    let src = s.path("src");
+    write(&src.join("h.zip"), &raw_zip(&[e], true));
+    s.pack_fails(
+        &src,
+        &["--expand", "zip"],
+        &["h.zip: huge.bin", "shorter than its declared size"],
     );
 }

@@ -27,3 +27,4 @@ bindings/dotnet/**/bin/
 bindings/dotnet/**/obj/
 bindings/dotnet/out/
 *.nupkg
+fuzz/corpus/zip/
