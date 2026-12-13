@@ -29,7 +29,7 @@
   Phase 2（大規模インデックス、キャッシュミス時の検索、部分読み出し、重複排除）と Phase 3（リモートの計数、地理的な局所性）は未着手。
 - CORFS コレクション（順位 10）: 読み出し側を実装した（2026-12-13）。仕様は `spec/collection.md`（ドラフト・未凍結）。
   `Archive::open_collection_mapped` / `_unmapped` / `_remote` / `_url` が同じ `Archive` を返し、C ABI・C++・.NET・ビューアーからも開ける（GDAL プラグインは未対応）。
-  詳細・計数・未検証のことは 10 節。CLI でマニフェストを作り（`corfs collection create`）、確かめ（`corfs collection check`）、
+  開いたままにするアーカイブは既定 128 個まで（LRU。コレクションの `get` は複製を返す）。詳細・計数・未検証のことは 10 節。CLI でマニフェストを作り（`corfs collection create`）、確かめ（`corfs collection check`）、
   `info`・`list`・`cat` で読める（2026-12-13）。
 - 入れ物を展開してのパッキング（順位 9）: 第 1 段階（ZIP と CORFS）を実装した（2026-12-13）。`corfs pack --expand zip,corfs`（`--zip-encoding`）と、
   パスを保って複数のアーカイブを結合する `corfs merge`（`corfs::merge`）。走査は基盤の `PackSource` / `pack_source` に一般化し、`pack_dir` はその上の実装（出力は不変）。
@@ -234,7 +234,10 @@
     `corfs::collection::{Manifest, Row, resolve_url, MAX_MANIFEST_LEN}` を公開。エラーは `Error::Collection`（不正なマニフェスト、欠けた・行と合わないアーカイブ）、
     未知の版は `Error::Corrupt` + `UnsupportedVersion`。全件走査はコレクションでは `Error::Unsupported`。設計の要点は `docs/design.md` 5 節。
   - JSON は自前の厳密なパーサー（依存を足していない）。ファジングのターゲット `manifest`（4 ワーカーで 4 分、約 680 万回、クラッシュなし）。
-  - アーカイブは初めて使うときに開き（単一フライト）、閉じない（上限なし。異なるアーカイブの数まで）。リモートのアーカイブはブロックキャッシュの予算を共有し、先読みは 16 KiB。
+  - アーカイブは使うときに開き（単一フライト）、開いたままにする数に上限がある（2026-12-13。既定 128、`Archive::set_max_open_archives`。近似的な LRU で、
+    超えると最近使っていないものから閉じ、次に使うときに開き直して行と照合する。ヒットは全体のロックを取らない。詳細は `docs/design.md` 5 節）。
+    そのためコレクションの `get`・`get_many` は複製したバイト列を返す（ゼロコピーは `open_file` + `File::as_bytes`。`File` は自分のアーカイブを保つ）。
+    C ABI・C++・.NET は既定値のまま（設定の口は足していない）。リモートのアーカイブはブロックキャッシュの予算を共有し、先読みは 16 KiB。
   - C ABI `corfs_collection_open_mapped` / `_unmapped` / `_url`（`corfs_archive_info` はファイル数と大きさに `CORFS_UNKNOWN`）、C++ `archive::open_collection_*`、
     .NET `CorfsArchive.OpenCollection*`（`FileCount`・`Length` は `null`）、ビューアー（`.json` を開く。`docs/viewer-plan.md`）。
   - CLI（2026-12-13）: `corfs collection create MANIFEST [PATH=ARCHIVE]... [--rows-from FILE|-]` はアーカイブのヘッダーから `size`・`root_crc32c` を埋め、
@@ -266,13 +269,17 @@
   | 行の無い配下のタイル、およびその親の一覧（土台なしの構成） | 0 | 0 |
   | 行が作るディレクトリの `stat` | 0 | 0 |
   | 参考: 先読み 64 KiB（`RemoteOptions::default()`）での初めての 1 枚目 | 3 | 75,737 B |
+  | 閉じたアーカイブを再び使う（ブロックはキャッシュに残っている。先頭 16 KiB + タイル） | 2 | 18,896 B |
+  | 閉じたアーカイブを再び使う（ブロックがキャッシュに無い） | 3 | 26,278 B |
+
+  （下の 2 行は `cargo test -p corfs --test collection open_archives_stay_within_the_limit -- --nocapture`。5 領域・上限 2 または 1。）
 
 - **未検証のこと**: 実際の HTTP サーバー・CDN・オブジェクトストレージ（テストはローカルの HTTP サーバーのみ）、Azure の SAS などクエリの引き継ぎが実際に効くこと、
-  数千〜数万のアーカイブを開いたときのメモリ・ファイル記述子・マップの数（上限を設けていない）、時間（未計測）、16 KiB の先読みの妥当性（実データのルートの大きさ）、
+  実際に数千〜数万のアーカイブを行き来したときの開き直しの頻度と時間（上限のテストは 5〜130 個まで。時間は未計測）、128 という既定値の実測での妥当性、16 KiB の先読みの妥当性（実データのルートの大きさ）、
   ビューアーの実アプリでの操作（モックの Playwright と Rust のテストのみ）。
   .NET の `OpenCollectionUrl` はテスト内の HTTP サーバーで確かめた（クエリの引き継ぎ、欠けたアーカイブが初めて使うときの誤りになること）。
 - **残り**: GDAL プラグインのコレクション対応、マニフェスト自体が大きくなる規模の表現、
-  開いたままにするアーカイブ数の上限（必要になれば。ゼロコピーの `get` と両立させる設計が要る）。
+  C ABI・C++・.NET で開いたままにする数を変える口（必要になれば）。
 
 - **何を**: 複数のアーカイブを 1 つのアーカイブと同じように読めるようにする。
   用語: 複数のアーカイブを 1 つとして読むまとまりを **CORFS コレクション**（以下「コレクション」）、それを定義する小さなファイル（別ファイル、別仕様）を

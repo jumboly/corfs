@@ -42,7 +42,9 @@ if (archive.GetEntry("map/osaka") is { Kind: CorfsEntryKind.Directory })
 - `CorfsArchive.OpenMapped(path)` / `OpenUnmapped(path)` / `OpenUrl(url)`、`FileCount`、`Length`（アーカイブのバイト数）、`IsCaseInsensitive`
 - `CorfsArchive.OpenCollectionMapped(path)` / `OpenCollectionUnmapped(path)` / `OpenCollectionUrl(url)`: コレクション（`spec/collection.md`、複数のアーカイブを 1 つとして読む）の
   マニフェストを開く。戻り値は同じ `CorfsArchive` で、ほかのメンバーはそのまま使える。`FileCount` と `Length` は `null`（数えるには全アーカイブを開く必要があるため）。
-  欠けている・行と合わないアーカイブは、それを初めて使う呼び出しが `InvalidDataException`（「見つからない」にはしない）
+  欠けている・行と合わないアーカイブは、それを初めて使う呼び出しが `InvalidDataException`（「見つからない」にはしない）。
+  開いたままにするアーカイブは 128 個まで（既定値のまま。変える口は無い）で、超えると最近使っていないものから閉じて、次に使うときに開き直す。
+  開いている `CorfsFileStream` は自分のアーカイブを保つので、`UseData` のゼロコピー参照はそのまま使える
 - `GetEntry(path)` → `CorfsEntry?`、`Exists(path)`、`OpenRead(path)` → `CorfsFileStream`、`ReadAllBytes(path)`
 - `EnumerateEntries(directory = "", kinds = All)`、`EnumerateEntries(directory, kinds, afterKind, afterName)`（続きから）
 - `CorfsFileStream`: 読み取り専用・シーク可能な `Stream`。`ReadAt(position, …)`（位置を使わず、複数スレッドから同時に呼べる）。

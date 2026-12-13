@@ -110,7 +110,7 @@ let set = fs.get_many(&["map/osaka/roads.dbf", "map/osaka/roads.shp", "map/osaka
 
 ```rust
 let fs = Archive::open_collection_mapped("world.corfs.json".as_ref())?; // ほかに _unmapped / _remote / _url（feature http）
-let bytes = fs.get("map/kinki/osaka/roads.shp")?;                      // 最も長く一致する行のアーカイブを 1 回だけ引く
+let bytes = fs.get("map/kinki/osaka/roads.shp")?;                      // 最も長く一致する行のアーカイブを 1 回だけ引く（複製したバイト列）
 ```
 
 - パスに最も長く一致する行（パスの区切りで一致）のアーカイブだけを引く。行のパスとその祖先はディレクトリで、どの行にも覆われないパスは（アーカイブを読まずに）無い。
@@ -118,6 +118,9 @@ let bytes = fs.get("map/kinki/osaka/roads.shp")?;                      // 最も
 - マニフェストは CLI の `corfs collection create` で作れる。プログラムで作るなら `collection::Manifest` の `to_json()`（正規の順序で書き出す）。
 - 全件走査（`entries`・`verify`・取り出し・差分）はコレクションには無い（`can_scan()` が偽）。個々のアーカイブに対して行う。
 - 機能の出し分けは `can_scan()`（全件走査）・`is_mapped()`（ゼロコピー）・`collection_rows()`（コレクションの行数）。`header()` などヘッダーの値はコレクションでは `None`。
+- 開いたままにするアーカイブは既定で 128 個まで（`set_max_open_archives(n)` で変える）。超えると最近使っていないものから閉じ、次に使うときに開き直して照合する。
+  そのためコレクションの `get`・`get_many` は、mmap で開いても**複製したバイト列**を返す。ゼロコピーが要るなら `open_file(path)` の `File::as_bytes()`
+  （`File` が自分のアーカイブを開いたまま保つ。上限は「コレクションが保持する数」で、`File` が保つ分はそれを超えうる）。
 
 ## 運用上の前提
 
