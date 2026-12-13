@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -48,6 +49,38 @@ namespace Corfs.Tests
                 Assert.Throws<NotSupportedException>(() => s.UseData(0, static (data, _) => data.Length));
             }
 #endif
+        }
+
+        /// <summary>
+        /// <see cref="CorfsArchive.OpenCollectionUrl"/>: the manifest and its archives over HTTP, the manifest's query
+        /// string carried to the archives' URLs (spec/collection.md §4).
+        /// </summary>
+        [Fact]
+        public void OpensFromUrl()
+        {
+            var files = new Dictionary<string, byte[]>
+            {
+                ["c.corfs.json"] = File.ReadAllBytes(TestArchives.Collection),
+                ["t.corfs"] = File.ReadAllBytes(TestArchives.Main),
+                ["extra.corfs"] = File.ReadAllBytes(Path.Combine(TestArchives.Root, "extra.corfs")),
+            };
+            using var server = new RangeServer(files);
+            using var c = CorfsArchive.OpenCollectionUrl(server.BaseUrl + "c.corfs.json?sig=1#frag");
+            Assert.Null(c.FileCount);
+            Assert.Null(c.Length);
+            Assert.Equal("hello", Encoding.UTF8.GetString(c.ReadAllBytes("a.txt")));
+            Assert.Equal(TestArchives.CTxt, c.ReadAllBytes("dir/sub/c.txt"));
+            Assert.Equal("xx", Encoding.UTF8.GetString(c.ReadAllBytes("extra/x.txt")));
+            Assert.Equal(CorfsEntryKind.Directory, c.GetEntry("extra")!.Kind);
+            Assert.Null(c.GetEntry("extra/none"));
+
+            // A missing archive is an error of its first use, not "no such file".
+            files.Remove("extra.corfs");
+            using var without = new RangeServer(files);
+            using var broken = CorfsArchive.OpenCollectionUrl(without.BaseUrl + "c.corfs.json");
+            Assert.Equal("hello", Encoding.UTF8.GetString(broken.ReadAllBytes("a.txt")));
+            Assert.Equal(CorfsEntryKind.Directory, broken.GetEntry("extra")!.Kind);
+            Assert.Throws<CorfsException>(() => broken.ReadAllBytes("extra/x.txt"));
         }
 
         [Fact]

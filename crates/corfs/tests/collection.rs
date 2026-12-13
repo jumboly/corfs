@@ -1333,6 +1333,24 @@ fn requests_of_a_remote_collection() {
         "{rows:?} {region_size}"
     );
 
+    // Listings whose owner is not open yet: opening it (one 16 KiB prefix holds header
+    // and root) and the index block of the directory.
+    let (a, c) = open_remote(d, &m, RemoteOptions::for_collection());
+    assert_eq!(a.read_dir("tiles/14").unwrap().len(), 3);
+    let parent = c.take();
+    println!(
+        "list the parent, base not open: {} requests, {} bytes",
+        parent.0, parent.1
+    );
+    assert_eq!(a.read_dir("tiles/14/56/25").unwrap().len(), 16);
+    let region_dir = c.take();
+    println!(
+        "list a region's directory, region not open: {} requests, {} bytes",
+        region_dir.0, region_dir.1
+    );
+    assert_eq!(parent.0, 2);
+    assert_eq!(region_dir.0, 2);
+
     // No base row: a path no row covers costs nothing.
     let m2 = write_manifest(
         d,
