@@ -101,6 +101,11 @@ class FileSource:
             self._closed = True
             os.close(self._fd)
 
+    def __del__(self) -> None:
+        # An archive that is never closed must not leak its descriptor.
+        if not getattr(self, "_closed", True):
+            self.close()
+
 
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)\Z")
 
