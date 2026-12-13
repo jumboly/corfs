@@ -49,6 +49,14 @@ export function isUrl(s: string): boolean {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(s.trimStart());
 }
 
+/**
+ * Whether a dropped path opens in the viewer: an archive (`.corfs`) or a collection manifest (`.json`, as
+ * src-tauri/src/remote.rs `is_manifest` decides), ASCII case ignored. Anything else may be a folder to pack.
+ */
+export function isOpenable(path: string): boolean {
+  return /\.(corfs|json)$/i.test(path);
+}
+
 /** The name people recognise an archive by: the file name of a local path (either
  *  separator), or the last segment of a URL's path, decoded, without the query (the
  *  host when the path has none). */

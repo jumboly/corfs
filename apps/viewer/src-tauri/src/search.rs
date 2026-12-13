@@ -298,7 +298,10 @@ mod tests {
             };
             let p = write_entries(dir.path(), name, &refs, &["empty", "地図/空"], ci, 128);
             let a = Archive::open_mapped(&p).unwrap();
-            assert!(a.block_count() > 3, "several index blocks");
+            assert!(
+                a.block_count().unwrap_or_default() > 3,
+                "several index blocks"
+            );
             for (scope, pattern) in [
                 ("", "readme"),
                 ("", "*.png"),

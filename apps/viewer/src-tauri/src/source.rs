@@ -1,5 +1,5 @@
 //! The viewer's two needs on top of `corfs::Archive` that the library leaves to it:
-//! refusing whole-archive scans on a remote archive up front, and reading a bounded
+//! refusing whole-archive scans on a remote archive or a collection up front, and reading a bounded
 //! range of a file.
 //!
 //! What needs a full scan (verify, extract, search) has no remote counterpart in the
@@ -9,10 +9,17 @@
 use crate::error::{AppError, AppResult, ErrorKind};
 use corfs::{Archive, File};
 
-/// `a` if it is local, for the operations that scan it whole.
+/// `a` if it can be scanned whole (a single local archive), for the operations that do.
+/// A collection is refused like a remote archive, with the same kind, so the UI shows
+/// both the same way.
 pub fn local(a: &Archive) -> AppResult<&Archive> {
-    if a.is_local() {
+    if a.can_scan() {
         Ok(a)
+    } else if a.collection_rows().is_some() {
+        Err(AppError::new(
+            ErrorKind::NotForRemote,
+            "not available for a collection (it would read every archive)",
+        ))
     } else {
         Err(AppError::new(
             ErrorKind::NotForRemote,

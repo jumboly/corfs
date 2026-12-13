@@ -32,6 +32,30 @@ pub fn pack_with(
     dst
 }
 
+/// Writes the collection manifest `out_dir/name` with a row per `(path, archive)`
+/// (`archive` in `out_dir`), pinned by each archive's header.
+pub fn manifest(out_dir: &Path, name: &str, rows: &[(&str, &Path)], ci: bool) -> PathBuf {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|(p, a)| {
+            let archive = corfs::Archive::open_mapped(a).unwrap();
+            let h = archive.header().unwrap();
+            let file = a.file_name().unwrap().to_str().unwrap();
+            format!(
+                r#"{{"path": "{p}", "archive": "{file}", "size": {}, "root_crc32c": {}}}"#,
+                h.archive_length, h.root.crc32c
+            )
+        })
+        .collect();
+    let text = format!(
+        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": {ci}, "rows": [{}]}}"#,
+        rows.join(", ")
+    );
+    let dst = out_dir.join(name);
+    std::fs::write(&dst, text).unwrap();
+    dst
+}
+
 pub fn pack(out_dir: &Path, name: &str, files: &[(&str, &[u8])], ci: bool) -> PathBuf {
     pack_with(out_dir, name, files, &[], ci)
 }

@@ -177,7 +177,7 @@ pub fn seek(a: &corfs::Archive, dir: &str, kind: Kind, prefix: &str) -> AppResul
     if prefix.is_empty() || prefix.contains(['/', '\0']) {
         return Ok(None);
     }
-    let ci = a.header().case_insensitive;
+    let ci = a.is_case_insensitive();
     let want = match kind {
         Kind::File => corfs::Kind::File,
         Kind::Dir => corfs::Kind::Dir,
@@ -371,9 +371,9 @@ mod tests {
         let p = write_entries(dir.path(), "big.corfs", &f, &d, ci, 256);
         let raw = Archive::open_mapped(&p).unwrap();
         assert!(
-            raw.block_count() > 20,
+            raw.block_count().unwrap_or_default() > 20,
             "test needs many blocks, got {}",
-            raw.block_count()
+            raw.block_count().unwrap_or_default()
         );
         let expect = expected(&raw, "big");
         let a = raw;

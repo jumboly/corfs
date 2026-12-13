@@ -210,7 +210,7 @@ impl SnapshotCache {
 }
 
 fn cache_key(a: &corfs::Archive, dir: &str) -> String {
-    if a.header().case_insensitive {
+    if a.is_case_insensitive() {
         dir.to_ascii_lowercase()
     } else {
         dir.to_owned()
@@ -261,7 +261,7 @@ pub fn position(
     query: &str,
     exact: bool,
 ) -> AppResult<Option<usize>> {
-    let ci = a.header().case_insensitive;
+    let ci = a.is_case_insensitive();
     match cache.get(a, dir, sort, SORT_LIMIT)? {
         Cached::TooBig => Err(AppError::new(
             ErrorKind::Internal,

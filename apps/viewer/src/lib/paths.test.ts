@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ancestors, archiveName, basename, foldAscii, isUrl, join, normalizeInput, parent, sameName } from './paths';
+import { ancestors, archiveName, basename, foldAscii, isOpenable, isUrl, join, normalizeInput, parent, sameName } from './paths';
 import { hexDump, size } from './format';
 
 describe('paths', () => {
@@ -59,5 +59,17 @@ describe('format', () => {
     const d = hexDump(new Uint8Array([0x41, 0x00, 0x7f, 0x42]));
     expect(d).toBe('00000000  41 00 7f 42' + ' '.repeat(3 * 12 + 1) + '  A..B');
     expect(hexDump(new Uint8Array(17)).split('\n')).toHaveLength(2);
+  });
+});
+
+describe('isOpenable', () => {
+  it('opens archives and collection manifests, not folders or other files', () => {
+    expect(isOpenable('/d/a.corfs')).toBe(true);
+    expect(isOpenable('C:\\d\\A.CORFS')).toBe(true);
+    expect(isOpenable('/d/world.corfs.json')).toBe(true);
+    expect(isOpenable('/d/m.JSON')).toBe(true);
+    expect(isOpenable('/d/photos-2024')).toBe(false);
+    expect(isOpenable('/d/a.corfs.zip')).toBe(false);
+    expect(isOpenable('/d/json')).toBe(false);
   });
 });

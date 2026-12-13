@@ -80,7 +80,10 @@ impl From<corfs::Error> for AppError {
             corfs::Error::Format(F::InvalidPath(_)) | corfs::Error::InvalidInput(_) => {
                 ErrorKind::InvalidPath
             }
-            corfs::Error::Format(_) | corfs::Error::Corrupt { .. } => ErrorKind::Corrupt,
+            // A broken collection (bad manifest, missing or mismatched archive).
+            corfs::Error::Format(_)
+            | corfs::Error::Corrupt { .. }
+            | corfs::Error::Collection(_) => ErrorKind::Corrupt,
             corfs::Error::Unsupported(_) => ErrorKind::NotForRemote,
             _ => ErrorKind::Io,
         };

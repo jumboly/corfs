@@ -134,11 +134,57 @@ impl<S: RangeSource> RangeSource for Counted<S> {
 
 /// Opens the archive at `url` (already [`normalize`]d). Blocks for the first request.
 pub fn open(url: &str) -> AppResult<(Archive, Arc<Stats>)> {
-    let http = HttpSource::with_timeouts(url, CONNECT_TIMEOUT, REQUEST_TIMEOUT).map_err(|e| {
+    open_source(http(url)?)
+}
+
+/// Whether a path or URL names a collection manifest rather than an archive: its file
+/// name (a URL's path, before any query) ends in `.json`, ASCII case ignored. Decided
+/// by name so that opening needs no extra read and a recent entry reopens the same way
+/// (spec/collection.md recommends `name.corfs.json`).
+pub fn is_manifest(path_or_url: &str) -> bool {
+    let name = path_or_url.split(['?', '#']).next().unwrap_or_default();
+    name.len() >= 5
+        && name
+            .get(name.len() - 5..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".json"))
+}
+
+fn http(url: &str) -> AppResult<HttpSource> {
+    HttpSource::with_timeouts(url, CONNECT_TIMEOUT, REQUEST_TIMEOUT).map_err(|e| {
         // The URL parser's verdict (`InvalidInput`), not a failed request.
         AppError::new(ErrorKind::InvalidUrl, e.to_string())
-    })?;
-    open_source(http)
+    })
+}
+
+/// Opens the collection whose manifest is at `url` (already [`normalize`]d): one
+/// request for the manifest; its archives are opened on first use, each through a
+/// counted source, so the counters cover the whole collection. Also returns the
+/// manifest's fingerprint, `collection:<length>:<CRC-32C>` (no extra request).
+pub fn open_collection(url: &str) -> AppResult<(Archive, Arc<Stats>, String)> {
+    let stats = Arc::new(Stats::default());
+    let manifest = Counted {
+        inner: http(url)?,
+        stats: stats.clone(),
+    };
+    let text = manifest.read_prefix(corfs::collection::MAX_MANIFEST_LEN + 1)?;
+    let fingerprint = format!(
+        "collection:{}:{:08x}",
+        text.len(),
+        corfs_core::crc32c(&text)
+    );
+    let (base, counter) = (url.to_owned(), stats.clone());
+    let archive = Archive::open_collection_remote(
+        &text,
+        move |r| {
+            Ok(Counted {
+                inner: http(&corfs::collection::resolve_url(&base, r))
+                    .map_err(|e| corfs::Error::InvalidInput(e.message))?,
+                stats: counter.clone(),
+            })
+        },
+        RemoteOptions::for_collection(),
+    )?;
+    Ok((archive, stats, fingerprint))
 }
 
 fn open_source(source: impl RangeSource + 'static) -> AppResult<(Archive, Arc<Stats>)> {
@@ -233,6 +279,69 @@ mod tests {
         }
         assert!(has_query("https://h/a.corfs?sig=1"));
         assert!(!has_query("https://h/a.corfs"));
+    }
+
+    #[test]
+    fn manifests_are_told_by_name() {
+        for yes in [
+            "/d/world.corfs.json",
+            "m.JSON",
+            "https://h/m.corfs.json?sig=1",
+            "https://h/m.json#x",
+        ] {
+            assert!(is_manifest(yes), "{yes}");
+        }
+        for no in [
+            "/d/a.corfs",
+            "https://h/a.corfs?x=.json",
+            "json",
+            "/d/.jsonx",
+        ] {
+            assert!(!is_manifest(no), "{no}");
+        }
+    }
+
+    /// A collection by URL: one request opens it (the manifest), the counters cover
+    /// every archive, the query string reaches the archives, and the scans are refused.
+    #[test]
+    fn a_collection_by_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = pack(
+            dir.path(),
+            "base.corfs",
+            &[("a/x.txt", b"base"), ("b.txt", b"b")],
+            false,
+        );
+        let a = pack(dir.path(), "a-v2.corfs", &[("a/x.txt", b"v2")], false);
+        let m =
+            crate::testutil::manifest(dir.path(), "m.corfs.json", &[("", &base), ("a", &a)], false);
+        let s = Server::start(m.clone());
+        let reg = crate::registry::Registry::default();
+        let url = format!("{}?tok=1", s.url("m.corfs.json"));
+        let (id, info) = reg.open_url(&url, None).unwrap();
+        assert!(info.remote && !info.scannable);
+        assert_eq!(info.collection_rows, Some(2));
+        assert!(info.fingerprint.starts_with("collection:"));
+        let o = reg.get(id).unwrap();
+        assert_eq!(o.stats().unwrap().requests, 1, "the manifest only");
+        assert_eq!(
+            o.archive.get("a/x.txt").unwrap().as_deref(),
+            Some(&b"v2"[..])
+        );
+        assert_eq!(o.archive.get("b.txt").unwrap().as_deref(), Some(&b"b"[..]));
+        assert_eq!(s.requests(), o.stats().unwrap().requests);
+        assert_eq!(
+            crate::source::local(&o.archive).err().unwrap().kind,
+            ErrorKind::NotForRemote
+        );
+        // The same manifest reopens; another does not.
+        reg.open_url(&url, Some(&info.fingerprint)).unwrap();
+        assert_eq!(
+            reg.open_url(&url, Some("collection:1:00000000"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Changed
+        );
     }
 
     #[test]
@@ -340,7 +449,7 @@ mod tests {
         let stats = || o.stats().unwrap();
         assert!(info.remote);
         assert_eq!(info.path, s.url("a.corfs"), "fragment dropped");
-        assert_eq!(info.file_count, 3002);
+        assert_eq!(info.file_count, Some(3002));
         assert_eq!(
             info.gdal_prefix.as_deref(),
             Some(format!("/vsicorfs//vsicurl/{}", s.url("a.corfs")).as_str())
@@ -408,7 +517,7 @@ mod tests {
         // A local archive has no remote statistics.
         let (lid, _) = reg.open(&p, None).unwrap();
         assert!(reg.get(lid).unwrap().stats().is_none());
-        assert!(reg.get(lid).unwrap().archive.is_local());
+        assert!(reg.get(lid).unwrap().archive.can_scan());
     }
 
     /// One page of a large directory reads the blocks that hold that page, not the
@@ -430,10 +539,13 @@ mod tests {
         let used = after.requests - before.requests;
         eprintln!(
             "count: {} index blocks; first page of 500: {used} requests, {} bytes",
-            info.block_count,
+            info.block_count.unwrap(),
             after.bytes - before.bytes
         );
-        assert!(info.block_count >= 8, "the directory spans many blocks");
+        assert!(
+            info.block_count.unwrap() >= 8,
+            "the directory spans many blocks"
+        );
         // Folders come first, and the subdirectory range lies after every file of the
         // directory in key order (another block here): one request for it, one for the
         // block holding the first files.
@@ -480,12 +592,12 @@ mod tests {
         eprintln!(
             "count: archive {len} bytes, {} index blocks, index {} bytes; \
              load {n} entries for sorting: {} requests, {} bytes",
-            info.block_count,
-            info.index_bytes,
+            info.block_count.unwrap(),
+            info.index_bytes.unwrap(),
             after.requests - open.requests,
             after.bytes - open.bytes,
         );
         // Every block holding the directory once, nothing more.
-        assert!(after.requests - open.requests <= info.block_count as u64);
+        assert!(after.requests - open.requests <= info.block_count.unwrap() as u64);
     }
 }
