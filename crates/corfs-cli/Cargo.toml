@@ -22,6 +22,14 @@ crc32fast = "1"
 encoding_rs = "0.8"
 # Nested containers are copied out to temporary files, removed on drop.
 tempfile = "3"
+# `--expand mbtiles`: SQLite, compiled in (`bundled`) so that the tool does not depend
+# on the system's library. `cache` keeps the per-tile query prepared.
+rusqlite = { version = "0.40", default-features = false, features = ["bundled", "cache"], optional = true }
+
+[features]
+default = ["mbtiles"]
+mbtiles = ["dep:rusqlite"]
+
 [dev-dependencies]
 # Writes the ZIP files the tests expand: an implementation independent of `src/zip.rs`.
 zip = { version = "7", default-features = false, features = ["deflate-flate2"] }

@@ -1,5 +1,7 @@
 mod collection;
 mod expand;
+#[cfg(feature = "mbtiles")]
+mod mbtiles;
 mod pmtiles;
 mod tiles;
 mod zip;
@@ -53,7 +55,7 @@ enum Cmd {
         /// encoding label). Without it such a name is an error
         #[arg(long, value_name = "ENCODING")]
         zip_encoding: Option<String>,
-        /// Tiles of expanded PMTiles: stored as they are (keep, the
+        /// Tiles of expanded PMTiles and MBTiles: stored as they are (keep, the
         /// default; header.json says how they are compressed), or gzip decompressed
         #[arg(long, value_enum, value_name = "HOW")]
         tile_compression: Option<tiles::TileCompression>,
@@ -228,9 +230,18 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 Some(label) => Some(expand::encoding(&label)?),
                 None => None,
             };
-            if tile_compression.is_some() && !expand.contains(&expand::Kind::Pmtiles) {
+            let tilesets =
+                expand.contains(&expand::Kind::Pmtiles) || expand.contains(&expand::Kind::Mbtiles);
+            if tile_compression.is_some() && !tilesets {
                 return Err(Error::InvalidInput(
-                    "--tile-compression applies to --expand pmtiles only".into(),
+                    "--tile-compression applies to --expand pmtiles and mbtiles only".into(),
+                ));
+            }
+            if cfg!(not(feature = "mbtiles")) && expand.contains(&expand::Kind::Mbtiles) {
+                return Err(Error::InvalidInput(
+                    "--expand mbtiles: this corfs was built without MBTiles support \
+                     (the `mbtiles` cargo feature of corfs-cli)"
+                        .into(),
                 ));
             }
             let s = with_progress(progress, |p| {

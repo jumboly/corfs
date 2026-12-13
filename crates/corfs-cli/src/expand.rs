@@ -1,5 +1,5 @@
 //! `corfs pack --expand`: a [`PackSource`] over a directory in which containers (ZIP,
-//! CORFS, PMTiles) read as directories named after them without the extension
+//! CORFS, PMTiles, MBTiles) read as directories named after them without the extension
 //! (`roads.zip` → `roads/…`), nested containers included. A tileset reads as its tiles
 //! and two JSON files (see `tiles`).
 //!
@@ -31,6 +31,8 @@ pub enum Kind {
     Zip,
     Corfs,
     Pmtiles,
+    /// Needs the `mbtiles` cargo feature (on by default)
+    Mbtiles,
 }
 
 impl Kind {
@@ -39,6 +41,7 @@ impl Kind {
             Kind::Zip => ".zip",
             Kind::Corfs => ".corfs",
             Kind::Pmtiles => ".pmtiles",
+            Kind::Mbtiles => ".mbtiles",
         }
     }
 
@@ -51,6 +54,7 @@ impl Kind {
             // `PMTiles` and a version for v3, `PM` and a 16-bit version before: an old
             // version is then refused by name rather than as "not a PMTiles archive".
             Kind::Pmtiles => head.starts_with(b"PM"),
+            Kind::Mbtiles => head.starts_with(b"SQLite format 3\0"),
         }
     }
 
@@ -59,6 +63,7 @@ impl Kind {
             Kind::Zip => "a ZIP archive",
             Kind::Corfs => "a CORFS archive",
             Kind::Pmtiles => "a PMTiles archive",
+            Kind::Mbtiles => "an MBTiles (SQLite) file",
         }
     }
 }
@@ -352,7 +357,7 @@ impl Expand {
                 }
                 f(&mut &data[..]).map_err(|e| reading(&label(), e))
             }
-            Node::Tile(t, _, row) => t.read_tile(row, f).map_err(|e| reading(&label(), e)),
+            Node::Tile(t, z, row) => t.read_tile(*z, row, f).map_err(|e| reading(&label(), e)),
             Node::TilesJson(t, true) => f(&mut t.header_json.as_bytes()),
             Node::TilesJson(t, false) => t.read_metadata(f).map_err(|e| reading(&label(), e)),
             Node::Fs(p) => {
@@ -453,6 +458,16 @@ impl Expand {
                     .map_err(|e| at(&label, e.into()))?;
                 Node::Tiles(Rc::new(t))
             }
+            #[cfg(feature = "mbtiles")]
+            Kind::Mbtiles => {
+                let decompress = self.tile_compression == TileCompression::Decompress;
+                let t = Tileset::open_mbtiles(label.clone(), &path, temp, decompress)
+                    .map_err(|e| at(&label, e.into()))?;
+                Node::Tiles(Rc::new(t))
+            }
+            // `main` refuses `--expand mbtiles` in a build without the feature.
+            #[cfg(not(feature = "mbtiles"))]
+            Kind::Mbtiles => return Err(Error::Unsupported("MBTiles")),
         })
     }
 }

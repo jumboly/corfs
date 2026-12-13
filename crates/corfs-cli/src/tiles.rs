@@ -1,4 +1,4 @@
-//! Tilesets (PMTiles) read as a directory for `--expand`:
+//! Tilesets (PMTiles, MBTiles) read as a directory for `--expand`:
 //!
 //! ```text
 //! header.json      what a server needs to serve the tiles (type, compression, zooms)
@@ -8,13 +8,15 @@
 //!
 //! The walk asks for one directory at a time in name order, which for numbers is not
 //! the containers' order (`10` sorts before `9`, and PMTiles orders tiles along a
-//! Hilbert curve). So a tileset keeps its list of tiles (the directory entries), and
-//! when the walk lists a zoom level,
+//! Hilbert curve). So a tileset keeps its list of tiles (PMTiles: the directory
+//! entries; MBTiles: the database's own index), and when the walk lists a zoom level,
 //! the tiles of that level are gathered into a table sorted by column and row, held
 //! while the walk is inside that level: 12 bytes per tile of the level.
 
 use crate::pmtiles;
 use flate2::read::GzDecoder;
+#[cfg(feature = "mbtiles")]
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};
 
@@ -61,6 +63,12 @@ pub enum Source {
         file: File,
         header: pmtiles::Header,
         entries: Vec<pmtiles::Entry>,
+    },
+    #[cfg(feature = "mbtiles")]
+    Mbtiles {
+        db: crate::mbtiles::Mbtiles,
+        /// `metadata.json`, made from the metadata table.
+        metadata_json: String,
     },
 }
 
@@ -117,6 +125,28 @@ impl HeaderInfo {
             arr(self.center.as_ref().map(|c| &c[..])),
         )
     }
+}
+
+/// `s` as a JSON string.
+#[cfg(feature = "mbtiles")]
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The extension and `header.json` name of a PMTiles tile type; unknown types are an
@@ -220,6 +250,101 @@ impl Tileset {
         })
     }
 
+    #[cfg(feature = "mbtiles")]
+    pub fn open_mbtiles(
+        label: String,
+        path: &std::path::Path,
+        temp: Option<tempfile::NamedTempFile>,
+        decompress: bool,
+    ) -> io::Result<Tileset> {
+        let m = crate::mbtiles::Mbtiles::open(path)?;
+        let meta = m.metadata()?;
+        let text = |name: &str| {
+            meta.iter().find(|(n, _)| n == name).map(|(_, v)| match v {
+                crate::mbtiles::Value::Text(s) => s.clone(),
+                crate::mbtiles::Value::Number(s) => s.clone(),
+            })
+        };
+        let format = text("format").ok_or_else(|| bad("the metadata has no format"))?;
+        // `pbf` is the MBTiles name for Mapbox Vector Tiles, which PMTiles calls `mvt`:
+        // one name for the same tiles, whichever container they came from.
+        let (ext, tile_type) = match format.as_str() {
+            "pbf" => ("mvt", "mvt"),
+            "png" => ("png", "png"),
+            "jpg" => ("jpg", "jpeg"),
+            "webp" => ("webp", "webp"),
+            f => {
+                return Err(bad(format!(
+                    "format {} is unknown (pbf, png, jpg or webp), so the tiles' file \
+                     extension is too",
+                    json_string(f)
+                )));
+            }
+        };
+        let numbers = |name: &str, n: usize| -> io::Result<Option<Vec<f64>>> {
+            let Some(s) = text(name) else {
+                return Ok(None);
+            };
+            let v: Vec<f64> = s
+                .split(',')
+                .map(|p| p.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+                .collect::<Option<_>>()
+                .filter(|v: &Vec<f64>| v.len() == n)
+                .ok_or_else(|| {
+                    bad(format!(
+                        "metadata {name} is {}, not {n} numbers separated by commas",
+                        json_string(&s)
+                    ))
+                })?;
+            Ok(Some(v))
+        };
+        let bounds = numbers("bounds", 4)?.map(|v| [v[0], v[1], v[2], v[3]]);
+        let center = numbers("center", 3)?.map(|v| [v[0], v[1], v[2]]);
+        let zooms = m.zooms()?;
+        // MBTiles does not say whether tiles are compressed (vector tiles are gzip by
+        // convention, not always): the first tile decides, and every tile is then
+        // checked against it as it is read, so `header.json` cannot be wrong.
+        let stored = match m.first_tile()? {
+            Some(t) if t.starts_with(&[0x1f, 0x8b]) => Stored::Gzip,
+            _ => Stored::None,
+        };
+        check_decompress(stored, decompress)?;
+        let after = if decompress { Stored::None } else { stored };
+        let header_json = HeaderInfo {
+            container: "mbtiles",
+            tile_type,
+            tile_compression: after.name(),
+            minzoom: zooms.first().copied(),
+            maxzoom: zooms.last().copied(),
+            bounds,
+            center,
+        }
+        .to_json();
+        let mut metadata_json = String::from("{");
+        for (i, (name, value)) in meta.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "," };
+            let v = match value {
+                crate::mbtiles::Value::Text(s) => json_string(s),
+                crate::mbtiles::Value::Number(s) => s.clone(),
+            };
+            let _ = write!(metadata_json, "{sep}\n  {}: {v}", json_string(name));
+        }
+        metadata_json.push_str(if meta.is_empty() { "}\n" } else { "\n}\n" });
+        Ok(Tileset {
+            label,
+            ext,
+            zooms,
+            header_json,
+            stored,
+            decompress,
+            source: Source::Mbtiles {
+                db: m,
+                metadata_json,
+            },
+            _temp: temp,
+        })
+    }
+
     /// The tiles of zoom level `z`, sorted by column and row.
     pub fn zoom(&self, z: u8) -> io::Result<Vec<Row>> {
         let mut rows = Vec::new();
@@ -249,14 +374,37 @@ impl Tileset {
                 }
                 rows.sort_unstable();
             }
+            #[cfg(feature = "mbtiles")]
+            Source::Mbtiles { db, .. } => {
+                db.zoom(z, &mut |x, y| {
+                    if rows.len() == rows.capacity() {
+                        let more = rows.len().max(1024) as u64;
+                        reserve(&mut rows, more, z)?;
+                    }
+                    rows.push(Row { x, y, entry: 0 });
+                    Ok(())
+                })?;
+                rows.sort_unstable();
+                if let Some(w) = rows.windows(2).find(|w| w[0] == w[1]) {
+                    return Err(bad(format!(
+                        "tile {z}/{}/{} (tile_row {}) is in the tiles table more than once",
+                        w[0].x,
+                        w[0].y,
+                        ((1u64 << z) - 1 - u64::from(w[0].y))
+                    )));
+                }
+            }
         }
         Ok(rows)
     }
 
-    /// Calls `f` with tile `row`, as `--tile-compression` asks, checking that
+    /// Calls `f` with tile `row` of zoom `z`, as `--tile-compression` asks, checking that
     /// it is compressed as `header.json` says.
+    // PMTiles finds a tile by its entry alone; MBTiles needs the zoom.
+    #[cfg_attr(not(feature = "mbtiles"), allow(unused_variables))]
     pub fn read_tile(
         &self,
+        z: u8,
         row: &Row,
         f: &mut dyn FnMut(&mut dyn Read) -> corfs::Result<()>,
     ) -> corfs::Result<()> {
@@ -271,6 +419,11 @@ impl Tileset {
                     .ok_or_else(|| bad("tile entry"))?;
                 let r = pmtiles::tile(file, header, e)?;
                 self.deliver(r, f)
+            }
+            #[cfg(feature = "mbtiles")]
+            Source::Mbtiles { db, .. } => {
+                let data = db.tile(z, row.x, row.y)?;
+                self.deliver(&data[..], f)
             }
         }
     }
@@ -289,6 +442,7 @@ impl Tileset {
             }
         }
         let gzip = n == 2 && head == [0x1f, 0x8b];
+        // An empty tile (MBTiles allows them) is neither, and stays empty.
         if n > 0 {
             match self.stored {
                 Stored::None if gzip => {
@@ -321,6 +475,8 @@ impl Tileset {
     ) -> corfs::Result<()> {
         match &self.source {
             Source::Pmtiles { file, header, .. } => f(&mut pmtiles::metadata(file, header)?),
+            #[cfg(feature = "mbtiles")]
+            Source::Mbtiles { metadata_json, .. } => f(&mut metadata_json.as_bytes()),
         }
     }
 }

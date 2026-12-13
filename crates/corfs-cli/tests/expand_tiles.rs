@@ -1,11 +1,11 @@
-//! `corfs pack --expand pmtiles`: a tileset becomes `header.json`,
+//! `corfs pack --expand pmtiles,mbtiles`: a tileset becomes `header.json`,
 //! `metadata.json` and `{z}/{x}/{y}.{ext}` (XYZ). Packing a directory with tilesets in
 //! it must give the same bytes as packing the same directory with the tilesets
 //! expanded by hand, and every refusal must leave nothing behind.
 //!
 //! PMTiles files are written by the `pmtiles` crate (an implementation independent of
 //! the CLI's reader) or, for what no writer produces (damage, old versions, deep
-//! leaves), byte by byte.
+//! leaves), byte by byte. MBTiles files are made with SQLite here.
 
 mod common;
 
@@ -159,11 +159,159 @@ impl Pm {
     }
 }
 
+/// An MBTiles file to make with SQLite.
+#[cfg(feature = "mbtiles")]
+#[derive(Clone)]
+struct Mb {
+    /// Tiles through a view over `map` and `images` (as some writers do) instead of a
+    /// table.
+    view: bool,
+    metadata: Vec<(&'static str, rusqlite::types::Value)>,
+    tiles: Vec<T>,
+    ext: &'static str,
+    /// `header.json` as expected (for `keep`; `decompress` says "none").
+    header: String,
+}
+
+#[cfg(feature = "mbtiles")]
+fn text(s: &str) -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(s.into())
+}
+
+#[cfg(feature = "mbtiles")]
+fn mb(format: &'static str, view: bool, tiles: Vec<T>) -> Mb {
+    let gzip = tiles.first().is_some_and(|t| t.stored != t.plain);
+    let (ext, tile_type) = match format {
+        "pbf" => ("mvt", "mvt"),
+        "jpg" => ("jpg", "jpeg"),
+        f => (f, f),
+    };
+    let (lo, hi) = (
+        tiles.iter().map(|t| t.z).min(),
+        tiles.iter().map(|t| t.z).max(),
+    );
+    let z = |v: Option<u8>| v.map_or("null".to_string(), |v| v.to_string());
+    Mb {
+        view,
+        metadata: vec![
+            ("name", text("test")),
+            ("format", text(format)),
+            ("bounds", text("-1.5,-1.25,1.5,1.25")),
+            ("center", text("0.5, -0.75, 3")),
+            ("minzoom", rusqlite::types::Value::Integer(0)),
+            ("version", rusqlite::types::Value::Real(1.5)),
+            ("description", text("quote \" backslash \\ newline\n 日本")),
+        ],
+        tiles,
+        ext,
+        header: format!(
+            "{{\n  \"container\": \"mbtiles\",\n  \"tile_type\": \"{tile_type}\",\n  \
+             \"tile_compression\": \"{}\",\n  \"minzoom\": {},\n  \"maxzoom\": {},\n  \
+             \"bounds\": [-1.5, -1.25, 1.5, 1.25],\n  \"center\": [0.5, -0.75, 3]\n}}\n",
+            if gzip { "gzip" } else { "none" },
+            z(lo),
+            z(hi)
+        ),
+    }
+}
+
+#[cfg(feature = "mbtiles")]
+impl Mb {
+    fn bytes(&self) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.mbtiles");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        // `value` without a type: with TEXT affinity SQLite would turn the numbers
+        // into text, and the numbers are part of what is tested.
+        c.execute_batch("CREATE TABLE metadata (name TEXT, value);")
+            .unwrap();
+        for (n, v) in &self.metadata {
+            c.execute("INSERT INTO metadata VALUES (?1, ?2)", (n, v))
+                .unwrap();
+        }
+        // MBTiles rows count from the bottom (TMS).
+        let row = |t: &T| (1i64 << t.z) - 1 - i64::from(t.y);
+        if self.view {
+            c.execute_batch(
+                "CREATE TABLE map (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_id TEXT);
+                 CREATE TABLE images (tile_data BLOB, tile_id TEXT);
+                 CREATE VIEW tiles AS SELECT map.zoom_level AS zoom_level,
+                   map.tile_column AS tile_column, map.tile_row AS tile_row,
+                   images.tile_data AS tile_data
+                   FROM map JOIN images ON images.tile_id = map.tile_id;",
+            )
+            .unwrap();
+            let mut ids: BTreeMap<&[u8], usize> = BTreeMap::new();
+            for t in &self.tiles {
+                let n = ids.len();
+                let id = *ids.entry(&t.stored).or_insert(n);
+                if id == n {
+                    c.execute(
+                        "INSERT INTO images VALUES (?1, ?2)",
+                        (&t.stored, id.to_string()),
+                    )
+                    .unwrap();
+                }
+                c.execute(
+                    "INSERT INTO map VALUES (?1, ?2, ?3, ?4)",
+                    (t.z, t.x, row(t), id.to_string()),
+                )
+                .unwrap();
+            }
+        } else {
+            c.execute_batch(
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);",
+            )
+            .unwrap();
+            for t in &self.tiles {
+                c.execute(
+                    "INSERT INTO tiles VALUES (?1, ?2, ?3, ?4)",
+                    (t.z, t.x, row(t), &t.stored),
+                )
+                .unwrap();
+            }
+        }
+        drop(c);
+        fs::read(path).unwrap()
+    }
+
+    /// The metadata table as `metadata.json`, by hand: sorted by name, one per line.
+    fn metadata_json(&self) -> String {
+        let mut m: Vec<(&str, String)> = self
+            .metadata
+            .iter()
+            .map(|(n, v)| {
+                let v = match v {
+                    rusqlite::types::Value::Text(s) => format!(
+                        "\"{}\"",
+                        s.replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('\n', "\\n")
+                    ),
+                    rusqlite::types::Value::Integer(i) => i.to_string(),
+                    rusqlite::types::Value::Real(f) => f.to_string(),
+                    _ => unreachable!(),
+                };
+                (*n, v)
+            })
+            .collect();
+        m.sort();
+        let body: Vec<String> = m.iter().map(|(n, v)| format!("  \"{n}\": {v}")).collect();
+        if body.is_empty() {
+            "{}\n".into()
+        } else {
+            format!("{{\n{}\n}}\n", body.join(",\n"))
+        }
+    }
+}
+
 /// One item of a test tree.
 enum N {
     F(Vec<u8>),
     Zip(Vec<(&'static str, N)>),
     Pm(Pm),
+    #[cfg(feature = "mbtiles")]
+    Mb(Mb),
 }
 
 fn f(s: &str) -> N {
@@ -188,6 +336,8 @@ fn container_bytes(n: &N) -> Vec<u8> {
             w.finish().unwrap().into_inner()
         }
         N::Pm(p) => p.bytes(),
+        #[cfg(feature = "mbtiles")]
+        N::Mb(m) => m.bytes(),
     }
 }
 
@@ -221,6 +371,18 @@ fn put_expanded(root: &Path, items: &[(&str, N)], decompress: bool) {
                 );
                 write(&dir.join("metadata.json"), pm.metadata.as_bytes());
                 put_tiles(&dir, &pm.tiles, pm.ext(), decompress);
+            }
+            #[cfg(feature = "mbtiles")]
+            N::Mb(mb) => {
+                let dir = root.join(stem(p));
+                let header = if decompress {
+                    mb.header.replace("\"gzip\"", "\"none\"")
+                } else {
+                    mb.header.clone()
+                };
+                write(&dir.join("header.json"), header.as_bytes());
+                write(&dir.join("metadata.json"), mb.metadata_json().as_bytes());
+                put_tiles(&dir, &mb.tiles, mb.ext, decompress);
             }
         }
     }
@@ -349,6 +511,11 @@ fn nested_and_mixed_tilesets() {
     ];
     #[allow(unused_mut)]
     let mut kinds = "zip,pmtiles".to_string();
+    #[cfg(feature = "mbtiles")]
+    {
+        inner.push(("inner2.mbtiles", N::Mb(mb("pbf", false, small()))));
+        kinds.push_str(",mbtiles");
+    }
     same_as_by_hand(
         &[
             ("outer.zip", N::Zip(inner)),
@@ -878,6 +1045,259 @@ fn pmtiles_refusals() {
     s.pack_fails(
         &src,
         &["--expand", "zip", "--tile-compression", "keep"],
-        &["--tile-compression applies to --expand pmtiles only"],
+        &["--tile-compression applies to --expand pmtiles and mbtiles only"],
     );
+}
+
+#[cfg(not(feature = "mbtiles"))]
+#[test]
+fn mbtiles_needs_the_feature() {
+    let s = Scratch::new();
+    let src = s.path("src");
+    write(&src.join("a"), b"a");
+    s.pack_fails(
+        &src,
+        &["--expand", "mbtiles"],
+        &["without MBTiles support", "`mbtiles` cargo feature"],
+    );
+}
+
+#[cfg(feature = "mbtiles")]
+mod mbtiles {
+    use super::*;
+
+    #[test]
+    fn mbtiles_same_as_by_hand() {
+        let coords = pyramid(0, 3);
+        let mut sparse: Vec<_> = pyramid(4, 5).into_iter().step_by(5).collect();
+        sparse.push((9, 511, 0));
+        let mut no_bounds = mb("png", false, tiles(&[(1, 0, 0)], false));
+        no_bounds
+            .metadata
+            .retain(|(n, _)| *n != "bounds" && *n != "center");
+        no_bounds.header = no_bounds
+            .header
+            .replace("[-1.5, -1.25, 1.5, 1.25]", "null")
+            .replace("[0.5, -0.75, 3]", "null");
+        let mut empty = mb("pbf", false, vec![]);
+        empty.metadata.retain(|(n, _)| *n == "format");
+        empty.header = empty
+            .header
+            .replace("[-1.5, -1.25, 1.5, 1.25]", "null")
+            .replace("[0.5, -0.75, 3]", "null");
+        same_as_by_hand(
+            &[
+                (
+                    "pbf-gzip.mbtiles",
+                    N::Mb(mb("pbf", false, tiles(&coords, true))),
+                ),
+                (
+                    "pbf-plain.mbtiles",
+                    N::Mb(mb("pbf", true, tiles(&sparse, false))),
+                ),
+                (
+                    "png.mbtiles",
+                    N::Mb(mb("png", true, with_runs(&coords, false))),
+                ),
+                (
+                    "JPG.MBTILES",
+                    N::Mb(mb("jpg", false, tiles(&sparse, false))),
+                ),
+                (
+                    "webp.mbtiles",
+                    N::Mb(mb("webp", false, tiles(&coords, false))),
+                ),
+                ("bare.mbtiles", N::Mb(no_bounds)),
+                ("empty.mbtiles", N::Mb(empty)),
+                ("png.txt", f("beside")),
+            ],
+            "mbtiles",
+        );
+    }
+
+    /// MBTiles rows count from the bottom; the expanded tree counts from the top.
+    #[test]
+    fn rows_are_flipped_to_xyz() {
+        let mut m = mb("png", false, vec![]);
+        m.tiles = vec![T {
+            z: 2,
+            x: 1,
+            y: 0,
+            plain: b"top".to_vec(),
+            stored: b"top".to_vec(),
+        }];
+        let s = Scratch::new();
+        let src = s.path("src");
+        write(&src.join("m.mbtiles"), &m.bytes());
+        // The tile is stored at tile_row 3 (the top row of zoom 2).
+        let c = rusqlite::Connection::open(src.join("m.mbtiles")).unwrap();
+        let row: i64 = c
+            .query_row("SELECT tile_row FROM tiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row, 3);
+        drop(c);
+        let ar = s.path("out/m.corfs");
+        s.pack_ok(&src, &ar, &["--expand", "mbtiles"]);
+        let got = read_back(&ar);
+        assert_eq!(got["m/2/1/0.png"], b"top");
+    }
+
+    /// The database is not written to: no journal, WAL or shared-memory file appears,
+    /// and its bytes stay as they were, including a database in WAL mode.
+    #[test]
+    fn the_database_is_left_alone() {
+        let s = Scratch::new();
+        let src = s.path("src");
+        let m = mb("pbf", false, tiles(&pyramid(0, 2), true));
+        write(&src.join("m.mbtiles"), &m.bytes());
+        let c = rusqlite::Connection::open(src.join("m.mbtiles")).unwrap();
+        let mode: String = c
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        drop(c);
+        let names = || {
+            let mut v: Vec<_> = fs::read_dir(&src)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names(), ["m.mbtiles"]);
+        let before = fs::read(src.join("m.mbtiles")).unwrap();
+        let ar = s.path("out/m.corfs");
+        s.pack_ok(&src, &ar, &["--expand", "mbtiles"]);
+        assert_eq!(names(), ["m.mbtiles"]);
+        assert!(fs::read(src.join("m.mbtiles")).unwrap() == before);
+        fs::remove_file(ar).unwrap();
+
+        // A write-ahead log with contents could hold tiles the main file lacks.
+        write(&src.join("m.mbtiles-wal"), b"pending");
+        s.pack_fails(
+            &src,
+            &["--expand", "mbtiles"],
+            &["m.mbtiles-wal", "not empty"],
+        );
+    }
+
+    fn mbtiles_fails(m: &Mb, needles: &[&str]) {
+        let bytes = m.bytes();
+        mbtiles_bytes_fail(&bytes, needles);
+    }
+
+    fn mbtiles_bytes_fail(bytes: &[u8], needles: &[&str]) {
+        let s = Scratch::new();
+        let src = s.path("src");
+        write(&src.join("bad.mbtiles"), bytes);
+        let mut n = needles.to_vec();
+        n.push("bad.mbtiles");
+        s.pack_fails(&src, &["--expand", "mbtiles"], &n);
+        let s = Scratch::new();
+        let src = s.path("src");
+        write(
+            &src.join("outer.zip"),
+            &container_bytes(&N::Zip(vec![("bad.mbtiles", N::F(bytes.to_vec()))])),
+        );
+        n.pop();
+        n.push("outer.zip: bad.mbtiles");
+        s.pack_fails(&src, &["--expand", "zip,mbtiles"], &n);
+    }
+
+    /// An MBTiles file changed with SQL after it was made.
+    fn altered(m: &Mb, sql: &str) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.mbtiles");
+        fs::write(&p, m.bytes()).unwrap();
+        let c = rusqlite::Connection::open(&p).unwrap();
+        c.execute_batch(sql).unwrap();
+        drop(c);
+        fs::read(p).unwrap()
+    }
+
+    #[test]
+    fn damaged_mbtiles_are_errors() {
+        let base = || mb("png", false, tiles(&[(1, 0, 0), (1, 1, 1)], false));
+        let cases: Vec<(&str, &str, &[&str])> = vec![
+            (
+                "duplicate",
+                "INSERT INTO tiles VALUES (1, 0, 1, x'00');",
+                &["tile 1/0/0 (tile_row 1) is in the tiles table more than once"],
+            ),
+            (
+                "column out of range",
+                "INSERT INTO tiles VALUES (1, 2, 0, x'00');",
+                &["tile_column 2 of a tile of zoom level 1 is outside 0 to 1"],
+            ),
+            (
+                "negative row",
+                "INSERT INTO tiles VALUES (1, 0, -1, x'00');",
+                &["tile_row -1"],
+            ),
+            (
+                "zoom too large",
+                "INSERT INTO tiles VALUES (32, 0, 0, x'00');",
+                &["zoom_level 32 is outside 0 to 31"],
+            ),
+            (
+                "NULL zoom",
+                "INSERT INTO tiles VALUES (NULL, 0, 0, x'00');",
+                &["has no zoom_level"],
+            ),
+            (
+                "NULL column",
+                "INSERT INTO tiles VALUES (0, NULL, 0, x'00');",
+                &["has no tile_column"],
+            ),
+            (
+                "NULL data",
+                "INSERT INTO tiles VALUES (0, 0, 0, NULL);",
+                &["0/0/0.png", "tile_data is NULL"],
+            ),
+            (
+                "text zoom",
+                "INSERT INTO tiles VALUES ('one', 0, 0, x'00');",
+                &["not an integer"],
+            ),
+            (
+                "no format",
+                "DELETE FROM metadata WHERE name = 'format';",
+                &["has no format"],
+            ),
+            (
+                "unknown format",
+                "UPDATE metadata SET value = 'pdf' WHERE name = 'format';",
+                &["format \"pdf\" is unknown"],
+            ),
+            (
+                "duplicate metadata",
+                "INSERT INTO metadata VALUES ('name', 'again');",
+                &["metadata name is there more than once"],
+            ),
+            (
+                "bad bounds",
+                "UPDATE metadata SET value = '1,2,3' WHERE name = 'bounds';",
+                &["metadata bounds is \"1,2,3\""],
+            ),
+            (
+                "no tiles table",
+                "DROP TABLE tiles;",
+                &["no such table: tiles"],
+            ),
+            (
+                "gzip and plain mixed",
+                "INSERT INTO tiles VALUES (0, 0, 0, x'1f8b0800');",
+                &["unlike the tileset's first tile"],
+            ),
+        ];
+        for (what, sql, needles) in cases {
+            eprintln!("{what}");
+            mbtiles_bytes_fail(&altered(&base(), sql), needles);
+        }
+        let mut m = base();
+        m.metadata.retain(|(n, _)| *n != "format");
+        mbtiles_fails(&m, &["has no format"]);
+        // Not SQLite at all, named like MBTiles.
+        mbtiles_bytes_fail(b"just text", &["not one", "--expand mbtiles"]);
+    }
 }
