@@ -321,6 +321,9 @@ const FP_KEY = 'corfs-mock-fingerprint';
 const GONE_KEY = 'corfs-mock-removed';
 const fingerprint = () => localStorage.getItem(FP_KEY) ?? 'mock:1';
 const removed = () => localStorage.getItem(GONE_KEY) === '1';
+// Lets a test act while a listing is still loading, without guessing at timings.
+let listingGate: Promise<void> | null = null;
+let releaseListing: (() => void) | undefined;
 let dropHandler: ((paths: string[]) => void) | null = null;
 let hoverHandler: ((over: boolean) => void) | null = null;
 const urls = new Map<string, string>();
@@ -339,6 +342,8 @@ declare global {
       saved(): Settings | null;
       /** How the simulated tasks and dialogs behave (see `sim`). */
       tasks(o: Partial<typeof sim>): void;
+      /** Holds the first page of sorted listings until called again with false. */
+      holdListing(on: boolean): void;
     };
   }
 }
@@ -351,6 +356,13 @@ if (typeof window !== 'undefined') {
     remove: () => localStorage.setItem(GONE_KEY, '1'),
     saved: () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null'),
     tasks: (o) => Object.assign(sim, o),
+    holdListing: (on) => {
+      if (on) listingGate ??= new Promise<void>((r) => (releaseListing = r));
+      else {
+        releaseListing?.();
+        listingGate = null;
+      }
+    },
   };
 }
 
@@ -630,6 +642,7 @@ export const backend: Api = {
   },
   async listSorted(id, dir, sort, offset, limit): Promise<SortedPage | null> {
     await wait(15);
+    if (offset === 0 && listingGate) await listingGate;
     const d = dirOf(dir);
     const s = snapshot(d, sort);
     if (offset === 0) fetched(id, 40_000);

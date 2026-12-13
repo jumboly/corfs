@@ -627,6 +627,23 @@ test('keyboard navigation in the list', async ({ page }) => {
   await page.screenshot({ path: shots('keyboard-light') });
 });
 
+test('arrow keys pressed while the list loads act once it has', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => window.__mock!.holdListing(true));
+  await page.getByTestId('open-button').click();
+  await expect(page.getByTestId('loading-row')).toBeVisible();
+  await page.getByTestId('file-list').focus();
+  // Each press counts, in order, as typed characters do for type-ahead.
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await expect(selectedRow(page)).toHaveCount(0);
+  await page.evaluate(() => window.__mock!.holdListing(false));
+  await expect(rows(page).nth(1)).toHaveAttribute('aria-selected', 'true');
+  await expect(rows(page).nth(1)).toContainText('many');
+  await expect(page.getByTestId('detail-path')).toHaveText('many');
+  await expect(selectedRow(page)).toHaveCount(1);
+});
+
 test('drag and drop opens; a changed archive is closed with a warning', async ({ page }) => {
   await page.goto('/');
   await page.evaluate(() => window.__mock!.hover(true));

@@ -50,6 +50,8 @@
   let missTimer: ReturnType<typeof setTimeout> | undefined;
   let findSeq = 0;
   const typeAhead = new TypeAhead();
+  /** Keys that move the selection (the others need a selection or no listing at all). */
+  const MOVES = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End']);
 
   // Read the props here: a new directory or order is a new listing.
   const listing = $derived.by(() => {
@@ -249,7 +251,16 @@
     if (k && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       ev.preventDefault();
       typeAhead.reset();
-      k();
+      const l = listing;
+      if (MOVES.has(ev.key) && l.mode === 'probing') {
+        // Pressed before the first page arrived: act once it has, as type-ahead does.
+        // Each key waits on the same promise, so several run in the order pressed; one
+        // meant for a listing that has since been replaced is dropped, and after a
+        // failure there are no rows, so `move` does nothing.
+        void l.settled().then(() => {
+          if (l === listing) k();
+        });
+      } else k();
     } else if (ev.key === 'ArrowUp' && ev.metaKey) {
       // Finder's "enclosing folder".
       ev.preventDefault();

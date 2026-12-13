@@ -32,6 +32,12 @@ export class DirListing {
     return this.started;
   }
 
+  /** Settles once the first page has been answered or has failed (keys pressed before
+   *  then wait for it; the mode may still be 'probing' after a failure). */
+  settled(): Promise<void> {
+    return this.started ?? Promise.resolve();
+  }
+
   private async probe(): Promise<void> {
     this.probeError = null;
     try {
@@ -116,7 +122,7 @@ export class DirListing {
    */
   async find(query: string, exact: boolean): Promise<number | null> {
     // Typed before the first page arrived: answer once it has.
-    if (this.mode === 'probing') await this.started;
+    if (this.mode === 'probing') await this.settled();
     if (this.mode === 'probing' || !this.source) return null;
     const sorted = this.mode === 'sorted';
     const found = await this.backend.locate(sorted ? this.sort : null, query, exact, this.opts.pageSize);
