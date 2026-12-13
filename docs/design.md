@@ -45,8 +45,8 @@ CPU キャッシュ、OS のページキャッシュと先読み、ストレー�
 ## 2. 構成
 
 ```text
-corfs-cli   (bin: corfs)     pack / info / list / cat / extract / verify
-corfs       (lib)            ArchiveWriter・pack_dir / Archive (mmap または Range。HttpSource は feature "http"、FileSource は常に) / extract
+corfs-cli   (bin: corfs)     pack (--expand: ZIP の読み出しはここ) / merge / info / list / cat / extract / verify / diff
+corfs       (lib)            ArchiveWriter・pack_dir・pack_source・merge / Archive (mmap または Range。HttpSource は feature "http"、FileSource は常に) / extract
 corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / エントリーキー / PrefixScan / validate_path / crc32c
 ```
 
@@ -137,6 +137,12 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
 ## 6. 生成
 
 - `pack_dir` は各ディレクトリで、直下のファイルをキー順に書いてから、サブディレクトリを「名前 + `/`」のバイト順に深さ優先でたどる。これがそのままキーの辞書順になるので全体ソートは要らない。
+- この走査はファイルシステムに限らない。木は `PackSource`（ディレクトリの直下を列挙する・ファイルを読む、の 2 つだけを持つトレイト）として渡し、
+  順序・名前の衝突（大小無視を含む）・進捗・ルート確保量のための事前カウントは走査側が 1 か所で持つ（`pack_source`。`pack_dir` はファイルシステムの `DirSource` に対するもの）。
+  `corfs pack --expand`（CLI。ZIP と CORFS の入れ物をディレクトリとして見せる）と `merge`（複数のアーカイブの和集合）はこの上の実装で、
+  同じ木を表すなら、ファイルシステムから `pack_dir` した結果とバイト単位で同じになる（テストはこの一致で確かめている）。
+  ZIP の読み出しと文字コード変換の依存は基盤に入れず CLI に置いた。ZIP の構造は CLI 内の小さな読み出し（`crates/corfs-cli/src/zip.rs`）で読む:
+  `zip` クレートは同名のエントリーの先の方を黙って捨て、UTF-8 でない名前を CP437 として読み替えるため、重複や化けた名前をエラーにできない。
 - ライターは開いているディレクトリのスタックを持ち、ディレクトリを抜けるときに、その直下のサブディレクトリのエントリーを書き出す。
   ファイルとディレクトリの名前衝突を検出するため、開いているディレクトリの直下のファイル名を閉じるまで保持する。
   したがってメモリは「現在のパス上にあるディレクトリの一覧の大きさ」で決まり、ファイル総数には比例しない。

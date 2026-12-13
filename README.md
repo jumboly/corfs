@@ -27,11 +27,22 @@ corfs extract dataset.corfs ./restored             # 出力先は存在しない
 corfs extract dataset.corfs ./osaka map/osaka      # そのディレクトリの配下だけ（パスはそこからの相対）
 corfs verify --progress dataset.corfs              # pack / verify / extract の --progress で標準エラーに進捗を 1 行表示
 corfs diff old.corfs new.corfs                     # 追加・削除・変更を列挙（本体は読まない。--exact で本体も比較）
+corfs pack ./data all.corfs --expand zip,corfs     # 中の ZIP・CORFS を展開して格納（tokyo/roads.zip → tokyo/roads/…）
+corfs merge east.corfs west.corfs -o all.corfs     # パスを保ったまま 1 つに結合（同じファイルが複数の入力にあればエラー）
 
 corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
 ```
 
 `extract` で常に元のファイル群へ戻せる（空ディレクトリを含む）。シンボリックリンク、日時やパーミッションは保存されない。
+
+`pack --expand` は、指定した種類（`zip`、`corfs`）の入れ物を、拡張子を外した名前のディレクトリとして中身ごと格納する（入れ子も展開する）。
+種類は拡張子（大小無視）で選び、中身がその形式でなければエラーにする。展開先の名前が既存のファイル・ディレクトリ・別の入れ物と重なる場合、
+ZIP 内の名前が不正（`..`、絶対パス、`\`、重複など）な場合、暗号化・シンボリックリンク・無圧縮と deflate 以外の圧縮方式もエラーにする。
+UTF-8 でない ZIP 内の名前は `--zip-encoding cp932` のように文字コードを指定しないとエラーになる。
+元には戻せない（`extract` で出るのは展開後のツリー）。ZIP の目録はメモリに読む（目録の大きさに比例）。入れ物の中の入れ物は一時領域に取り出してから開く。
+
+`merge` は複数のアーカイブを、各入力の中のパスをそのまま保って 1 つにする（領域ごとに作ったアーカイブの再統合など）。
+出力は、和集合のツリーを同じ設定で `pack` したものとバイト単位で同じになる。入力はローカルのファイルのみで、大文字小文字のモードが揃っていること。
 
 `--ignore-case` で作ったアーカイブは、ASCII の大文字・小文字を区別せずに検索できる（`Map/ROADS.SHP` でも `map/roads.shp` でも同じファイル）。
 元の表記は保存され、一覧や `extract` では元の名前が得られる。全角英字などの非 ASCII 文字は区別されたままである。
