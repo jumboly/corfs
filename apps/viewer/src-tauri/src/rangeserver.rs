@@ -2,6 +2,9 @@
 //! the self-test of remote archives (no network, no dependency). One request per
 //! connection (`Connection: close`) keeps it trivial. It binds to 127.0.0.1 only and
 //! exists only while a test or the self-test holds it; the app never starts one.
+//! It is compiled into the app only for the self-test (`CORFS_VIEWER_SELF_TEST`, about
+//! ten requests); the app's own remote reads go to the archive's server through
+//! `corfs::remote::HttpSource`, which reuses connections.
 //!
 //! What is served depends on the URL path, so a test picks a behaviour by URL:
 //! - `/<file name>`: the file, `206` for `Range: bytes=a-b` (clamped to the end, `416`
