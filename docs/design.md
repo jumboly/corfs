@@ -45,7 +45,7 @@ CPU キャッシュ、OS のページキャッシュと先読み、ストレー�
 ## 2. 構成
 
 ```text
-corfs-cli   (bin: corfs)     pack (--expand: ZIP の読み出しはここ) / merge / info / list / cat / extract / verify / diff
+corfs-cli   (bin: corfs)     pack (--expand: ZIP・PMTiles・MBTiles の読み出しはここ) / merge / info / list / cat / extract / verify / diff
 corfs       (lib)            ArchiveWriter・pack_dir・pack_source・merge / Archive (mmap または Range、またはコレクション。HttpSource は feature "http"、FileSource は常に) / extract
 corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / エントリーキー / PrefixScan / validate_path / crc32c
 ```
@@ -179,6 +179,9 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
   同じ木を表すなら、ファイルシステムから `pack_dir` した結果とバイト単位で同じになる（テストはこの一致で確かめている）。
   ZIP の読み出しと文字コード変換の依存は基盤に入れず CLI に置いた。ZIP の構造は CLI 内の小さな読み出し（`crates/corfs-cli/src/zip.rs`）で読む:
   `zip` クレートは同名のエントリーの先の方を黙って捨て、UTF-8 でない名前を CP437 として読み替えるため、重複や化けた名前をエラーにできない。
+  PMTiles・MBTiles（`--expand pmtiles,mbtiles`）も同じ形で載る: タイルセットは `header.json`・`metadata.json` とズーム → 列 → タイルのディレクトリとして答え、
+  名前の順（数字はバイト順で `10` < `9`）や衝突は走査側に任せる。PMTiles は CLI 内の読み出し（`crates/corfs-cli/src/pmtiles.rs`）、MBTiles は CLI の feature `mbtiles` の `rusqlite`。
+  ズームレベルに入るときにそのレベルのタイルを列・行の順の表（1 タイル 12 バイト）にするので、メモリは目録とそのレベルの大きさに比例する（ロードマップ 9 節）。
 - ライターは開いているディレクトリのスタックを持ち、ディレクトリを抜けるときに、その直下のサブディレクトリのエントリーを書き出す。
   ファイルとディレクトリの名前衝突を検出するため、開いているディレクトリの直下のファイル名を閉じるまで保持する。
   したがってメモリは「現在のパス上にあるディレクトリの一覧の大きさ」で決まり、ファイル総数には比例しない。
@@ -234,6 +237,9 @@ OS マウントは、フォーマットとライブラリには何も入れず�
 - `zip`: `corfs pack --expand zip` の ZIP の読み出し（`crates/corfs-cli/src/zip.rs` をパスで取り込む。CLI はバイナリクレートで、読み出しを公開 API にしないため）。
   目録と各エントリーの伸長が panic・無限ループ・ファイルの大きさを超える確保をしないこと、エントリーが宣言した大きさより多く出さず、エラーなしに早く終わらないこと。
   コーパスは git 管理外（Python の `zipfile` で作った無圧縮・deflate・ZIP64・コメント付き・空の ZIP を種にした）。`-max_len` は 8192。
+- `pmtiles`: `corfs pack --expand pmtiles` の PMTiles の読み出し（`crates/corfs-cli/src/pmtiles.rs` をパスで取り込む）。ヘッダー・全ディレクトリ・メタデータ・タイルの読み出しが
+  panic・無限ループ・伸長後の大きさを超える確保をしないこと、通ったエントリーが昇順で重ならず、ズーム 31 以内で、データがデータ領域内にあること。
+  コーパスは git 管理外（公式の Python 実装で作った小さなファイルと、内部圧縮なしでリーフを持つ手製のファイルを種にした）。`-max_len` は 8192。
 - 対象外: `extract`（ファイルシステムへの書き込み）、ライター・`pack_dir`、`HttpSource`（HTTP 応答の解釈）、`BlockCache` の並行動作、2^32 件級の巨大テーブル（`-max_len` の範囲外）。
 
 ## 10. 現状と次のタスク

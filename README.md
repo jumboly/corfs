@@ -28,6 +28,7 @@ corfs extract dataset.corfs ./osaka map/osaka      # そのディレクトリの
 corfs verify --progress dataset.corfs              # pack / verify / extract の --progress で標準エラーに進捗を 1 行表示
 corfs diff old.corfs new.corfs                     # 追加・削除・変更を列挙（本体は読まない。--exact で本体も比較）
 corfs pack ./data all.corfs --expand zip,corfs     # 中の ZIP・CORFS を展開して格納（tokyo/roads.zip → tokyo/roads/…）
+corfs pack ./maps maps.corfs --expand pmtiles,mbtiles   # タイルセットを {z}/{x}/{y}.{拡張子} と header.json・metadata.json に展開
 corfs merge east.corfs west.corfs -o all.corfs     # パスを保ったまま 1 つに結合（同じファイルが複数の入力にあればエラー）
 
 corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
@@ -56,6 +57,38 @@ corfs cat  world.corfs.json map/kinki/osaka/roads.shp
 ZIP 内の名前が不正（`..`、絶対パス、`\`、重複など）な場合、暗号化・シンボリックリンク・無圧縮と deflate 以外の圧縮方式もエラーにする。
 UTF-8 でない ZIP 内の名前は `--zip-encoding cp932` のように文字コードを指定しないとエラーになる。
 元には戻せない（`extract` で出るのは展開後のツリー）。ZIP の目録はメモリに読む（目録の大きさに比例）。入れ物の中の入れ物は一時領域に取り出してから開く。
+
+PMTiles（`pmtiles`、v3 のみ）と MBTiles（`mbtiles`）は、タイルセットを次の形のディレクトリにする（`roads.pmtiles` → `roads/…`）:
+
+```text
+roads/header.json        タイルの種別・圧縮方式など、配信に要る情報（下記）
+roads/metadata.json      元のメタデータ（PMTiles は JSON をそのまま、MBTiles は metadata 表を JSON オブジェクトに）
+roads/{z}/{x}/{y}.mvt    タイル。座標は XYZ（行 0 が上）。MBTiles の TMS の行は y = 2^z − 1 − tile_row に直す
+```
+
+拡張子はタイルの種別から決める（`mvt`・`png`・`jpg`・`webp`・`avif`。MBTiles の `pbf` は `mvt` にそろえる）。種別が分からなければエラー。
+タイルは既定でそのまま格納し（`--tile-compression keep`）、`--tile-compression decompress` で gzip を解いて格納する（brotli・zstd は解けずエラー）。
+そのままの場合は拡張子から圧縮の有無が分からないので、`header.json` を見て `Content-Encoding` を付ける:
+
+```json
+{
+  "container": "pmtiles",
+  "tile_type": "mvt",
+  "tile_compression": "gzip",
+  "minzoom": 0,
+  "maxzoom": 14,
+  "bounds": [139.5, 35.5, 140, 36],
+  "center": [139.75, 35.75, 10]
+}
+```
+
+`tile_compression` は格納したタイルの状態（`none`・`gzip`、PMTiles をそのまま格納したときは `br`・`zstd`・`unknown` もありうる）。
+MBTiles は圧縮の有無を記録しないので最初のタイルで決め、全タイルがそれと同じでなければエラーにする（PMTiles もヘッダーの宣言と食い違うタイルはエラー）。
+`minzoom`・`maxzoom` は PMTiles ではヘッダーの値、MBTiles では実際にあるタイルの範囲。`bounds`・`center` は MBTiles の metadata に無ければ `null`。
+同じ内容のタイル（PMTiles の run length を含む）はそれぞれのパスになり、本体は `--dedup archive` なら 1 つ、`--dedup none` では複製される。
+展開するとタイルごとにインデックスのエントリーができるので、管理情報は元の形式より増える。目録はメモリに持つ: PMTiles はディレクトリの 1 エントリーあたり 24 バイト、
+加えて展開中のズームレベルの 1 タイルあたり 12 バイト（MBTiles は後者のみ）。MBTiles は読み取り専用・変更しないモードで開き、隣に空でない `-wal`・`-journal` があればエラーにする。
+MBTiles の読み出しは `corfs-cli` の cargo feature `mbtiles`（既定で有効。SQLite を同梱してビルドする）で、無効にしたビルドでは `--expand mbtiles` がエラーになる。
 
 `merge` は複数のアーカイブを、各入力の中のパスをそのまま保って 1 つにする（領域ごとに作ったアーカイブの再統合など）。
 出力は、和集合のツリーを同じ設定で `pack` したものとバイト単位で同じになる。入力はローカルのファイルのみで、大文字小文字のモードが揃っていること。

@@ -36,7 +36,8 @@
   `info`・`list`・`cat` で読める（2026-12-13）。
 - 入れ物を展開してのパッキング（順位 9）: 第 1 段階（ZIP と CORFS）を実装した（2026-12-13）。`corfs pack --expand zip,corfs`（`--zip-encoding`）と、
   パスを保って複数のアーカイブを結合する `corfs merge`（`corfs::merge`）。走査は基盤の `PackSource` / `pack_source` に一般化し、`pack_dir` はその上の実装（出力は不変）。
-  PMTiles・MBTiles（第 2 段階）と tar（第 3 段階）は未着手。
+  第 2 段階（PMTiles・MBTiles）も実装した（2026-12-13）。`--expand pmtiles,mbtiles`（`--tile-compression keep|decompress`）で
+  `header.json`・`metadata.json`・`{z}/{x}/{y}.{拡張子}`（XYZ）に展開する。残りは tar（第 3 段階）。
 - リポジトリ: https://github.com/jumboly/corfs （公開）。作業ブランチは `dev`。`main` は初期コミットのままで、`dev` の内容は未反映。
 
 **利用者の判断・作業を待っているもの**（こちらからは進めない）
@@ -89,7 +90,7 @@
 | 6 | C ABI・C++・.NET ラッパー（済。残り: 複数 OS のネイティブライブラリを集めた NuGet パッケージと公開、非同期 API、他言語） | L | なし | 下記、`bindings/c/README.md`、`bindings/cpp/README.md`、`bindings/dotnet/README.md` |
 | 7 | WASM バインディングとエッジ関数での URL 変換 | L | なし | 下記 |
 | 8 | Python（fsspec）（済。残り: PyPI への公開、必要になれば PyO3） | M | なし | 下記、`bindings/python/README.md` |
-| 9 | 入れ物を展開してのパッキング（ZIP・CORFS・PMTiles・MBTiles・tar）（第 1 段階 = ZIP・CORFS と `merge` は済。残り: PMTiles・MBTiles、tar） | L | なし | 下記 |
+| 9 | 入れ物を展開してのパッキング（ZIP・CORFS・PMTiles・MBTiles・tar）（第 1 段階 = ZIP・CORFS と `merge`、第 2 段階 = PMTiles・MBTiles は済。残り: tar） | L | なし | 下記 |
 | 10 | CORFS コレクション（複数アーカイブを 1 つとして読む）（仕様・読み出し側・CLI は済。残り: GDAL プラグイン、大規模なマニフェスト） | L | マニフェスト形式を新設（単一アーカイブは不変） | 下記、`spec/collection.md`、`docs/tile-collection.md`（以前の地図タイル向けの構想。検討の記録） |
 | 11 | OS レベルのマウント | L | なし | `docs/mount-plan.md` |
 
@@ -201,7 +202,7 @@
   大きなアーカイブでの性能（時間は開発機での短い参考値だけ。`bindings/python/README.md`）。
 - **残り**: PyPI への公開（利用者の指示があってから）。純 Python の検索速度（開発機で 1 回 10〜15 µs）がローカルの大量読み出しで問題になれば、PyO3 で Rust を包む（当初の方針どおり）。
 
-## 9. 入れ物を展開してのパッキング（ZIP・CORFS・PMTiles・MBTiles・tar）（第 1 段階は済）
+## 9. 入れ物を展開してのパッキング（ZIP・CORFS・PMTiles・MBTiles・tar）（第 1・第 2 段階は済）
 
 - **第 1 段階で作ったもの**（2026-12-13）:
   - `corfs pack SRC ARCHIVE --expand zip,corfs [--zip-encoding LABEL]`。指定が無ければ従来どおり（出力は 1 バイトも変わらない）。未知の種類は引数の誤りとしてエラー。
@@ -236,6 +237,56 @@
   宣言を超えた時点・足りなかった時点でエラーになることをテストした。
 - **未検証**: 実データの ZIP（各種ツールが作ったもの、4 GiB を超える実際の ZIP64）、大きな目録でのメモリと時間（時間は未計測）。
 
+- **第 2 段階で作ったもの**（2026-12-13）:
+  - `corfs pack SRC ARCHIVE --expand pmtiles,mbtiles [--tile-compression keep|decompress]`。第 1 段階の規則（展開先の名前、衝突、拡張子とマジックの判定、入れ子・混在、
+    指定した種類だけ）はそのまま。入れ物は `roads.pmtiles` → `roads/` に `header.json`・`metadata.json`・`{z}/{x}/{y}.{拡張子}` を置く。
+    `--tile-compression` を種類なしで指定するとエラー。基盤には何も足していない（`PackSource` の上に、ズーム → 列 → タイルの各段の「直下の一覧」を答える形で載せた）。
+  - 座標は XYZ（行 0 が上）。PMTiles はそのまま、MBTiles は TMS なので `y = 2^z − 1 − tile_row`。
+  - 拡張子: PMTiles のタイル種別 1〜5 を `mvt`・`png`・`jpg`・`webp`・`avif`、MBTiles の `format` の `pbf`・`png`・`jpg`・`webp` を `mvt`・`png`・`jpg`・`webp`
+    （`pbf` は PMTiles にそろえて `mvt`）。種別 0・6 以上、`format` が無い・それ以外（`jpeg` や大文字も）はエラー（推測しない）。
+  - `metadata.json`: PMTiles は JSON メタデータを内部圧縮だけ解いてそのまま（検査も整形もしない）。MBTiles は metadata 表を名前順の JSON オブジェクトに
+    （値は文字列、型の無い列に入った整数・実数は数値。同じ名前の重複・NULL・BLOB はエラー）。
+  - `header.json`（PMTiles の `pmtiles show --header-json` の用語に寄せた。キーの順は固定）: `container`（`pmtiles` / `mbtiles`）、`tile_type`（`mvt`・`png`・`jpeg`・`webp`・`avif`）、
+    `tile_compression`（格納したタイルの状態: `none`・`gzip`、PMTiles をそのまま格納したときは `br`・`zstd`・`unknown` も）、`minzoom`・`maxzoom`、
+    `bounds`（[西, 南, 東, 北]）、`center`（[経度, 緯度, ズーム]）。PMTiles はヘッダーの値。MBTiles の `minzoom`・`maxzoom` は実際のタイルの範囲（無ければ `null`）、
+    `bounds`・`center` は metadata から（無ければ `null`、数の並びとして読めなければエラー）。
+  - 圧縮の確認: MBTiles は圧縮を記録しないので、空でない最初のタイルが gzip（`1f 8b`）かで決め、全タイルを読むときにそれと同じかを確かめる（食い違えばエラー。空のタイルは対象外）。
+    PMTiles もヘッダーが none / gzip と宣言していれば各タイルをそれと照合する。`header.json` が実際と食い違わないようにするため。
+    `decompress` は gzip を解く（ストリームで伸長し、全体をメモリに持たない）。brotli・zstd・unknown を `decompress` するとエラー。
+  - PMTiles（`crates/corfs-cli/src/pmtiles.rs`、依存は既存の `flate2` のみ）: v3 のみ（v1・v2 は版を名指しでエラー）。ディレクトリの内部圧縮は none と gzip（brotli・zstd はエラー）。
+    既製の `pmtiles` クレートを使わないのは、読み出しが非同期（ファイルでも tokio を引き込む）で、現行版が Rust 1.88 を要し、配信向けで不正を拒む作りではないため。
+    厳密に読む: 各領域がファイル内、タイルはデータ領域内・リーフはリーフ領域内、ディレクトリの宣言数を実際のバイト数と照合してから確保、伸長後 64 MiB を超えるディレクトリはエラー、
+    gzip の後ろの余分なデータ・ディレクトリの余りのバイト・長さ 0 のエントリー・同じ ID・重なる run・順序の乱れ（リーフをまたいでも、同じリーフの二重参照も）・
+    ズーム 31 を超える ID・リーフの入れ子が 3 段（公式の JavaScript 版が辿る深さ）を超えるもの・ヘッダーのエントリー数と被アドレス数（0 以外のとき）の不一致はエラー。
+    run length は各タイルのパスになる（本体は `dedup=archive` なら 1 つ、`dedup=none` では複製）。
+  - MBTiles（`crates/corfs-cli/src/mbtiles.rs`）: `rusqlite` 0.40（`bundled`・`cache`、MIT。SQLite はパブリックドメイン）を `corfs-cli` の cargo feature `mbtiles` にし、既定で有効にした
+    （CLI は既に `ring` で C コンパイラーを要するので要件は増えず、Rust 1.85 でビルドでき、CI の 3 OS で通る。無効にしたビルドでは `--expand mbtiles` が理由を示してエラー）。
+    リリースビルドの実行ファイルは macOS arm64 で 4.49 MB → 6.41 MB（+1.9 MB）。SQLite のコンパイルで初回のビルドが十数秒延びる（開発機で 1 回見ただけの目安で、計測ではない）。
+    `file:` URI の `mode=ro&immutable=1` で開く（入力に書かず、`-wal`・`-shm` を作らず、ロックも取らない）。そのため、隣に空でない `-wal`・`-journal` があれば
+    （本体に入っていない変更がありうるので）エラーにする。読むのは `tiles`（表またはビュー）と `metadata` のみ。
+    ズームが 0〜31 の整数でない・NULL、列・行が `0..2^z` の外・NULL、`tile_data` が NULL・BLOB でない、同じ (z, x, y) の重複はエラー。
+  - メモリ: 目録はメモリに持つ。PMTiles は全ディレクトリのエントリーを 1 件 24 バイトで保持し（run はまとめたまま）、ズームレベルに入ったときだけ、そのレベルの全タイルを
+    1 タイル 12 バイトの表（列・行・エントリー番号）にして列・行の順に並べる（走査がそのレベルを出ると解放）。MBTiles は後者だけ（タイルの本体は 1 枚ずつ SQLite から読む）。
+    ほかに 1 列分の名前の一覧。小さな PMTiles でも run length で膨大なタイル数を表せるので、表の確保に失敗すればエラーにする（中断しない）。
+  - テスト（`crates/corfs-cli/tests/expand_tiles.rs`、実行して成功）: `pmtiles` クレート 0.16（Rust 1.85 でビルドできる最後の版）で書いた PMTiles（複数ズーム、run、内部圧縮 none / gzip、
+    タイル圧縮 none / gzip、5 種別、空）と、テスト内で作った MBTiles（表とビュー、`format` の 4 種、gzip / 無圧縮の pbf、metadata の無い項目、空）を含むフォルダーの `--expand` が、
+    手で展開したフォルダーの `pack` と、3 通りの設定 × `keep`・`decompress` でバイト一致すること（大文字の拡張子、ZIP の中の PMTiles・MBTiles、ZIP・ファイルとの混在を含む）。
+    リーフディレクトリは、公式の Python 実装（`pmtiles` 3.8.2）で作った固定のファイル（`tests/data/leaves.pmtiles`、27 KB、作り方は同じ場所の `leaves.py`）で、
+    22,845 枚の中身と座標を作り方の規則と突き合わせる（`pmtiles` 0.16 はリーフを誤って書くため。そのファイルが拒まれることもテストした）。
+    手で書いた PMTiles で、隣接オフセットの省略、リーフ 3 段（可）と 4 段・自己参照（不可）、v2・v4、brotli のディレクトリ、未知の種別、切れたディレクトリ、範囲外のデータ・リーフ・領域、
+    重なる run、ポインターより前から始まるリーフ、ヘッダーの数の不一致、壊れた gzip。伸長後 100 MiB のディレクトリと 2^60 件の宣言は確保せずにエラー、64 MiB に伸びるタイルは
+    バッファーせずに格納できること。MBTiles で TMS → XYZ、WAL モードのデータベースを読んでも入力のバイトもディレクトリの中身も変わらないこと、空でない `-wal` のエラー、
+    重複・範囲外・負・NULL・型違い・`format` の欠落と未知・metadata の重複・`bounds` の不正・`tiles` の欠落・gzip と無圧縮の混在。宣言と中身の圧縮の食い違い、brotli のタイル
+    （`keep` は可で `header.json` が `br`、`decompress` は不可）、拡張子と中身の不一致、衝突。各エラーで出力と一時ファイルが残らないこと（ZIP の中に入れた場合も）。
+    feature なしのビルドで `--expand mbtiles` のエラー（CI の Linux で feature なしのテストも走らせる）。
+- **第 2 段階の制限**: 元には戻せない（元の PMTiles・MBTiles のバイト列は出てこない）。展開するとタイルごとにインデックスのエントリーができ、管理情報が増える（上の留意点）。
+  PMTiles の v1・v2、brotli・zstd のディレクトリ、MBTiles の `tiles`・`metadata` 以外の表（UTFGrid など）は扱わない。ZIP の中の MBTiles は隣の `-wal` を確かめない（一時ファイルに取り出したものだけを開く）。
+  `pmtiles` 0.16 以前の Rust 版で作ったリーフのあるファイルは、ヘッダーのリーフ領域の長さが 0 なので拒む（新しい `pmtiles` クレートの読み出しも同じ検査で拒む）。
+- **ファジング**（2026-12-13）: PMTiles の読み出し（`fuzz` の `pmtiles`。ヘッダー、全ディレクトリ、メタデータ、タイル）を 4 ワーカーで 5 分、約 360 万回。
+  panic・停止しない入力・過大な確保は見つからなかった（`docs/design.md` 9 節）。
+- **未検証**: 実データの PMTiles・MBTiles（planetiler・tippecanoe・go-pmtiles・GDAL などが作ったもの、億の桁のタイル）でのメモリと時間（時間は未計測）、
+  ネットワーク上の MBTiles（SQLite の immutable はファイルが変わらない前提）。
+
 - **何を**: フォルダーをパックするとき、その中にある入れ物（ZIP、CORFS、PMTiles、MBTiles、tar）を入れ物のまま格納せず、中身を展開して 1 つの CORFS にまとめる。
   入れ子（入れ物の中の入れ物）と種類の混在を許す。目的は運用の単位を 1 ファイルにすること（例: ベクタータイルの PMTiles とフォント・スプライトのファイルを 1 つに。
   各フォルダーにある ZIP をまとめて 1 つに）。複数の CORFS を 1 つに結合する用途も兼ねる（順位 10 の CORFS コレクションでの再統合の道具。第 1 段階が順位 10 の前提になる）。1 つの入れ物を 1 つの CORFS に変換する従来の案（`corfs import`）はこの特別な場合。
@@ -255,7 +306,7 @@
   圧縮されたエントリーは伸長して格納する（CORFS は無圧縮）。
   PMTiles を展開すると管理情報が増える（`docs/benchmark-compare.md` のデータセット A で、インデックスの 1 ファイルあたり CORFS 28.30 B、PMTiles 1.39 B）。
   本体は重複排除（`dedup=archive`）が効く（同データでは格納された本体が PMTiles の重複排除ありと同じ大きさ）。
-- **段階**: (1) ZIP と CORFS（入れ子・混在を含む）、(2) PMTiles と MBTiles、(3) tar。
+- **段階**: (1) ZIP と CORFS（入れ子・混在を含む）（済）、(2) PMTiles と MBTiles（済）、(3) tar。
 - **範囲**: 取り込みのみ。他形式への書き出しは `extract` 後に既存ツールで行えるので作らない。
 - **関連**: 入力パスとアーカイブ内パスを分ける `corfs pack --files-from` の検討が `docs/tile-collection.md` 5 節にある。
 
