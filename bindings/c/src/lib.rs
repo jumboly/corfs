@@ -275,18 +275,8 @@ pub unsafe extern "C" fn corfs_archive_open_mapped(
     out: *mut *mut Archive,
 ) -> corfs_status {
     guard("corfs_archive_open_mapped", || {
-        required(out, "out")?;
-        // SAFETY: `out` is non-NULL and, by the contract, writable.
-        unsafe { out.write(std::ptr::null_mut()) };
-        // SAFETY: `path` points to `path_len` bytes (contract).
-        let path = unsafe { text(path, path_len, "path") }?;
-        if path.is_empty() {
-            return Err(invalid("path is empty"));
-        }
-        let a = Archive::open_mapped(Path::new(path))?;
-        // SAFETY: checked above.
-        unsafe { give(out, a) };
-        Ok(())
+        // SAFETY: the caller's contract, passed on.
+        unsafe { open_path(path, path_len, out, Archive::open_mapped) }
     })
 }
 
@@ -297,18 +287,8 @@ pub unsafe extern "C" fn corfs_archive_open_unmapped(
     out: *mut *mut Archive,
 ) -> corfs_status {
     guard("corfs_archive_open_unmapped", || {
-        required(out, "out")?;
-        // SAFETY: `out` is non-NULL and, by the contract, writable.
-        unsafe { out.write(std::ptr::null_mut()) };
-        // SAFETY: `path` points to `path_len` bytes (contract).
-        let path = unsafe { text(path, path_len, "path") }?;
-        if path.is_empty() {
-            return Err(invalid("path is empty"));
-        }
-        let a = Archive::open_unmapped(Path::new(path))?;
-        // SAFETY: checked above.
-        unsafe { give(out, a) };
-        Ok(())
+        // SAFETY: the caller's contract, passed on.
+        unsafe { open_path(path, path_len, out, Archive::open_unmapped) }
     })
 }
 
@@ -331,6 +311,83 @@ pub unsafe extern "C" fn corfs_archive_open_url(
     })
 }
 
+/// The body shared by the functions that open a local path: `out` is cleared first,
+/// so a failure never leaves a stale handle behind.
+/// SAFETY: as each caller's contract: `path` points to `path_len` bytes, `out` is NULL
+/// or writable.
+unsafe fn open_path(
+    path: *const c_char,
+    path_len: usize,
+    out: *mut *mut Archive,
+    open: impl FnOnce(&Path) -> corfs::Result<Archive>,
+) -> Res<()> {
+    required(out, "out")?;
+    // SAFETY: `out` is non-NULL and, by the contract, writable.
+    unsafe { out.write(std::ptr::null_mut()) };
+    // SAFETY: `path` points to `path_len` bytes (contract).
+    let path = unsafe { text(path, path_len, "path") }?;
+    if path.is_empty() {
+        return Err(invalid("path is empty"));
+    }
+    let a = open(Path::new(path))?;
+    // SAFETY: checked above.
+    unsafe { give(out, a) };
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn corfs_collection_open_mapped(
+    path: *const c_char,
+    path_len: usize,
+    out: *mut *mut Archive,
+) -> corfs_status {
+    guard("corfs_collection_open_mapped", || {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { open_path(path, path_len, out, Archive::open_collection_mapped) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn corfs_collection_open_unmapped(
+    path: *const c_char,
+    path_len: usize,
+    out: *mut *mut Archive,
+) -> corfs_status {
+    guard("corfs_collection_open_unmapped", || {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { open_path(path, path_len, out, Archive::open_collection_unmapped) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn corfs_collection_open_url(
+    url: *const c_char,
+    url_len: usize,
+    out: *mut *mut Archive,
+) -> corfs_status {
+    guard("corfs_collection_open_url", || {
+        required(out, "out")?;
+        // SAFETY: `out` is non-NULL and, by the contract, writable.
+        unsafe { out.write(std::ptr::null_mut()) };
+        // SAFETY: `url` points to `url_len` bytes (contract).
+        let url = unsafe { text(url, url_len, "url") }?;
+        let a = open_collection_url(url)?;
+        // SAFETY: checked above.
+        unsafe { give(out, a) };
+        Ok(())
+    })
+}
+
+#[cfg(feature = "http")]
+fn open_collection_url(url: &str) -> Res<Archive> {
+    Ok(Archive::open_collection_url(url)?)
+}
+
+#[cfg(not(feature = "http"))]
+fn open_collection_url(_url: &str) -> Res<Archive> {
+    Err(no_urls())
+}
+
 #[cfg(feature = "http")]
 fn open_url(url: &str) -> Res<Archive> {
     use corfs::remote::HttpSource;
@@ -342,15 +399,20 @@ fn open_url(url: &str) -> Res<Archive> {
 
 #[cfg(not(feature = "http"))]
 fn open_url(_url: &str) -> Res<Archive> {
-    Err(fail(
+    Err(no_urls())
+}
+
+#[cfg(not(feature = "http"))]
+fn no_urls() -> Failed {
+    fail(
         CORFS_UNSUPPORTED,
         "this library was built without URL support (cargo feature \"http\")",
-    ))
+    )
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_archive_close(archive: *mut Archive) {
-    // SAFETY: NULL or a handle from `corfs_archive_open*` closed only once (contract).
+    // SAFETY: NULL or a handle from `corfs_archive_open*` or `corfs_collection_open*` closed only once (contract).
     guard("corfs_archive_close", || {
         unsafe { take(archive) };
         Ok(())

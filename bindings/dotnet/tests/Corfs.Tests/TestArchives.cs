@@ -36,13 +36,19 @@ namespace Corfs.Tests
 
         public static string Root => Lazy.Value.Root;
 
+        /// <summary>
+        /// A collection manifest: row <c>""</c> is the main archive, row <c>extra</c> an archive holding
+        /// <c>extra/x.txt</c> "xx".
+        /// </summary>
+        public static string Collection => Lazy.Value.Collection;
+
         public static readonly byte[] CTxt = Enumerable.Range(0, 1000).Select(i => (byte)(i % 251)).ToArray();
 
         private static readonly Lazy<Paths> Lazy = new Lazy<Paths>(Build);
 
         private sealed class Paths
         {
-            public string Root = "", Main = "", Empty = "", Corrupt = "", Japanese = "";
+            public string Root = "", Main = "", Empty = "", Corrupt = "", Japanese = "", Collection = "";
         }
 
         private static Paths Build()
@@ -85,7 +91,27 @@ namespace Corfs.Tests
             Directory.CreateDirectory(jaDir);
             paths.Japanese = Path.Combine(jaDir, "地図.corfs");
             File.Copy(paths.Main, paths.Japanese);
+
+            string extraSrc = Path.Combine(root, "extra-src");
+            Directory.CreateDirectory(Path.Combine(extraSrc, "extra"));
+            File.WriteAllBytes(Path.Combine(extraSrc, "extra", "x.txt"), Encoding.UTF8.GetBytes("xx"));
+            Pack(extraSrc, Path.Combine(root, "extra.corfs"));
+            paths.Collection = Path.Combine(root, "c.corfs.json");
+            File.WriteAllText(paths.Collection,
+                "{\"format\": \"corfs-collection\", \"version\": 1, \"case_insensitive\": false, \"rows\": ["
+                + Row("", paths.Main) + ", " + Row("extra", Path.Combine(root, "extra.corfs")) + "]}");
             return paths;
+        }
+
+        /// <summary>A manifest row for the archive at <paramref name="archive"/>, pinned by its header.</summary>
+        private static string Row(string path, string archive)
+        {
+            // The whole file: the test archives are small.
+            byte[] h = File.ReadAllBytes(archive);
+            // spec/format.md §3: archive_length at 16, the root extent at 32 (its CRC at 48). Little-endian.
+            ulong size = BitConverter.ToUInt64(h, 16);
+            uint crc = BitConverter.ToUInt32(h, 48);
+            return $"{{\"path\": \"{path}\", \"archive\": \"{Path.GetFileName(archive)}\", \"size\": {size}, \"root_crc32c\": {crc}}}";
         }
 
         private static void Pack(string src, string dst)

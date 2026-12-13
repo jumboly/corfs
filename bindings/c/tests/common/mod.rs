@@ -41,6 +41,37 @@ pub fn build(root: &Path, name: &str) -> PathBuf {
     dst
 }
 
+/// A collection over the archive `name` built by [`build`] (the root row) and a second
+/// archive `extra.corfs` for row `extra` (holding `extra/x.txt` = "xx"), with its
+/// manifest written to `root/c.corfs.json`; returns the manifest's path.
+pub fn build_collection(root: &Path, name: &str) -> PathBuf {
+    let src = root.join("extra-src/extra");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("x.txt"), b"xx").unwrap();
+    pack_dir(
+        &root.join("extra-src"),
+        &root.join("extra.corfs"),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let row = |path: &str, archive: &str| {
+        let a = corfs::Archive::open_mapped(&root.join(archive)).unwrap();
+        let h = a.header().unwrap();
+        format!(
+            r#"{{"path": "{path}", "archive": "{archive}", "size": {}, "root_crc32c": {}}}"#,
+            h.archive_length, h.root.crc32c
+        )
+    };
+    let text = format!(
+        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [{}, {}]}}"#,
+        row("", name),
+        row("extra", "extra.corfs")
+    );
+    let m = root.join("c.corfs.json");
+    fs::write(&m, text).unwrap();
+    m
+}
+
 pub fn c_txt() -> Vec<u8> {
     (0..1000u32).map(|i| (i % 251) as u8).collect()
 }

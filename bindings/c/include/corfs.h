@@ -58,6 +58,21 @@
  *   file systems (NFS, SMB, EFS, ...), where a failed read of a mapping kills the
  *   process but a positioned read returns an error.
  *
+ * Collections. corfs_collection_open_* open a CORFS collection: several archives read
+ *   as one through a manifest (spec/collection.md). They return an ordinary
+ *   corfs_archive, and every other function works on it unchanged. A path is read
+ *   from the one archive of the manifest row with the longest path covering it (on
+ *   '/' boundaries); the paths of rows and their ancestors are directories; a path no
+ *   row covers is not there. A listing is the owning archive's listing plus the names
+ *   rows make (as directories), in the same order. Each archive is opened on its
+ *   first use, the same way for all (mapped, unmapped or URL), and checked against
+ *   its row (size, root CRC-32C, case mode): a missing or mismatched archive makes
+ *   that call fail with CORFS_CORRUPT (never CORFS_NOT_FOUND), and the call is tried
+ *   again on the next use. An invalid manifest fails the open with CORFS_CORRUPT; a
+ *   manifest of another version with CORFS_UNSUPPORTED_VERSION. Paths the manifest
+ *   answers by itself read no archive. Opened archives stay open until the handle is
+ *   closed (unmapped, one file handle each).
+ *
  * Linking. Only functions are exported (no data), so the same header serves the
  *   shared library and the static one, and no __declspec(dllimport) is needed. The
  *   calling convention is the platform's C convention (cdecl on 32-bit Windows).
@@ -100,6 +115,9 @@ typedef int32_t corfs_status;
 #define CORFS_UNSUPPORTED 7
 /* A bug in the library (a caught panic). */
 #define CORFS_INTERNAL_ERROR 8
+
+/* What corfs_archive_info reports where a value is not known (a collection). */
+#define CORFS_UNKNOWN UINT64_MAX
 
 /* Entry kinds. */
 #define CORFS_KIND_NONE 0 /* only from corfs_dir_next: the listing has ended */
@@ -150,10 +168,28 @@ corfs_status corfs_archive_open_unmapped(const char *path, size_t path_len,
  * without URL support. */
 corfs_status corfs_archive_open_url(const char *url, size_t url_len, corfs_archive **out);
 
+/* Open a collection (see "Collections" above) from the manifest file at `path` (its
+ * archive references are relative to its directory), reading each archive as
+ * corfs_archive_open_mapped or corfs_archive_open_unmapped would; or from the manifest
+ * at `url` (one request; each archive at the URL its reference resolves to, with the
+ * manifest's query string). Only the manifest is read here. The unmapped and URL
+ * kinds share one 64 MiB index-block cache among all archives, and fetch the first
+ * 16 KiB of each archive to open it. corfs_file_data works for files of a mapped
+ * collection. corfs_collection_open_url gives CORFS_UNSUPPORTED in a library built
+ * without URL support. A missing manifest file gives CORFS_NOT_FOUND. */
+corfs_status corfs_collection_open_mapped(const char *path, size_t path_len,
+                                          corfs_archive **out);
+corfs_status corfs_collection_open_unmapped(const char *path, size_t path_len,
+                                            corfs_archive **out);
+corfs_status corfs_collection_open_url(const char *url, size_t url_len, corfs_archive **out);
+
+/* Closes an archive or a collection. */
 void corfs_archive_close(corfs_archive *archive);
 
 /* Basic facts from the header. Each output may be NULL if not wanted.
- * case_insensitive: 1 if paths are looked up ignoring ASCII case, else 0. */
+ * case_insensitive: 1 if paths are looked up ignoring ASCII case, else 0.
+ * For a collection, file_count and archive_size are CORFS_UNKNOWN (counting would
+ * open every archive) and case_insensitive is the manifest's. */
 corfs_status corfs_archive_info(const corfs_archive *archive, uint64_t *file_count,
                                 uint64_t *archive_size, int32_t *case_insensitive);
 
@@ -181,7 +217,8 @@ corfs_status corfs_file_size(const corfs_file *file, uint64_t *size);
 corfs_status corfs_file_read_at(const corfs_file *file, uint64_t offset, void *buf,
                                 size_t buf_len, size_t *n_read);
 
-/* Zero-copy access to a file of a memory-mapped archive (corfs_archive_open_mapped):
+/* Zero-copy access to a file of a memory-mapped archive (corfs_archive_open_mapped,
+ * or an archive of corfs_collection_open_mapped):
  * *data points into the archive's mapping and stays valid until `file` is closed (closing
  * the archive handle does not end it). When *len is 0, *data must not be
  * dereferenced. CORFS_UNSUPPORTED for a file of an archive opened by URL or unmapped. */

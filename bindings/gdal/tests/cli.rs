@@ -330,7 +330,8 @@ fn broken_inputs_fail_with_a_message() {
     fs::write(f.root.join("truncated.corfs"), &good[..good.len() / 2]).unwrap();
     let header = *corfs::Archive::open_mapped(&f.root.join("a.corfs"))
         .unwrap()
-        .header();
+        .header()
+        .unwrap();
     let mut bad_root = good.clone();
     let r0 = header.root.offset as usize;
     for b in &mut bad_root[r0 + 4..r0 + 12] {

@@ -87,6 +87,12 @@ int main(void) {
     通信障害はプロセスの異常終了ではなく `CORFS_IO_ERROR` になる。読み方は URL と同じ（インデックスブロックは 64 MiB のキャッシュ、`corfs_file_read_at` は 1 回の読み出し、
     `corfs_file_data` は `CORFS_UNSUPPORTED`）。URL 対応なしのビルドでも使える。
 
+- **コレクション**（`spec/collection.md`、複数のアーカイブを 1 つとして読む）: `corfs_collection_open_mapped` / `_unmapped` / `_url` で
+  マニフェストを開くと、同じ `corfs_archive` が返り、ほかの関数はそのまま使える。アーカイブは初めて使うときに開いて行と照合し、
+  欠けている・合わないアーカイブはその呼び出しが `CORFS_CORRUPT`（`CORFS_NOT_FOUND` にはしない）。不正なマニフェストは開く時点で `CORFS_CORRUPT`、
+  版の違うマニフェストは `CORFS_UNSUPPORTED_VERSION`。`corfs_archive_info` はファイル数と大きさに `CORFS_UNKNOWN`（`UINT64_MAX`）を返す
+  （数えるには全アーカイブを開く必要があるため）。新しい情報取得の関数は足していない（コレクションかどうかはこの値で分かる）。
+
 ## ABI の互換方針
 
 `CORFS_ABI_VERSION`（= `corfs_abi_version()`）は互換でない変更のときだけ上げる: 関数の削除、引数・意味の変更、定数の付け替え、上の規則の緩和。

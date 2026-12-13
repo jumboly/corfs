@@ -73,7 +73,8 @@ fn run(std: Std, span: &str) {
 }
 
 /// In `dir`: test.corfs (the common tree plus lines.txt), a copy under a Japanese
-/// name, large.corfs (one file larger than the stream buffer), and corrupt.corfs.
+/// name, a collection over it (c.corfs.json), large.corfs (one file larger than the
+/// stream buffer), and corrupt.corfs.
 fn archives(dir: &Path) {
     // The common tree (written by `build`, which also packs it as it is) with one more
     // file for the stream tests.
@@ -82,6 +83,7 @@ fn archives(dir: &Path) {
     let test = dir.join("test.corfs");
     pack_dir(&dir.join("src"), &test, WriteOptions::default()).unwrap();
     fs::copy(&test, dir.join("日本語.corfs")).unwrap();
+    common::build_collection(dir, "test.corfs");
 
     let large = dir.join("large-src");
     fs::create_dir_all(&large).unwrap();
