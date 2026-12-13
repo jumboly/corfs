@@ -1,4 +1,4 @@
-# CORFS — Cloud Optimized Read-Only File System
+# CORFS — Cloud Optimized Read-Only File Store
 
 大量の不変な小ファイル群を 1 つのアーカイブにまとめ、ローカル (mmap) でもクラウド (HTTP Range Request) でも
 通常のファイルシステムに近い形で読むためのフォーマットとライブラリ。中身は永続化された読み取り専用の `Map<Path, Bytes>` である。

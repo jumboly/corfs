@@ -1,6 +1,6 @@
 # CORFS — エージェント向け指針
 
-CORFS (Cloud Optimized Read-Only File System) は、大量の不変ファイル群を 1 アーカイブにまとめ、
+CORFS (Cloud Optimized Read-Only File Store) は、大量の不変ファイル群を 1 アーカイブにまとめ、
 ローカル (mmap) でもクラウド (HTTP Range) でも読める、永続化された読み取り専用の `Map<Path, Bytes>` である。
 
 ## 読む順番

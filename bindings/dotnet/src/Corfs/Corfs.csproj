@@ -10,7 +10,7 @@
     <PackageId>Corfs</PackageId>
     <Version>0.1.0</Version>
     <Authors>CORFS contributors</Authors>
-    <Description>Reads CORFS (Cloud Optimized Read-Only File System) archives, local or over HTTP Range requests, through the corfs_c native library.</Description>
+    <Description>Reads CORFS (Cloud Optimized Read-Only File Store) archives, local or over HTTP Range requests, through the corfs_c native library.</Description>
     <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
     <PackageTags>corfs;archive;read-only;http-range</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>

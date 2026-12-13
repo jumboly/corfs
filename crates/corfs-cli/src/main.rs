@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[command(
     name = "corfs",
     version,
-    about = "Cloud Optimized Read-Only File System archives"
+    about = "Cloud Optimized Read-Only File Store archives"
 )]
 struct Cli {
     #[command(subcommand)]
