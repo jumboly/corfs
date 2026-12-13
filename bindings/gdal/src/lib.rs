@@ -3,7 +3,7 @@
 //! `/vsicorfs/<archive>/<path inside>` opens a file inside an archive without
 //! extracting it. A local archive is mapped (`corfs::Archive`); one behind another GDAL
 //! file system (`/vsicurl/`, `/vsis3/`, …) is read with range reads through GDAL's own
-//! VSI functions (`corfs::remote::RemoteArchive` over `source::VsiSource`).
+//! VSI functions (`corfs::Archive::open_remote` over `source::VsiSource`).
 //! The handler goes through GDAL's C plugin API (`VSIInstallPluginHandler`), not its
 //! C++ classes, whose ABI changes between versions.
 //!
@@ -16,8 +16,8 @@ mod path;
 mod registry;
 mod source;
 
-use corfs::remote::{RemoteArchive, RemoteFile, RemoteOptions};
-use corfs::{Archive, Stat};
+use corfs::remote::RemoteOptions;
+use corfs::{Archive, File, Stat};
 use ffi::*;
 use registry::{Registry, Stamp};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -196,7 +196,7 @@ impl Fail {
 
 /// The archive and inner path named by a callback's file name (the part after
 /// `/vsicorfs/`; GDAL strips the prefix before calling the plugin).
-fn resolve(name: *const c_char) -> Result<(Arch, String, String), Fail> {
+fn resolve(name: *const c_char) -> Result<(Archive, String, String), Fail> {
     if name.is_null() {
         return Err(Fail::Error(
             CPLE_APP_DEFINED,
@@ -254,14 +254,12 @@ fn resolve(name: *const c_char) -> Result<(Arch, String, String), Fail> {
         REGISTRY
             .get_remote(split.archive, stamp, || {
                 let src = source::VsiSource::open(split.archive, stamp.len)?;
-                RemoteArchive::open(src, RemoteOptions::default())
+                Archive::open_remote(src, RemoteOptions::default())
             })
-            .map(Arch::Remote)
             .map_err(open_failed)?
     } else {
         REGISTRY
             .get(Path::new(split.archive))
-            .map(Arch::Local)
             .map_err(open_failed)?
     };
     Ok((archive, full, split.inner.to_owned()))
@@ -341,56 +339,8 @@ fn vsi_stat(path: &str) -> Result<Stamp, Option<String>> {
     })
 }
 
-/// A local (mapped) or remote archive; the callbacks treat both alike.
-enum Arch {
-    Local(Archive),
-    Remote(RemoteArchive),
-}
-
-/// An open file of either kind of archive.
-enum Data {
-    Local(corfs::File),
-    Remote(RemoteFile),
-}
-
-impl Arch {
-    fn stat(&self, inner: &str) -> corfs::Result<Option<Stat>> {
-        match self {
-            Arch::Local(a) => a.stat(inner),
-            Arch::Remote(a) => a.stat(inner),
-        }
-    }
-
-    fn list<B>(
-        &self,
-        dir: &str,
-        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
-    ) -> corfs::Result<ControlFlow<B>> {
-        match self {
-            Arch::Local(a) => a.list(dir, None, None, f),
-            Arch::Remote(a) => a.list(dir, None, None, f),
-        }
-    }
-
-    fn open_file(&self, inner: &str) -> corfs::Result<Option<Data>> {
-        Ok(match self {
-            Arch::Local(a) => a.open_file(inner)?.map(Data::Local),
-            Arch::Remote(a) => a.open_file(inner)?.map(Data::Remote),
-        })
-    }
-}
-
-impl Data {
-    fn len(&self) -> u64 {
-        match self {
-            Data::Local(f) => f.len(),
-            Data::Remote(f) => f.len(),
-        }
-    }
-}
-
 /// What `inner` is, with lookup errors classified like [`resolve`]'s.
-fn stat(archive: &Arch, full: &str, inner: &str) -> Result<Stat, Fail> {
+fn stat(archive: &Archive, full: &str, inner: &str) -> Result<Stat, Fail> {
     match archive.stat(inner) {
         Ok(Some(m)) => Ok(m),
         Ok(None) | Err(corfs::Error::Format(corfs::FormatError::InvalidPath(_))) => Err(
@@ -453,7 +403,7 @@ unsafe extern "C" fn cb_read_dir(
                 .filter(|&n| n > 0)
                 .map(|n| n.saturating_add(1));
             let mut names = Vec::new();
-            let r = a.list(&inner, |n, _| {
+            let r = a.list(&inner, None, None, |n, _| {
                 // Names never contain NUL (spec §6.1); skip rather than fail if one did.
                 if let Ok(c) = CString::new(n) {
                     names.push(c);
@@ -502,7 +452,7 @@ fn to_csl(names: &[CString]) -> *mut *mut c_char {
 
 /// An open file: its own position and flags over the shared archive.
 struct Handle {
-    file: Data,
+    file: File,
     pos: u64,
     eof: bool,
     /// A remote read failed (as `ferror`); cleared like `eof` by `clear_err`.
@@ -625,9 +575,9 @@ unsafe extern "C" fn cb_read(h: *mut c_void, buf: *mut c_void, size: usize, coun
             report(CPLE_APP_DEFINED, "/vsicorfs/: read into a null buffer");
             return 0;
         }
-        let n = match &h.file {
-            Data::Local(f) => {
-                let bytes = f.as_bytes();
+        let n = match h.file.as_bytes() {
+            // Local: copy straight from the mapping.
+            Some(bytes) => {
                 let rest = usize::try_from(h.pos)
                     .ok()
                     .and_then(|p| bytes.get(p..))
@@ -639,12 +589,12 @@ unsafe extern "C" fn cb_read(h: *mut c_void, buf: *mut c_void, size: usize, coun
                 unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), buf.cast::<u8>(), n) };
                 n
             }
-            Data::Remote(f) => {
+            None => {
                 // SAFETY: as above, `buf` holds `want` bytes that GDAL owns and does not
                 // touch during the call.
                 let dst = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), want) };
                 // `read_at` fills all it can: short only at the end of the file.
-                match f.read_at(h.pos, dst) {
+                match h.file.read_at(h.pos, dst) {
                     Ok(n) => n,
                     Err(e) => {
                         report(CPLE_FILE_IO, &format!("/vsicorfs/: {e}"));
@@ -711,9 +661,8 @@ unsafe extern "C" fn cb_read_multi_range(
             // pass exactly that many, from our own buffers.
             unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), data[i].cast::<u8>(), src.len()) }
         };
-        match &h.file {
-            Data::Local(f) => {
-                let bytes = f.as_bytes();
+        match h.file.as_bytes() {
+            Some(bytes) => {
                 for i in 0..n {
                     let r = usize::try_from(offsets[i])
                         .ok()
@@ -723,7 +672,7 @@ unsafe extern "C" fn cb_read_multi_range(
                 }
                 0
             }
-            Data::Remote(f) => {
+            None => {
                 let extents: Vec<corfs::Extent> = offsets
                     .iter()
                     .zip(sizes)
@@ -743,7 +692,7 @@ unsafe extern "C" fn cb_read_multi_range(
                         return -1;
                     };
                     let mut buf = vec![0u8; len];
-                    match f.read_at(r.offset, &mut buf) {
+                    match h.file.read_at(r.offset, &mut buf) {
                         Ok(got) if got == len => {}
                         // Short: a range reaches past the end of the file.
                         Ok(_) => return -1,

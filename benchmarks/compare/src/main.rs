@@ -339,13 +339,13 @@ impl Session for CorfsS<'_> {
     }
     fn access(&mut self, i: usize, check: bool) -> Option<u64> {
         Some(corfs_sum(
-            self.a.get(&self.k.paths[i]).unwrap().unwrap(),
+            &self.a.get(&self.k.paths[i]).unwrap().unwrap(),
             check,
         ))
     }
     fn copy(&mut self, i: usize, check: bool, buf: &mut Vec<u8>) -> Option<u64> {
         buf.clear();
-        buf.extend_from_slice(self.a.get(&self.k.paths[i]).unwrap().unwrap());
+        buf.extend_from_slice(&self.a.get(&self.k.paths[i]).unwrap().unwrap());
         Some(corfs_sum(buf, check))
     }
     fn missing(&mut self, m: usize) -> Option<bool> {
@@ -353,7 +353,7 @@ impl Session for CorfsS<'_> {
     }
     fn scan(&mut self, check: bool) -> Option<(usize, u64, u64)> {
         let (mut n, mut bytes, mut sum) = (0, 0, 0);
-        let mut it = self.a.entries();
+        let mut it = self.a.entries().unwrap();
         while let Some(e) = it.next().unwrap() {
             if let Entry::File { data, .. } = e {
                 n += 1;
@@ -365,7 +365,7 @@ impl Session for CorfsS<'_> {
     }
     fn keys(&mut self) -> Option<(usize, u64)> {
         let (mut n, mut b) = (0, 0);
-        let mut it = self.a.entries();
+        let mut it = self.a.entries().unwrap();
         while let Some(e) = it.next().unwrap() {
             if let Entry::File { path, .. } = e {
                 n += 1;
@@ -1166,7 +1166,7 @@ fn corfs_size(file: &Path) -> (u64, String) {
     let a = Archive::open(file).unwrap();
     let mut seen = HashSet::new();
     let mut stored = 0;
-    let mut it = a.entries();
+    let mut it = a.entries().unwrap();
     while let Some(e) = it.next().unwrap() {
         if let Entry::File { extent, .. } = e
             && seen.insert(extent.offset)

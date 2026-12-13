@@ -1,8 +1,8 @@
 //! `HttpSource` against a tiny local HTTP/1.1 server with switchable faults.
 #![cfg(feature = "http")]
 
-use corfs::remote::{HttpSource, RangeSource, RemoteArchive, RemoteOptions};
-use corfs::{ArchiveWriter, Error, WriteOptions};
+use corfs::remote::{HttpSource, RangeSource, RemoteOptions};
+use corfs::{Archive, ArchiveWriter, Error, WriteOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -357,19 +357,19 @@ fn remote_archive_over_http() {
     }
     w.finish().unwrap();
     let srv = Server::start(std::fs::read(&path).unwrap(), Some("\"a\""));
-    let a = RemoteArchive::open(srv.source(), RemoteOptions::default()).unwrap();
+    let a = Archive::open_remote(srv.source(), RemoteOptions::default()).unwrap();
     // Smaller than the first request, so that one request has the root too.
     assert_eq!(srv.take_log(), [(Some("bytes=0-65535".into()), None)]);
     assert_eq!(a.file_count(), 30);
     for (p, d) in &files {
-        assert_eq!(a.get(p).unwrap().as_ref(), Some(d), "{p}");
+        assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
     }
     assert_eq!(a.read_dir("d1").unwrap().len(), 10);
     // An object whose length disagrees with its header is refused at open.
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.push(0);
     let longer = Server::start(bytes, None);
-    let err = RemoteArchive::open(longer.source(), RemoteOptions::default())
+    let err = Archive::open_remote(longer.source(), RemoteOptions::default())
         .err()
         .unwrap();
     assert!(err.to_string().contains("archive length"), "{err}");
@@ -415,7 +415,7 @@ fn prefix_of_long_short_and_empty_objects() {
     let srv = Server::start(Vec::new(), None);
     assert_eq!(srv.source().read_prefix(PREFIX).unwrap(), Vec::<u8>::new());
     assert_eq!(srv.take_log().len(), 1);
-    let err = RemoteArchive::open(srv.source(), RemoteOptions::default())
+    let err = Archive::open_remote(srv.source(), RemoteOptions::default())
         .err()
         .unwrap();
     assert!(

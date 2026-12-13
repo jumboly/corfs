@@ -5,12 +5,13 @@
 mod common;
 
 use common::{BIG, build, build_empty, c_txt, last_error, s};
+use corfs::{Archive, File};
 use corfs_c::*;
 use std::ffi::c_char;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-fn open(path: &Path) -> *mut CorfsArchive {
+fn open(path: &Path) -> *mut Archive {
     let p = path.to_str().unwrap();
     let mut a = null_mut();
     let st = unsafe { corfs_archive_open(s(p).0, s(p).1, &mut a) };
@@ -18,7 +19,7 @@ fn open(path: &Path) -> *mut CorfsArchive {
     a
 }
 
-fn stat(a: *const CorfsArchive, path: &str) -> Result<(i32, u64), i32> {
+fn stat(a: *const Archive, path: &str) -> Result<(i32, u64), i32> {
     let (mut kind, mut size) = (-1, 99);
     match unsafe { corfs_stat(a, s(path).0, s(path).1, &mut kind, &mut size) } {
         CORFS_OK => Ok((kind, size)),
@@ -26,7 +27,7 @@ fn stat(a: *const CorfsArchive, path: &str) -> Result<(i32, u64), i32> {
     }
 }
 
-fn file(a: *const CorfsArchive, path: &str) -> Result<*mut CorfsFile, i32> {
+fn file(a: *const Archive, path: &str) -> Result<*mut File, i32> {
     let mut f = null_mut();
     match unsafe { corfs_file_open(a, s(path).0, s(path).1, &mut f) } {
         CORFS_OK => Ok(f),
@@ -37,7 +38,7 @@ fn file(a: *const CorfsArchive, path: &str) -> Result<*mut CorfsFile, i32> {
     }
 }
 
-fn read_all(f: *const CorfsFile) -> Vec<u8> {
+fn read_all(f: *const File) -> Vec<u8> {
     let mut size = 0;
     assert_eq!(unsafe { corfs_file_size(f, &mut size) }, CORFS_OK);
     let mut buf = vec![0u8; size as usize];
@@ -50,7 +51,7 @@ fn read_all(f: *const CorfsFile) -> Vec<u8> {
 
 /// The whole listing as `(kind, name, size)`.
 fn list(
-    a: *const CorfsArchive,
+    a: *const Archive,
     dir: &str,
     kinds: i32,
     after: Option<(&str, i32)>,
@@ -455,8 +456,8 @@ fn threads_share_archive_and_file() {
     let threads: Vec<_> = (0..8)
         .map(|t| {
             std::thread::spawn(move || {
-                let a = a_addr as *const CorfsArchive;
-                let shared = f_addr as *const CorfsFile;
+                let a = a_addr as *const Archive;
+                let shared = f_addr as *const File;
                 for i in 0..200 {
                     let k = (t * 200 + i) % BIG;
                     let f = file(a, &format!("big/f{k:04}.txt")).unwrap();
@@ -509,7 +510,7 @@ mod remote {
     use std::net::TcpListener;
     use std::sync::atomic::Ordering;
 
-    fn open_url(url: &str) -> Result<*mut CorfsArchive, i32> {
+    fn open_url(url: &str) -> Result<*mut Archive, i32> {
         let mut a = null_mut();
         match unsafe { corfs_archive_open_url(s(url).0, s(url).1, &mut a) } {
             CORFS_OK => Ok(a),

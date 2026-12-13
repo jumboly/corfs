@@ -23,7 +23,7 @@ const BACKOFF: Duration = Duration::from_millis(200);
 /// `If-Match` with a strong `ETag`, so an object replaced on the server is reported
 /// as "archive changed" instead of mixing bytes of two versions. If the server sends
 /// no `ETag`, only the total-length check and the format's CRC chain (header → root
-/// → blocks → file data in [`RemoteArchive::get`](super::RemoteArchive::get)) protect
+/// → blocks → file data in [`Archive::get`](crate::Archive::get)) protect
 /// against that; a same-length replacement is then caught only where a CRC is checked.
 ///
 /// Transport errors, 5xx and 429 are retried at most twice with a short backoff;

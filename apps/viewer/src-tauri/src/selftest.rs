@@ -175,8 +175,8 @@ fn script<R: Runtime>(app: &AppHandle<R>, path: &str) -> AppResult<String> {
     let shared = app.state::<Shared>();
     let (id, _) = shared.registry.open(std::path::Path::new(path), None)?;
     let opened = shared.registry.get(id)?;
-    let archive = opened.archive.local()?.clone();
-    let mut entries = archive.entries();
+    let archive = crate::source::local(&opened.archive)?.clone();
+    let mut entries = archive.entries()?;
     let (mut file, mut image, mut sjis) = (None, None, None);
     while let Some(e) = entries.next()? {
         if let Entry::File { path, data, .. } = e {
@@ -574,7 +574,7 @@ pub async fn self_test_slow_verify(
     id: crate::registry::ArchiveId,
 ) -> AppResult<crate::tasks::TaskId> {
     only_in_self_test()?;
-    let a = shared.registry.get(id)?.archive.local()?.clone();
+    let a = crate::source::local(&shared.registry.get(id)?.archive)?.clone();
     shared.tasks.start(
         crate::tasks::TaskKind::Verify,
         Some(id),

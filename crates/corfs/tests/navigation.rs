@@ -4,21 +4,12 @@
 mod common;
 
 use common::{Src, Tree, blocks, dirs, pack, random_tree, swap_case};
-use corfs::remote::RemoteArchive;
 use corfs::{Archive, ArchiveWriter, Entry, Stat, WriteOptions};
 use corfs_core::{Kind, entry_key, listing_prefix};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 type Listing = Vec<(String, Stat)>;
-
-/// What both readers offer; the tests run the same checks against each.
-trait Reader {
-    fn by_kind(&self, dir: &str, k: Option<Kind>, after: Option<(&str, Kind)>) -> Listing;
-    fn stored_path(&self, path: &str) -> Option<String>;
-    fn stat(&self, path: &str) -> Option<Stat>;
-    fn data(&self, path: &str) -> Option<Vec<u8>>;
-}
 
 fn collect(
     f: impl FnOnce(&mut dyn FnMut(&str, Stat) -> ControlFlow<()>) -> corfs::Result<ControlFlow<()>>,
@@ -33,34 +24,9 @@ fn collect(
     out
 }
 
-impl Reader for Archive {
-    fn by_kind(&self, dir: &str, k: Option<Kind>, after: Option<(&str, Kind)>) -> Listing {
-        collect(|f| self.list(dir, k, after, f))
-    }
-    fn stored_path(&self, path: &str) -> Option<String> {
-        Archive::stored_path(self, path).unwrap()
-    }
-    fn stat(&self, path: &str) -> Option<Stat> {
-        Archive::stat(self, path).unwrap()
-    }
-    fn data(&self, path: &str) -> Option<Vec<u8>> {
-        self.get(path).unwrap().map(<[u8]>::to_vec)
-    }
-}
-
-impl Reader for RemoteArchive {
-    fn by_kind(&self, dir: &str, k: Option<Kind>, after: Option<(&str, Kind)>) -> Listing {
-        collect(|f| self.list(dir, k, after, f))
-    }
-    fn stored_path(&self, path: &str) -> Option<String> {
-        RemoteArchive::stored_path(self, path).unwrap()
-    }
-    fn stat(&self, path: &str) -> Option<Stat> {
-        RemoteArchive::stat(self, path).unwrap()
-    }
-    fn data(&self, path: &str) -> Option<Vec<u8>> {
-        self.get(path).unwrap()
-    }
+/// The whole listing of `dir` (of `k` only if given, after `after` if given).
+fn by_kind(r: &Archive, dir: &str, k: Option<Kind>, after: Option<(&str, Kind)>) -> Listing {
+    collect(|f| r.list(dir, k, after, f))
 }
 
 fn is_dir(m: &Stat) -> bool {
@@ -68,12 +34,12 @@ fn is_dir(m: &Stat) -> bool {
 }
 
 /// Listing by kind equals the full listing filtered, from every resume point.
-fn check_by_kind(r: &impl Reader, dir: &str) {
-    let all = r.by_kind(dir, None, None);
+fn check_by_kind(r: &Archive, dir: &str) {
+    let all = by_kind(r, dir, None, None);
     let files: Listing = all.iter().filter(|(_, m)| !is_dir(m)).cloned().collect();
     let subdirs: Listing = all.iter().filter(|(_, m)| is_dir(m)).cloned().collect();
-    assert_eq!(r.by_kind(dir, Some(Kind::File), None), files, "{dir}");
-    assert_eq!(r.by_kind(dir, Some(Kind::Dir), None), subdirs, "{dir}");
+    assert_eq!(by_kind(r, dir, Some(Kind::File), None), files, "{dir}");
+    assert_eq!(by_kind(r, dir, Some(Kind::Dir), None), subdirs, "{dir}");
     for (i, (name, m)) in all.iter().enumerate() {
         let rest = &all[i + 1..];
         let after = Some((name.as_str(), m.kind()));
@@ -83,20 +49,15 @@ fn check_by_kind(r: &impl Reader, dir: &str) {
             (Some(Kind::Dir), is_dir),
         ] {
             let want: Listing = rest.iter().filter(|(_, m)| keep(m)).cloned().collect();
-            assert_eq!(r.by_kind(dir, k, after), want, "{dir} after {name} {k:?}");
+            assert_eq!(by_kind(r, dir, k, after), want, "{dir} after {name} {k:?}");
         }
     }
 }
 
 /// `stored_path` agrees with `stat`, `get` and the stored paths of `entries()`.
-fn check_stored_path(
-    r: &impl Reader,
-    t: &Tree,
-    entries: &[(String, Option<corfs::Extent>)],
-    ci: bool,
-) {
-    assert_eq!(r.stored_path(""), Some(String::new()));
-    assert_eq!(r.stat(""), Some(Stat::Dir));
+fn check_stored_path(r: &Archive, t: &Tree, entries: &[(String, Option<corfs::Extent>)], ci: bool) {
+    assert_eq!(r.stored_path("").unwrap(), Some(String::new()));
+    assert_eq!(r.stat("").unwrap(), Some(Stat::Dir));
     for (path, extent) in entries {
         let mut asked = vec![path.clone()];
         if ci {
@@ -106,12 +67,13 @@ fn check_stored_path(
         for q in asked {
             let stored = r
                 .stored_path(&q)
+                .unwrap()
                 .unwrap_or_else(|| panic!("{q}: not found"));
             assert_eq!(&stored, path, "stored spelling of {q}");
-            match (r.stat(&q), extent) {
+            match (r.stat(&q).unwrap(), extent) {
                 (Some(Stat::File(e)), Some(want)) => {
                     assert_eq!(e, *want, "{q}");
-                    assert_eq!(r.data(&q).as_deref(), t[path].as_deref(), "{q}");
+                    assert_eq!(r.get(&q).unwrap().as_deref(), t[path].as_deref(), "{q}");
                 }
                 (Some(Stat::Dir), None) => {}
                 (f, e) => panic!("{q}: {f:?} vs {e:?}"),
@@ -128,13 +90,17 @@ fn check_stored_path(
         "a//b",
         "..",
     ] {
-        assert_eq!(r.stored_path(q).is_some(), r.stat(q).is_some(), "{q}");
+        assert_eq!(
+            r.stored_path(q).unwrap().is_some(),
+            r.stat(q).unwrap().is_some(),
+            "{q}"
+        );
     }
 }
 
 fn entries_of(a: &Archive) -> Vec<(String, Option<corfs::Extent>)> {
     let mut out = Vec::new();
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     while let Some(x) = e.next().unwrap() {
         out.push(match x {
             Entry::File { path, extent, .. } => (path.to_owned(), Some(extent)),
@@ -165,12 +131,12 @@ fn listing_by_kind_and_lookup_match_the_model() {
                     // A wrong-case directory lists the same children.
                     let w = swap_case(&d);
                     assert_eq!(
-                        a.by_kind(&w, Some(Kind::Dir), None),
-                        a.by_kind(&d, Some(Kind::Dir), None)
+                        by_kind(a, &w, Some(Kind::Dir), None),
+                        by_kind(a, &d, Some(Kind::Dir), None)
                     );
                     assert_eq!(
-                        a.by_kind(&w, Some(Kind::File), None),
-                        a.by_kind(&d, Some(Kind::File), None)
+                        by_kind(a, &w, Some(Kind::File), None),
+                        by_kind(a, &d, Some(Kind::File), None)
                     );
                 }
             }
@@ -206,7 +172,7 @@ fn listing_by_kind_stops_early_and_rejects_bad_dirs() {
     }
     // Missing directories and files list nothing.
     for none in ["missing", "Deep/d0/d1/zzz"] {
-        assert!(p.archive.by_kind(none, None, None).is_empty());
+        assert!(by_kind(&p.archive, none, None, None).is_empty());
     }
 }
 
@@ -278,8 +244,7 @@ fn remote_listing_by_kind_fetches_only_that_range() {
         for (kind, n) in [(Kind::File, 100), (Kind::Dir, 40)] {
             let a = src.open();
             assert_eq!(
-                a.by_kind(if ci { "P" } else { "p" }, Some(kind), None)
-                    .len(),
+                by_kind(&a, if ci { "P" } else { "p" }, Some(kind), None).len(),
                 n
             );
             let got = fetched(&bytes, &src.take_log());
@@ -296,7 +261,7 @@ fn remote_listing_by_kind_fetches_only_that_range() {
         assert!(sets[0].is_disjoint(&sets[1]), "{ci}: {sets:?}");
         // Paging dirs-only from the middle reads only the rest of the range.
         let a = src.open();
-        let rest = a.by_kind("p", Some(Kind::Dir), Some(("S019", Kind::Dir)));
+        let rest = by_kind(&a, "p", Some(Kind::Dir), Some(("S019", Kind::Dir)));
         assert_eq!(rest.len(), 20);
         assert!(fetched(&bytes, &src.take_log()).is_subset(&sets[1]));
     }
@@ -322,7 +287,7 @@ fn remote_stored_path_request_counts() {
             assert_eq!(log.len(), 1, "cold file: one block, as get");
         }
         // The block is the one `get` needs: the read costs the data only.
-        assert_eq!(a.get(asked).unwrap().unwrap(), b"x");
+        assert_eq!(a.get(asked).unwrap().as_deref(), Some(&b"x"[..]));
         assert_eq!(src.take_log().len(), 1);
 
         // A top-level file: one block in either mode (no ancestors to spell).

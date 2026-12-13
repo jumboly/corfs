@@ -53,7 +53,8 @@ pub enum Change<'a> {
 /// CRC differ are reported as modified without reading data. Neither mode checks a
 /// stored CRC against the data; that is `verify`'s job.
 ///
-/// Both archives must be in the same case mode, otherwise there is no common order to
+/// Both archives must be local ([`Error::Unsupported`] otherwise: the scan reads every
+/// index block) and in the same case mode, otherwise there is no common order to
 /// merge by and an [`Error::InvalidInput`] is returned. Corruption found in either
 /// index while scanning is returned as an error; changes already passed to `f` stand.
 pub fn diff<B>(
@@ -62,6 +63,7 @@ pub fn diff<B>(
     exact: bool,
     mut f: impl FnMut(Change<'_>) -> ControlFlow<B>,
 ) -> Result<ControlFlow<B>> {
+    let (old_entries, new_entries) = (old.entries()?, new.entries()?);
     let ci = old.header().case_insensitive;
     if ci != new.header().case_insensitive {
         return Err(Error::InvalidInput(
@@ -70,8 +72,8 @@ pub fn diff<B>(
                 .into(),
         ));
     }
-    let mut a = Side::new(old, ci);
-    let mut b = Side::new(new, ci);
+    let mut a = Side::new(old_entries, ci);
+    let mut b = Side::new(new_entries, ci);
     a.advance()?;
     b.advance()?;
     loop {
@@ -157,9 +159,9 @@ struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    fn new(a: &'a Archive, ci: bool) -> Self {
+    fn new(entries: Entries<'a>, ci: bool) -> Self {
         Side {
-            entries: a.entries(),
+            entries,
             ci,
             cur: None,
             path: String::new(),

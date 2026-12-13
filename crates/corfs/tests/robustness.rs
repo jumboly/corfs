@@ -692,7 +692,7 @@ fn source_changing_while_packed_stays_self_consistent() {
     a.verify().unwrap();
     for (p, d) in &got {
         // Recorded length and CRC are those of the bytes actually read.
-        assert_eq!(a.get(p).unwrap(), Some(d.as_slice()), "{p}");
+        assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
         assert_eq!(
             a.stat(p).unwrap().map(kl),
             Some((Kind::File, d.len() as u64))
@@ -747,7 +747,7 @@ fn interrupted_and_short_reads_are_handled() {
     let a = Archive::open(&dst).unwrap();
     a.verify().unwrap();
     for (p, d) in &model {
-        assert_eq!(a.get(p).unwrap(), Some(d.as_slice()), "{p}");
+        assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
     }
 }
 
@@ -866,7 +866,7 @@ fn racing_writers_never_clobber() {
         );
         let a = Archive::open(&dst).unwrap();
         a.verify().unwrap();
-        let mut e = a.entries();
+        let mut e = a.entries().unwrap();
         let mut got = Model::new();
         while let Some(entry) = e.next().unwrap() {
             if let Entry::File { path, data, .. } = entry {
@@ -927,8 +927,11 @@ fn over_4gib_file_uses_64_bit_offsets() {
     assert_eq!(stats.data_bytes, BIG + 17);
 
     let a = Archive::open(&dst).unwrap();
-    assert_eq!(a.get("b/small").unwrap(), Some(&b"after the big one"[..]));
-    let mut e = a.entries();
+    assert_eq!(
+        a.get("b/small").unwrap().as_deref(),
+        Some(&b"after the big one"[..])
+    );
+    let mut e = a.entries().unwrap();
     let mut offsets = Vec::new();
     while let Some(entry) = e.next().unwrap() {
         if let Entry::File { extent, .. } = entry {
@@ -995,7 +998,7 @@ fn path_of_4095_bytes_end_to_end_and_4096_rejected() {
 
     let a = Archive::open(&dst).unwrap();
     a.verify().unwrap();
-    assert_eq!(a.get(&long).unwrap(), Some(&b"long"[..]));
+    assert_eq!(a.get(&long).unwrap().as_deref(), Some(&b"long"[..]));
     assert_eq!(a.get(&too_long).unwrap(), None);
     assert_eq!(a.stat(&long).unwrap().map(kl), Some((Kind::File, 4)));
     assert_eq!(a.stat(&parent).unwrap(), Some(Stat::Dir));
@@ -1072,7 +1075,11 @@ fn directories_on_exact_block_boundaries() {
                 assert_eq!(a.stat(&d).unwrap(), Some(Stat::Dir), "n={n} {d}");
             }
             for (p, data) in &model {
-                assert_eq!(a.get(p).unwrap(), Some(data.as_slice()), "n={n} {p}");
+                assert_eq!(
+                    a.get(p).unwrap().as_deref(),
+                    Some(data.as_slice()),
+                    "n={n} {p}"
+                );
             }
             for miss in [
                 "d/f",
@@ -1123,7 +1130,10 @@ fn largest_block_size_is_readable_and_one_more_is_rejected() {
     let a = Archive::open(&dst).unwrap();
     a.verify().unwrap();
     for i in [0, 1, 4000, n - 1] {
-        assert_eq!(a.get(&key(i)).unwrap(), Some(&i.to_le_bytes()[..]));
+        assert_eq!(
+            a.get(&key(i)).unwrap().as_deref(),
+            Some(&i.to_le_bytes()[..])
+        );
     }
 }
 
@@ -1170,7 +1180,7 @@ fn mixed_concurrent_reads_match_model() {
                         let k = keys[rng.below(keys.len())];
                         let d = &model[k];
                         match rng.below(5) {
-                            0 => assert_eq!(a.get(k).unwrap(), Some(d.as_slice())),
+                            0 => assert_eq!(a.get(k).unwrap().as_deref(), Some(d.as_slice())),
                             1 => assert_eq!(
                                 a.stat(k).unwrap().map(kl),
                                 Some((Kind::File, d.len() as u64))
@@ -1224,7 +1234,7 @@ fn clones_dropped_across_threads_and_files_outlive_archive() {
                 for i in 0..3000 {
                     let k = keys[rng.below(keys.len())];
                     if let Some(ar) = &a {
-                        assert_eq!(ar.get(k).unwrap(), Some(model[k].as_slice()));
+                        assert_eq!(ar.get(k).unwrap().as_deref(), Some(model[k].as_slice()));
                         if i % 100 == 0 {
                             kept.push((k.clone(), ar.open_file(k).unwrap().unwrap()));
                         }
@@ -1254,7 +1264,7 @@ fn clones_dropped_across_threads_and_files_outlive_archive() {
     // Every Archive value is gone now; the files keep the mapping alive.
     for (p, mut f) in files {
         let d = &model[p.as_str()];
-        assert_eq!(f.as_bytes(), d.as_slice());
+        assert_eq!(f.as_bytes(), Some(d.as_slice()));
         f.seek(SeekFrom::End(0)).unwrap();
         assert_eq!(f.read(&mut [0u8; 4]).unwrap(), 0);
         f.seek(SeekFrom::Start(0)).unwrap();

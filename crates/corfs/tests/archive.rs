@@ -160,10 +160,10 @@ fn check_archive(a: &Archive, model: &Model) {
     a.verify().unwrap();
     assert_eq!(a.file_count(), model.len() as u64);
     for (p, data) in model {
-        assert_eq!(a.get(p).unwrap(), Some(data.as_slice()), "{p}");
+        assert_eq!(a.get(p).unwrap().as_deref(), Some(data.as_slice()), "{p}");
         let mut f = a.open_file(p).unwrap().unwrap();
         assert_eq!(f.len(), data.len() as u64);
-        assert_eq!(f.as_bytes(), data.as_slice());
+        assert_eq!(f.as_bytes(), Some(data.as_slice()));
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).unwrap();
         assert_eq!(&buf, data);
@@ -172,7 +172,7 @@ fn check_archive(a: &Archive, model: &Model) {
             Some((Kind::File, data.len() as u64))
         );
     }
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     let mut seen = Vec::new();
     let mut dirs = BTreeSet::new();
     while let Some(entry) = e.next().unwrap() {
@@ -306,7 +306,7 @@ fn round_trip() {
 
 /// Where file data starts: the lowest offset of any file.
 fn first_data(a: &Archive) -> u64 {
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     let mut start = u64::MAX;
     while let Some(entry) = e.next().unwrap() {
         if let Entry::File { extent, .. } = entry {
@@ -663,7 +663,7 @@ fn poke(a: &Archive) {
     for d in ["", "b", "b/z"] {
         let _ = a.read_dir(d);
     }
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     for _ in 0..100 {
         match e.next() {
             Ok(Some(_)) => {}
@@ -767,7 +767,7 @@ fn concurrent_reads() {
                         .wrapping_mul(6364136223846793005)
                         .wrapping_add(1442695040888963407);
                     let k = keys[(x >> 33) as usize % keys.len()];
-                    assert_eq!(a.get(k).unwrap(), Some(model[k].as_slice()));
+                    assert_eq!(a.get(k).unwrap().as_deref(), Some(model[k].as_slice()));
                 }
             });
         }

@@ -15,7 +15,6 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::listing::{Item, Kind, check_path, ensure_dir};
 use crate::natural;
 use crate::preview::extension;
-use crate::source::Source;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
@@ -88,7 +87,7 @@ pub struct Snapshot {
 
 /// Reads `dir` whole if it has at most `limit` entries, stopping as soon as it sees one
 /// more: `None` means "too big to sort", found without reading the rest.
-pub fn load(a: &Source, dir: &str, limit: usize) -> AppResult<Option<Vec<Item>>> {
+pub fn load(a: &corfs::Archive, dir: &str, limit: usize) -> AppResult<Option<Vec<Item>>> {
     check_path(dir)?;
     ensure_dir(a, dir)?;
     let mut out = Vec::new();
@@ -168,7 +167,13 @@ impl SnapshotCache {
 
     /// The snapshot of `dir`, built (outside the lock: other directories stay
     /// readable meanwhile) if it is not cached.
-    pub fn get(&self, a: &Source, dir: &str, sort: Sort, limit: usize) -> AppResult<Cached> {
+    pub fn get(
+        &self,
+        a: &corfs::Archive,
+        dir: &str,
+        sort: Sort,
+        limit: usize,
+    ) -> AppResult<Cached> {
         let key = cache_key(a, dir);
         if let Some(c) = self.touch(&key) {
             return Ok(c);
@@ -204,7 +209,7 @@ impl SnapshotCache {
     }
 }
 
-fn cache_key(a: &Source, dir: &str) -> String {
+fn cache_key(a: &corfs::Archive, dir: &str) -> String {
     if a.header().case_insensitive {
         dir.to_ascii_lowercase()
     } else {
@@ -225,7 +230,7 @@ pub struct SortedPage {
 /// (the UI then pages it in key order).
 pub fn page(
     cache: &SnapshotCache,
-    a: &Source,
+    a: &corfs::Archive,
     dir: &str,
     sort: Sort,
     offset: usize,
@@ -250,7 +255,7 @@ pub fn page(
 /// case ignored: type-ahead), or that equals `name` (as the archive compares names).
 pub fn position(
     cache: &SnapshotCache,
-    a: &Source,
+    a: &corfs::Archive,
     dir: &str,
     sort: Sort,
     query: &str,
@@ -405,7 +410,7 @@ mod tests {
         assert_eq!(snap.position(|e| e.name == "a.txt"), Some(5));
     }
 
-    fn archive(n: usize, ci: bool) -> (tempfile::TempDir, Source) {
+    fn archive(n: usize, ci: bool) -> (tempfile::TempDir, corfs::Archive) {
         let dir = tempfile::tempdir().unwrap();
         let files: Vec<String> = (0..n).map(|i| format!("d/f{i}.txt")).collect();
         let refs: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -417,7 +422,7 @@ mod tests {
             ci,
             256,
         );
-        let a = Source::from(Archive::open(&p).unwrap());
+        let a = Archive::open(&p).unwrap();
         (dir, a)
     }
 
@@ -485,7 +490,7 @@ mod tests {
         }
         let refs: Vec<&str> = files.iter().map(String::as_str).collect();
         let p = write_entries(dir.path(), "a.corfs", &refs, &[], false, 256);
-        let a = Source::from(Archive::open(&p).unwrap());
+        let a = Archive::open(&p).unwrap();
         let cache = SnapshotCache::default();
         for d in 0..6 {
             cache
@@ -536,7 +541,7 @@ mod tests {
             let refs: Vec<&str> = files.iter().map(String::as_str).collect();
             let p = write_entries(dir.path(), "m.corfs", &refs, &[], false, 64 << 10);
             drop(files);
-            let a = Source::from(Archive::open(&p).unwrap());
+            let a = Archive::open(&p).unwrap();
             let heap0 = crate::testutil::reset_peak_heap();
             let t = std::time::Instant::now();
             let entries = load(&a, "d", usize::MAX).unwrap().unwrap();

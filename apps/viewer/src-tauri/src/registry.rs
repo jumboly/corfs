@@ -4,7 +4,6 @@
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::remote::{Stats, StatsView};
 use crate::sorted::SnapshotCache;
-use crate::source::Source;
 use corfs::Archive;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -41,7 +40,7 @@ pub struct ArchiveInfo {
 }
 
 pub struct Opened {
-    pub archive: Source,
+    pub archive: corfs::Archive,
     origin: Origin,
     /// Sorted listings of recently shown small directories; dropped with the archive.
     pub snapshots: SnapshotCache,
@@ -95,11 +94,16 @@ impl Stamp {
     }
 }
 
-fn info(archive: &Source, path: String, fingerprint: String, gdal: Option<String>) -> ArchiveInfo {
+fn info(
+    archive: &corfs::Archive,
+    path: String,
+    fingerprint: String,
+    gdal: Option<String>,
+) -> ArchiveInfo {
     let h = archive.header();
     ArchiveInfo {
         path,
-        remote: matches!(archive, Source::Remote(_)),
+        remote: !archive.is_local(),
         file_count: archive.file_count(),
         archive_length: h.archive_length,
         block_count: archive.block_count(),
@@ -155,7 +159,7 @@ impl Registry {
                 path.display().to_string(),
             ));
         }
-        let archive = Source::Local(Archive::open(path)?);
+        let archive = Archive::open(path)?;
         let shown = path.display().to_string();
         let info = info(
             &archive,
@@ -188,7 +192,7 @@ impl Registry {
                 "the archive at the URL is not the same",
             ));
         }
-        let archive = Source::Remote(remote);
+        let archive = remote;
         let gdal = crate::gdal::prefix(&format!("/vsicurl/{url}"));
         let info = info(&archive, url, fingerprint, gdal);
         let id = self.insert(Opened {
@@ -258,10 +262,9 @@ mod tests {
             r.get(id)
                 .unwrap()
                 .archive
-                .local()
-                .unwrap()
                 .get("x/a.txt")
-                .unwrap(),
+                .unwrap()
+                .as_deref(),
             Some(&b"hello"[..])
         );
         let (id2, _) = r.open(&p, None).unwrap();

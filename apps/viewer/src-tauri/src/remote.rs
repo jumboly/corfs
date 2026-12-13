@@ -11,7 +11,8 @@
 //! - All HTTP happens here, on the Rust side; the WebView only sees `corfs:` URLs.
 
 use crate::error::{AppError, AppResult, ErrorKind};
-use corfs::remote::{HttpSource, RangeSource, RemoteArchive, RemoteOptions};
+use corfs::Archive;
+use corfs::remote::{HttpSource, RangeSource, RemoteOptions};
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,14 +126,14 @@ impl<S: RangeSource> RangeSource for Counted<S> {
         r
     }
 
-    // Must be passed on: `RemoteArchive::open` compares it with the header's length.
+    // Must be passed on: `Archive::open_remote` compares it with the header's length.
     fn total_len(&self) -> Option<u64> {
         self.inner.total_len()
     }
 }
 
 /// Opens the archive at `url` (already [`normalize`]d). Blocks for the first request.
-pub fn open(url: &str) -> AppResult<(RemoteArchive, Arc<Stats>)> {
+pub fn open(url: &str) -> AppResult<(Archive, Arc<Stats>)> {
     let http = HttpSource::with_timeouts(url, CONNECT_TIMEOUT, REQUEST_TIMEOUT).map_err(|e| {
         // The URL parser's verdict (`InvalidInput`), not a failed request.
         AppError::new(ErrorKind::InvalidUrl, e.to_string())
@@ -140,13 +141,13 @@ pub fn open(url: &str) -> AppResult<(RemoteArchive, Arc<Stats>)> {
     open_source(http)
 }
 
-fn open_source(source: impl RangeSource + 'static) -> AppResult<(RemoteArchive, Arc<Stats>)> {
+fn open_source(source: impl RangeSource + 'static) -> AppResult<(Archive, Arc<Stats>)> {
     let stats = Arc::new(Stats::default());
     let counted = Counted {
         inner: source,
         stats: stats.clone(),
     };
-    let archive = RemoteArchive::open(counted, RemoteOptions::default())?;
+    let archive = Archive::open_remote(counted, RemoteOptions::default())?;
     Ok((archive, stats))
 }
 
@@ -299,7 +300,6 @@ mod tests {
 
     use crate::listing;
     use crate::registry::Registry;
-    use crate::source::Source;
 
     fn get(reg: &Registry, uri: &str, range: Option<&str>) -> tauri::http::Response<Vec<u8>> {
         let mut b = tauri::http::Request::builder().method("GET").uri(uri);
@@ -351,7 +351,7 @@ mod tests {
 
         // The scans need a local archive; the commands ask `local()` first.
         assert_eq!(
-            o.archive.local().err().unwrap().kind,
+            crate::source::local(&o.archive).err().unwrap().kind,
             ErrorKind::NotForRemote
         );
 
@@ -385,12 +385,11 @@ mod tests {
         assert_eq!(r.body(), "メモ\n".as_bytes());
         assert_eq!(stats().bytes - before.bytes, "メモ\n".len() as u64);
 
-        // `Body::read` (the stat's head and the save) is bounded the same way.
+        // `source::read` (the stat's head and the save) is bounded the same way.
         let before = stats();
-        let body = o.archive.open("img/big.png").unwrap().unwrap();
-        let head = body
-            .read(0, crate::preview::TEXT_PREVIEW_BYTES as u64)
-            .unwrap();
+        let body = o.archive.open_file("img/big.png").unwrap().unwrap();
+        let head =
+            crate::source::read(&body, 0, crate::preview::TEXT_PREVIEW_BYTES as u64).unwrap();
         assert_eq!(head, &big[..64 << 10]);
         assert_eq!(stats().requests - before.requests, 1);
         assert_eq!(stats().bytes - before.bytes, 64 << 10);
@@ -409,7 +408,7 @@ mod tests {
         // A local archive has no remote statistics.
         let (lid, _) = reg.open(&p, None).unwrap();
         assert!(reg.get(lid).unwrap().stats().is_none());
-        assert!(matches!(reg.get(lid).unwrap().archive, Source::Local(_)));
+        assert!(reg.get(lid).unwrap().archive.is_local());
     }
 
     /// One page of a large directory reads the blocks that hold that page, not the

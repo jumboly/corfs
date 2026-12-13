@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use corfs::diff::Change;
-use corfs::remote::{HttpSource, RemoteArchive, RemoteOptions};
+use corfs::remote::{HttpSource, RemoteOptions};
 use corfs::{Archive, Dedup, Entry, Error, Progress, Result, Stat, WriteOptions};
 use std::io::{self, BufWriter, Write};
 use std::ops::ControlFlow;
@@ -147,10 +147,8 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             writeln!(out, "archive bytes: {}", s.archive_bytes)?;
         }
         Cmd::Info { archive } => {
-            let (h, blocks, index_bytes) = match open(&archive)? {
-                Opened::Local(a) => (*a.header(), a.block_count(), a.index_bytes()),
-                Opened::Remote(a) => (*a.header(), a.block_count(), a.index_bytes()),
-            };
+            let a = open(&archive)?;
+            let (h, blocks, index_bytes) = (*a.header(), a.block_count(), a.index_bytes());
             writeln!(out, "files:         {}", h.file_count)?;
             writeln!(out, "archive bytes: {}", h.archive_length)?;
             writeln!(out, "root bytes:    {}", h.root.length)?;
@@ -175,27 +173,26 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             };
             writeln!(out, "case:          {case}")?;
         }
-        Cmd::List { archive, dir: None } => match open(&archive)? {
-            Opened::Local(a) => {
-                let mut entries = a.entries();
+        Cmd::List { archive, dir: None } => {
+            let a = open(&archive)?;
+            if a.is_local() {
+                let mut entries = a.entries()?;
                 while let Some(e) = entries.next()? {
                     if let Entry::File { path, .. } = e {
                         writeln!(out, "{path}")?;
                     }
                 }
+            } else {
+                list_remote(&a, "", &mut out)?;
             }
-            Opened::Remote(a) => list_remote(&a, "", &mut out)?,
-        },
+        }
         Cmd::List {
             archive,
             dir: Some(dir),
         } => {
             let a = open(&archive)?;
             let dir = dir.trim_end_matches('/');
-            let kind = match &a {
-                Opened::Local(a) => a.stat(dir)?,
-                Opened::Remote(a) => a.stat(dir)?,
-            };
+            let kind = a.stat(dir)?;
             // `read_dir` lists nothing for a missing directory; the CLI should say so.
             if kind != Some(Stat::Dir) {
                 return Err(Error::InvalidInput(format!("{dir}: no such directory")));
@@ -207,20 +204,14 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                     Err(e) => ControlFlow::Break(e),
                 }
             };
-            let flow = match a {
-                Opened::Local(a) => a.list(dir, None, None, line)?,
-                Opened::Remote(a) => a.list(dir, None, None, line)?,
-            };
+            let flow = a.list(dir, None, None, line)?;
             if let ControlFlow::Break(e) = flow {
                 return Err(e.into());
             }
         }
         Cmd::Cat { archive, path } => {
             let missing = || Error::InvalidInput(format!("{path}: no such file"));
-            match open(&archive)? {
-                Opened::Local(a) => out.write_all(a.get(&path)?.ok_or_else(missing)?)?,
-                Opened::Remote(a) => out.write_all(&a.get(&path)?.ok_or_else(missing)?)?,
-            }
+            out.write_all(&open(&archive)?.get(&path)?.ok_or_else(missing)?)?;
         }
         Cmd::Extract {
             archive,
@@ -365,27 +356,19 @@ impl Meter {
 }
 
 /// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL.
-enum Opened {
-    Local(Archive),
-    Remote(RemoteArchive),
-}
-
-fn open(archive: &Path) -> Result<Opened> {
+fn open(archive: &Path) -> Result<Archive> {
     match archive.to_str() {
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-            Ok(Opened::Remote(RemoteArchive::open(
-                HttpSource::new(url)?,
-                RemoteOptions::default(),
-            )?))
+            Archive::open_remote(HttpSource::new(url)?, RemoteOptions::default())
         }
-        _ => Ok(Opened::Local(Archive::open(archive)?)),
+        _ => Archive::open(archive),
     }
 }
 
 /// Every file path in key order, as `list` prints a local archive: a directory's files,
 /// then its subtrees ordered by `name/` (spec §6.2), without an all-blocks iterator in
 /// the remote API.
-fn list_remote(a: &RemoteArchive, dir: &str, out: &mut impl Write) -> Result<()> {
+fn list_remote(a: &Archive, dir: &str, out: &mut impl Write) -> Result<()> {
     let join = |name: &str| {
         if dir.is_empty() {
             name.to_owned()

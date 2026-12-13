@@ -1,9 +1,11 @@
 //! Reading an archive through byte-range requests (e.g. HTTP Range), fetching only
 //! the header, the root table, the index blocks a lookup needs, and file data.
 //!
-//! Unlike the local [`Archive`](crate::Archive), every index block is CRC-checked on
-//! each fetch (spec §7), and [`RemoteArchive::get`] checks file data too: bytes cross a
-//! network and possibly caches, so corruption is more likely than on a local disk.
+//! [`Archive::open_remote`](crate::Archive::open_remote) opens an archive through a
+//! [`RangeSource`]. Unlike a local archive, every index block is CRC-checked on each
+//! fetch (spec §7), and [`Archive::get`](crate::Archive::get) checks file data too:
+//! bytes cross a network and possibly caches, so corruption is more likely than on a
+//! local disk.
 
 #[cfg(feature = "http")]
 mod http;
@@ -12,11 +14,9 @@ mod http;
 pub use http::HttpSource;
 
 use crate::index::{self, Index};
-use crate::{DirEntry, Error, Result, Stat};
-use corfs_core::{Extent, Header, Kind, MAX_BLOCK_LEN, Table, crc32c};
+use crate::{Error, Result};
+use corfs_core::{Extent, Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::ops::ControlFlow;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The one abstraction: something that can return a byte range of an immutable object.
@@ -42,7 +42,7 @@ pub trait RangeSource: Send + Sync {
 /// spare the second request for bigger roots but costs transfer on every open.
 const OPEN_PREFIX: u64 = 64 << 10;
 
-/// Largest request [`RemoteArchive::get_many`] makes by merging files. It bounds the
+/// Largest request [`Archive::get_many`](crate::Archive::get_many) makes by merging files. It bounds the
 /// temporary buffer that merged files share before they are sliced apart; a file
 /// larger than this is still fetched whole, in a request of its own.
 const MAX_MERGED_LEN: u64 = 16 << 20;
@@ -53,7 +53,7 @@ pub struct RemoteOptions {
     pub block_cache_bytes: usize,
     /// Refuse archives whose root table is larger (the root stays in memory while open).
     pub max_root_bytes: u64,
-    /// [`RemoteArchive::get_many`] fetches two files in one request when at most this
+    /// [`Archive::get_many`](crate::Archive::get_many) fetches two files in one request when at most this
     /// many unneeded bytes lie between them, on the assumption that transferring them
     /// costs less than another round trip. Where that break-even lies depends on the
     /// network's latency and bandwidth; the default (64 KiB) is a guess that has not
@@ -71,18 +71,8 @@ impl Default for RemoteOptions {
     }
 }
 
-/// An archive read through a [`RangeSource`].
-///
-/// `Clone` is cheap (an `Arc`), and the value is `Send + Sync`. Only the header and
-/// the root table are fetched at open (one request, at most two); index blocks are
-/// fetched on demand and kept in a bounded LRU cache, so a lookup costs at most two
-/// range requests.
-#[derive(Clone)]
-pub struct RemoteArchive {
-    inner: Arc<Inner>,
-}
-
-struct Inner {
+/// The range-request backend of [`Archive`](crate::Archive).
+pub(crate) struct Remote {
     source: Box<dyn RangeSource>,
     header: Header,
     root: Vec<u8>,
@@ -90,12 +80,8 @@ struct Inner {
     merge_gap: u64,
 }
 
-impl RemoteArchive {
-    /// One request for the start of the object (header and, with the standard
-    /// writer's front root, the root table), plus one more only for the part of the
-    /// root that it did not cover. The root is CRC-checked against the header.
-    pub fn open(source: impl RangeSource + 'static, opts: RemoteOptions) -> Result<RemoteArchive> {
-        let source: Box<dyn RangeSource> = Box::new(source);
+impl Remote {
+    pub(crate) fn open(source: Box<dyn RangeSource>, opts: RemoteOptions) -> Result<Remote> {
         let prefix = source.read_prefix(OPEN_PREFIX)?;
         let got = prefix.len() as u64;
         if got > OPEN_PREFIX {
@@ -133,45 +119,24 @@ impl RemoteArchive {
             });
         }
         Table::parse(&root)?;
-        Ok(RemoteArchive {
-            inner: Arc::new(Inner {
-                source,
-                header,
-                root,
-                cache: BlockCache::new(opts.block_cache_bytes),
-                merge_gap: opts.merge_gap_bytes,
-            }),
+        Ok(Remote {
+            source,
+            header,
+            root,
+            cache: BlockCache::new(opts.block_cache_bytes),
+            merge_gap: opts.merge_gap_bytes,
         })
     }
 
-    pub fn header(&self) -> &Header {
-        &self.inner.header
-    }
-
-    pub fn file_count(&self) -> u64 {
-        self.inner.header.file_count
-    }
-
-    /// Number of index blocks (root table entries).
-    pub fn block_count(&self) -> usize {
-        self.root().map_or(0, |r| r.len())
-    }
-
-    /// As [`Archive::index_bytes`](crate::Archive::index_bytes): from the root, which is
-    /// in memory, so no request is made.
-    pub fn index_bytes(&self) -> u64 {
-        index::index_bytes(self)
-    }
-
     /// Whole file contents, CRC-checked against the index entry.
-    pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn get(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let Some(e) = index::file(self, path)? else {
             return Ok(None);
         };
         // The range check against `archive_length` comes first, so a corrupt length
         // fails here instead of turning into a huge allocation.
-        e.check_within(self.inner.header.archive_length)?;
-        let data = read_exact(&*self.inner.source, e.offset, e.length)?;
+        e.check_within(self.header.archive_length)?;
+        let data = read_exact(&*self.source, e.offset, e.length)?;
         if crc32c(&data) != e.crc32c {
             return Err(Error::Corrupt {
                 at: path.to_owned(),
@@ -181,21 +146,9 @@ impl RemoteArchive {
         Ok(Some(data))
     }
 
-    /// Whole contents of several files, in the order of `paths`; `None` where a path is
-    /// not a file. The result is what [`get`](Self::get) would return for each path
-    /// (same lookup, same range checks and per-file CRC check), but file data that lies
-    /// close together in the archive is fetched in one request: see
-    /// [`plan_ranges`] and [`RemoteOptions::merge_gap_bytes`]. A file shared by several
-    /// paths (deduplicated, or a path given twice) is fetched once.
-    ///
-    /// Index blocks are looked up first, path by path, as `get` does. Then the planned
-    /// requests are made one after another. Any failed request or CRC mismatch fails
-    /// the whole call; no partial results are returned.
-    ///
-    /// Peak memory is the results plus one merged request buffer, which is at most
-    /// 16 MiB, or the size of a single file (or overlapping files) larger than that.
-    pub fn get_many(&self, paths: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
-        let alen = self.inner.header.archive_length;
+    /// See [`Archive::get_many`](crate::Archive::get_many).
+    pub(crate) fn get_many(&self, paths: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+        let alen = self.header.archive_length;
         let mut out = Vec::with_capacity(paths.len());
         // (position in `paths`, extent) of every file found.
         let mut found: Vec<(usize, Extent)> = Vec::new();
@@ -224,8 +177,8 @@ impl RemoteArchive {
             check(*i, e, &[])?;
         }
         let extents: Vec<Extent> = found.iter().map(|(_, e)| *e).collect();
-        for r in plan_ranges(&extents, self.inner.merge_gap, MAX_MERGED_LEN)? {
-            let mut buf = read_exact(&*self.inner.source, r.offset, r.len)?;
+        for r in plan_ranges(&extents, self.merge_gap, MAX_MERGED_LEN)? {
+            let mut buf = read_exact(&*self.source, r.offset, r.len)?;
             let single = r.members.len() == 1;
             for &m in &r.members {
                 let &(i, e) = found.get(m).ok_or(corfs_core::Error::Truncated)?;
@@ -246,61 +199,22 @@ impl RemoteArchive {
         Ok(out)
     }
 
-    /// As [`Archive::stat`](crate::Archive::stat). A file costs at most one block
-    /// fetch (shared with a following `get`/`open_file`), a directory at most two.
-    pub fn stat(&self, path: &str) -> Result<Option<Stat>> {
-        index::stat(self, path)
-    }
-
-    /// As [`Archive::stored_path`](crate::Archive::stored_path). A file in a
-    /// case-sensitive archive costs at most one block fetch, as [`get`](Self::get) (and
-    /// shares it with a following `get`); in a case-insensitive archive each ancestor
-    /// directory adds a lookup of its own, so up to one block fetch per path component
-    /// (fewer when blocks are shared or cached).
-    pub fn stored_path(&self, path: &str) -> Result<Option<String>> {
-        index::stored_path(self, path)
-    }
-
-    /// As [`Archive::read_dir`](crate::Archive::read_dir). Fetches only the blocks
-    /// holding the listing.
-    pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
-        index::read_dir(self, dir)
-    }
-
-    /// As [`Archive::list`](crate::Archive::list): fetches only the blocks holding the
-    /// range of the kinds asked for.
-    pub fn list<B>(
-        &self,
-        dir: &str,
-        kinds: Option<Kind>,
-        after: Option<(&str, Kind)>,
-        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>> {
-        index::list(self, dir, kinds, after, f)
-    }
-
-    pub fn open_file(&self, path: &str) -> Result<Option<RemoteFile>> {
-        let Some(e) = index::file(self, path)? else {
-            return Ok(None);
-        };
-        e.check_within(self.inner.header.archive_length)?;
-        Ok(Some(RemoteFile {
-            archive: self.clone(),
-            start: e.offset,
-            len: e.length,
-            pos: 0,
-        }))
+    /// Fills `buf` from archive offset `offset` with one request.
+    pub(crate) fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let bytes = read_exact(&*self.source, offset, buf.len() as u64)?;
+        buf.copy_from_slice(&bytes);
+        Ok(())
     }
 
     fn root(&self) -> Result<Table<'_>> {
-        Ok(Table::parse(&self.inner.root)?)
+        Ok(Table::parse(&self.root)?)
     }
 
     /// Index block `i`, from the cache or fetched and fully checked (spec §7: remote
     /// readers check every block they fetch).
     fn fetch_block(&self, i: usize) -> Result<Arc<[u8]>> {
         let e = self.root()?.extent(i)?;
-        self.inner.cache.get_or_load(i, || {
+        self.cache.get_or_load(i, || {
             let at = || format!("index block {i}");
             let corrupt = |cause| Error::Corrupt { at: at(), cause };
             if e.length > MAX_BLOCK_LEN {
@@ -308,9 +222,9 @@ impl RemoteArchive {
                     "index block larger than 16 MiB",
                 )));
             }
-            e.check_within(self.inner.header.archive_length)
+            e.check_within(self.header.archive_length)
                 .map_err(corrupt)?;
-            let bytes = read_exact(&*self.inner.source, e.offset, e.length)?;
+            let bytes = read_exact(&*self.source, e.offset, e.length)?;
             if crc32c(&bytes) != e.crc32c {
                 return Err(corrupt(corfs_core::Error::ChecksumMismatch));
             }
@@ -320,15 +234,15 @@ impl RemoteArchive {
     }
 }
 
-impl Index for RemoteArchive {
+impl Index for Remote {
     type Block<'a> = Arc<[u8]>;
 
     fn header(&self) -> &Header {
-        &self.inner.header
+        &self.header
     }
 
     fn root(&self) -> Result<Table<'_>> {
-        RemoteArchive::root(self)
+        Remote::root(self)
     }
 
     fn block(&self, i: usize) -> Result<Arc<[u8]>> {
@@ -457,64 +371,6 @@ fn read_exact(source: &dyn RangeSource, offset: u64, len: u64) -> Result<Vec<u8>
         )));
     }
     Ok(bytes)
-}
-
-/// An open remote file with its own position. Each [`read_at`](Self::read_at) (and so
-/// each `Read::read`) is one range request, so wrap it in a `BufReader` for small reads.
-/// Partial reads are not CRC-checked; use [`RemoteArchive::get`] for a verified read.
-pub struct RemoteFile {
-    archive: RemoteArchive,
-    start: u64,
-    len: u64,
-    pos: u64,
-}
-
-impl RemoteFile {
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Reads up to `buf.len()` bytes at `offset` within the file; `Ok(0)` at or past the end.
-    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let left = self.len.saturating_sub(offset);
-        let n = left.min(buf.len() as u64);
-        if n == 0 {
-            return Ok(0);
-        }
-        // Cannot overflow: start + len was checked against archive_length at open_file.
-        let bytes = read_exact(&*self.archive.inner.source, self.start + offset, n)?;
-        let dst = buf
-            .get_mut(..bytes.len())
-            .ok_or(corfs_core::Error::Truncated)?;
-        dst.copy_from_slice(&bytes);
-        Ok(bytes.len())
-    }
-}
-
-impl Read for RemoteFile {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.read_at(self.pos, buf).map_err(io::Error::other)?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for RemoteFile {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let (base, delta) = match to {
-            SeekFrom::Start(p) => (p, 0),
-            SeekFrom::End(d) => (self.len, d),
-            SeekFrom::Current(d) => (self.pos, d),
-        };
-        self.pos = base.checked_add_signed(delta).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "seek before start or overflow")
-        })?;
-        Ok(self.pos)
-    }
 }
 
 /// Byte-bounded LRU of index blocks with single-flight loading.

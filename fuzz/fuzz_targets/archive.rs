@@ -2,8 +2,9 @@
 //! Whole-archive remote reader over untrusted bytes, in memory. The first byte picks
 //! the mode: odd = re-seal the CRCs after mutation so the parsers behind the checksum
 //! comparisons get exercised (bit 1 also flips the case-insensitive flag), even = take the
-//! bytes as they are. `crawl` also drives `lookup` and listing by kind.
-use corfs::remote::{RemoteArchive, RemoteOptions};
+//! bytes as they are. `crawl` also drives `stored_path` and listing by kind.
+use corfs::Archive;
+use corfs::remote::RemoteOptions;
 use corfs_fuzz::{MemSource, crawl, fix_crcs, input_path};
 use libfuzzer_sys::fuzz_target;
 
@@ -20,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
         max_root_bytes: 1 << 20,
         merge_gap_bytes: 64,
     };
-    let Ok(ar) = RemoteArchive::open(MemSource(bytes), opts) else {
+    let Ok(ar) = Archive::open_remote(MemSource(bytes), opts) else {
         return;
     };
     let _ = (ar.header(), ar.file_count(), ar.block_count(), ar.index_bytes());

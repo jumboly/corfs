@@ -1,7 +1,7 @@
 //! Case-insensitive archives (spec §6.4): looked up in any ASCII case, names kept as
 //! spelled; everything else (non-ASCII letters, unflagged archives) case-sensitive.
 
-use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
+use corfs::remote::{RangeSource, RemoteOptions};
 use corfs::{
     Archive, ArchiveWriter, Dedup, Entry, Error, FormatError, Stat, WriteOptions, extract, pack_dir,
 };
@@ -154,13 +154,13 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
     local.verify().unwrap();
     assert!(local.header().case_insensitive);
     let bytes = fs::read(&dst).unwrap();
-    let remote = RemoteArchive::open(Mem::new(bytes.clone()), RemoteOptions::default()).unwrap();
+    let remote = Archive::open_remote(Mem::new(bytes.clone()), RemoteOptions::default()).unwrap();
 
     for (p, d) in sample().iter().filter_map(|(p, d)| Some((p, d.as_ref()?))) {
         // ASCII variants only: `É` and `é` are different names.
         for q in variants(p) {
-            assert_eq!(local.get(&q).unwrap(), Some(d.as_slice()), "{q}");
-            assert_eq!(remote.get(&q).unwrap().as_ref(), Some(d), "{q}");
+            assert_eq!(local.get(&q).unwrap().as_deref(), Some(d.as_slice()), "{q}");
+            assert_eq!(remote.get(&q).unwrap().as_deref(), Some(&d[..]), "{q}");
             assert!(local.open_file(&q).unwrap().is_some(), "{q}");
             assert!(remote.open_file(&q).unwrap().is_some(), "{q}");
             let m = Some((Kind::File, d.len() as u64));
@@ -189,10 +189,16 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
     );
     assert_eq!(names(local.read_dir("日本").unwrap()), ["Ａ.txt", "ａ.txt"]);
     // Non-ASCII stays case-sensitive.
-    assert_eq!(local.get("é/x").unwrap(), Some(&b"e-acute lower"[..]));
-    assert_eq!(local.get("É/X").unwrap(), Some(&b"e-acute upper"[..]));
     assert_eq!(
-        local.get("日本/ａ.TXT").unwrap(),
+        local.get("é/x").unwrap().as_deref(),
+        Some(&b"e-acute lower"[..])
+    );
+    assert_eq!(
+        local.get("É/X").unwrap().as_deref(),
+        Some(&b"e-acute upper"[..])
+    );
+    assert_eq!(
+        local.get("日本/ａ.TXT").unwrap().as_deref(),
         Some(&b"full-width lower"[..])
     );
     // Misses in both readers.
@@ -223,7 +229,7 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
     // Full paths from `entries` are spelled as written, ancestors included.
     let mut files = BTreeMap::new();
     let mut dirs = BTreeSet::new();
-    let mut e = local.entries();
+    let mut e = local.entries().unwrap();
     while let Some(entry) = e.next().unwrap() {
         match entry {
             Entry::File { path, data, .. } => {
@@ -327,7 +333,7 @@ fn block_first_keys_are_found_in_any_case() {
         local.verify().unwrap();
         let src = Mem::new(fs::read(&dst).unwrap());
         let mut paths = Vec::new();
-        let mut e = local.entries();
+        let mut e = local.entries().unwrap();
         while let Some(entry) = e.next().unwrap() {
             paths.push(match entry {
                 Entry::File { path, .. } => (path.to_owned(), true),
@@ -337,7 +343,7 @@ fn block_first_keys_are_found_in_any_case() {
         assert_eq!(paths.len(), items.len() + 2, "{bs}: {paths:?}"); // + dirs x, x/a.B
         for (p, is_file) in &paths {
             for q in variants(p) {
-                let fresh = RemoteArchive::open(src.clone(), RemoteOptions::default()).unwrap();
+                let fresh = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
                 src.take();
                 if *is_file {
                     assert!(local.get(&q).unwrap().is_some(), "{bs} {q}");
@@ -359,7 +365,7 @@ fn block_first_keys_are_found_in_any_case() {
         // Request counts as in a case-sensitive archive: open 1 (the archive is smaller
         // than the first request), cold file 2, warm 1.
         for (p, _) in paths.iter().filter(|(_, f)| *f) {
-            let fresh = RemoteArchive::open(src.clone(), RemoteOptions::default()).unwrap();
+            let fresh = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
             assert_eq!(src.take().len(), 1, "open");
             fresh.get(&p.to_ascii_uppercase()).unwrap().unwrap();
             assert_eq!(src.take().len(), 2, "{bs} cold get {p}");
@@ -379,7 +385,7 @@ fn block_first_keys_are_found_in_any_case() {
             names(local.read_dir("X").unwrap()),
             ["AB", "a", "a.B", "Ab-"]
         );
-        let remote = RemoteArchive::open(src.clone(), RemoteOptions::default()).unwrap();
+        let remote = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
         assert_eq!(local.read_dir("x").unwrap(), remote.read_dir("X").unwrap());
         assert_eq!(names(local.read_dir("x/A.b").unwrap()), ["c"]);
     }
@@ -400,7 +406,7 @@ fn writer_order_and_pack_dir_agree() {
     // `pack_dir` reserves room for the root (data starts after it); match it by hand.
     let a = Archive::open(&packed).unwrap();
     assert_eq!(a.header().root.offset, 64, "front root");
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     let mut data_start = u64::MAX;
     while let Some(entry) = e.next().unwrap() {
         if let Entry::File { extent, .. } = entry {
@@ -475,7 +481,7 @@ fn key_length_limit() {
     let a = Archive::open(&tmp.path().join("k.corfs")).unwrap();
     a.verify().unwrap();
     assert_eq!(
-        a.get(&name4096.to_ascii_uppercase()).unwrap(),
+        a.get(&name4096.to_ascii_uppercase()).unwrap().as_deref(),
         Some(&b"x"[..])
     );
     assert_eq!(names(a.read_dir("").unwrap())[0], name4096);
@@ -516,8 +522,8 @@ fn unflagged_archives_stay_case_sensitive() {
     let a = Archive::open(&dst).unwrap();
     a.verify().unwrap();
     assert!(!a.header().case_insensitive);
-    assert_eq!(a.get("README").unwrap(), Some(&b"x"[..]));
-    assert_eq!(a.get("Readme").unwrap(), Some(&b"y"[..]));
+    assert_eq!(a.get("README").unwrap().as_deref(), Some(&b"x"[..]));
+    assert_eq!(a.get("Readme").unwrap().as_deref(), Some(&b"y"[..]));
     assert_eq!(a.get("readme").unwrap(), None);
     assert_eq!(a.get("map/roads.shp").unwrap(), None);
     assert_eq!(a.stat("map").unwrap(), None);
@@ -541,7 +547,7 @@ fn empty_archives_in_both_modes() {
         ArchiveWriter::create(&dst, opts).unwrap().finish().unwrap();
         let a = Archive::open(&dst).unwrap();
         a.verify().unwrap();
-        let r = RemoteArchive::open(Mem::new(fs::read(&dst).unwrap()), RemoteOptions::default())
+        let r = Archive::open_remote(Mem::new(fs::read(&dst).unwrap()), RemoteOptions::default())
             .unwrap();
         for p in ["", "a", "A/b"] {
             assert_eq!(a.get(p).unwrap(), None);
@@ -552,7 +558,7 @@ fn empty_archives_in_both_modes() {
             assert!(r.read_dir(p).unwrap().is_empty());
         }
         assert_eq!(a.stat("").unwrap(), Some(Stat::Dir));
-        assert!(a.entries().next().unwrap().is_none());
+        assert!(a.entries().unwrap().next().unwrap().is_none());
         let out = tmp.path().join(format!("out-{case_insensitive}"));
         assert_eq!(extract(&a, &out).unwrap(), 0);
     }
@@ -571,9 +577,9 @@ fn remote_full_listing_fetches_blocks_not_directories() {
     let dst = tmp.path().join("l.corfs");
     write(&dst, ci(256), &items);
     let src = Mem::new(fs::read(&dst).unwrap());
-    let a = RemoteArchive::open(src.clone(), RemoteOptions::default()).unwrap();
+    let a = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
     src.take();
-    fn walk(a: &RemoteArchive, dir: &str, n: &mut usize) {
+    fn walk(a: &Archive, dir: &str, n: &mut usize) {
         for e in a.read_dir(dir).unwrap() {
             let p = if dir.is_empty() {
                 e.name
@@ -664,7 +670,7 @@ fn verify_catches_each_invariant() {
         for p in ["", "a", "A", "map", "Map/b.txt"] {
             let _ = (a.get(p), a.stat(p), a.read_dir(p));
         }
-        let mut e = a.entries();
+        let mut e = a.entries().unwrap();
         while let Ok(Some(_)) = e.next() {}
         let out = tmp.path().join("out");
         let _ = extract(&a, &out);
@@ -715,7 +721,7 @@ fn unknown_flag_bits_are_rejected() {
     }
     let msg = Archive::open(&path).err().unwrap().to_string();
     assert!(msg.contains("flags"), "{msg}");
-    assert!(RemoteArchive::open(Mem::new(bytes), RemoteOptions::default()).is_err());
+    assert!(Archive::open_remote(Mem::new(bytes), RemoteOptions::default()).is_err());
 }
 
 /// Kind and length, the part of a `Stat` a model of the tree knows.

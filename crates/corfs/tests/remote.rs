@@ -1,15 +1,16 @@
-//! `RemoteArchive` against an in-memory `RangeSource` with a request log and fault hooks.
+//! A remote `Archive` (`Archive::open_remote`) against an in-memory `RangeSource` with a request log and fault hooks.
 
-use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
+use corfs::remote::{RangeSource, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Error, Result, Stat, WriteOptions};
 use corfs_core::{Header, Kind, Table, decode_key, entry_key};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
-/// What `RemoteArchive::open` asks for first.
+/// What `Archive::open_remote` asks for first.
 const PREFIX: u64 = 64 << 10;
 
 #[derive(Default)]
@@ -193,8 +194,8 @@ impl Fixture {
     }
 }
 
-fn open(src: &Src) -> RemoteArchive {
-    RemoteArchive::open(src.clone(), RemoteOptions::default()).unwrap()
+fn open(src: &Src) -> Archive {
+    Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap()
 }
 
 #[test]
@@ -261,6 +262,58 @@ fn remote_file_read_seek() {
     assert_eq!(file.read_at(u64::MAX, &mut buf).unwrap(), 0);
 }
 
+/// One `File` type for both backends: `read_at` agrees, only a local file has bytes
+/// in memory.
+#[test]
+fn file_read_at_agrees_local_and_remote() {
+    let f = fixture();
+    let remote = open(&Src::new(f.bytes.clone()));
+    assert!(f.local.is_local() && !remote.is_local());
+    for (p, d) in &f.model {
+        let lf = f.local.open_file(p).unwrap().unwrap();
+        let rf = remote.open_file(p).unwrap().unwrap();
+        assert_eq!(lf.as_bytes(), Some(d.as_slice()), "{p}");
+        assert_eq!(rf.as_bytes(), None, "{p}");
+        for off in [0, 1, d.len() as u64 / 2, d.len() as u64, d.len() as u64 + 1] {
+            let (mut lb, mut rb) = ([0u8; 7], [0u8; 7]);
+            let n = lf.read_at(off, &mut lb).unwrap();
+            assert_eq!(rf.read_at(off, &mut rb).unwrap(), n, "{p} at {off}");
+            assert_eq!(lb[..n], rb[..n], "{p} at {off}");
+        }
+    }
+}
+
+/// Whole-archive scans need a local archive: a remote one fails with `Unsupported`
+/// before anything is fetched beyond the open or written to disk.
+#[test]
+fn whole_archive_scans_are_unsupported_remotely() {
+    let f = fixture();
+    let src = Src::new(f.bytes.clone());
+    let a = open(&src);
+    src.take_log();
+    let unsupported = |r: Result<()>| assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+    unsupported(a.entries().map(drop));
+    unsupported(a.entries_in("").map(drop));
+    unsupported(a.entries_in("a").map(drop));
+    unsupported(a.verify());
+    unsupported(a.verify_with_progress(|_| std::ops::ControlFlow::Continue(())));
+    let out = f._tmp.path().join("out");
+    unsupported(corfs::extract(&a, &out).map(drop));
+    assert!(!out.exists(), "extract must fail before creating out_dir");
+    unsupported(corfs::extract_dir(&a, "", &out).map(drop));
+    assert!(!out.exists());
+    let diff = |old: &Archive, new: &Archive| {
+        corfs::diff::diff(old, new, false, |_| {
+            std::ops::ControlFlow::<()>::Continue(())
+        })
+        .map(drop)
+    };
+    unsupported(diff(&a, &f.local));
+    unsupported(diff(&f.local, &a));
+    // The only lookup made, `extract`'s of the root directory, needs no request.
+    assert_eq!(src.take_log(), []);
+}
+
 #[test]
 fn request_counts() {
     let f = fixture();
@@ -288,9 +341,9 @@ fn request_counts() {
     a.open_file(file).unwrap().unwrap();
     assert_eq!(src.take_log().len(), 0, "open_file of a warm file");
 
-    assert_eq!(a.get(empty).unwrap(), Some(vec![]));
+    assert_eq!(a.get(empty).unwrap().as_deref(), Some(&[][..]));
     assert_eq!(src.take_log().len(), 1, "cold empty file: block only");
-    assert_eq!(a.get(empty).unwrap(), Some(vec![]));
+    assert_eq!(a.get(empty).unwrap().as_deref(), Some(&[][..]));
     assert_eq!(src.take_log().len(), 0, "warm empty file: nothing");
 
     // Missing path: one block at most.
@@ -332,7 +385,7 @@ fn request_counts() {
 
 /// Looks up block `b`'s first key, which touches just that block (no data request):
 /// `stat` for a directory entry, `open_file` for a file. Returns its fetch count.
-fn touch_with(a: &RemoteArchive, src: &Src, f: &Fixture, b: usize) -> usize {
+fn touch_with(a: &Archive, src: &Src, f: &Fixture, b: usize) -> usize {
     src.take_log();
     let d = decode_key(&f.blocks[b].0, false, b"").unwrap();
     let kind = d.kind;
@@ -353,7 +406,7 @@ fn cache_is_bounded_lru() {
     by_len.sort_by_key(|&b| std::cmp::Reverse(f.blocks[b].2));
     let (x, y, z) = (by_len[0], by_len[1], by_len[2]);
     let cap = (f.blocks[x].2 + f.blocks[y].2) as usize;
-    let a = RemoteArchive::open(
+    let a = Archive::open_remote(
         src.clone(),
         RemoteOptions {
             block_cache_bytes: cap,
@@ -373,7 +426,7 @@ fn cache_is_bounded_lru() {
     assert_eq!(touch(x), 1);
 
     // A zero-byte cache still works; it just fetches every time.
-    let a = RemoteArchive::open(
+    let a = Archive::open_remote(
         src.clone(),
         RemoteOptions {
             block_cache_bytes: 0,
@@ -415,7 +468,7 @@ fn concurrent_cold_lookups_fetch_the_block_once() {
             let p = paths[i % paths.len()].clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                a.get(&p).unwrap().unwrap()
+                a.get(&p).unwrap().unwrap().into_owned()
             })
         })
         .collect();
@@ -436,9 +489,9 @@ fn failed_block_fetch_is_retried_not_cached() {
     src.0.fail_once.lock().unwrap().insert(f.blocks[b].1);
     assert!(matches!(a.get(p), Err(Error::Remote(_))));
     assert_eq!(f.block_requests(&src.take_log(), b), 1);
-    assert_eq!(a.get(p).unwrap().as_ref(), Some(d));
+    assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]));
     assert_eq!(f.block_requests(&src.take_log(), b), 1, "fetched again");
-    assert_eq!(a.get(p).unwrap().as_ref(), Some(d));
+    assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]));
     assert_eq!(f.block_requests(&src.take_log(), b), 0, "now cached");
 }
 
@@ -464,7 +517,7 @@ fn waiters_of_a_failed_fetch_do_not_hang() {
             let (a, barrier, p) = (a.clone(), barrier.clone(), p.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                a.get(&p)
+                a.get(&p).map(|d| d.map(Cow::into_owned))
             })
         })
         .collect();
@@ -472,7 +525,7 @@ fn waiters_of_a_failed_fetch_do_not_hang() {
     // Exactly one load failed; the waiters retried it themselves.
     assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
     for r in results.into_iter().flatten() {
-        assert_eq!(r.as_ref(), Some(d));
+        assert_eq!(r.as_deref(), Some(&d[..]));
     }
 }
 
@@ -485,7 +538,7 @@ fn root_size_limit_and_contract_violations() {
         ..Default::default()
     };
     assert!(matches!(
-        RemoteArchive::open(src.clone(), opts),
+        Archive::open_remote(src.clone(), opts),
         Err(Error::Remote(_))
     ));
     assert_eq!(
@@ -500,14 +553,14 @@ fn root_size_limit_and_contract_violations() {
         ..Default::default()
     }));
     assert!(matches!(
-        RemoteArchive::open(liar, RemoteOptions::default()),
+        Archive::open_remote(liar, RemoteOptions::default()),
         Err(Error::Remote(_))
     ));
 
     // Truncated object: the header promises more than exists.
     let short = Src::new(f.bytes[..f.bytes.len() - 1].to_vec());
-    assert!(RemoteArchive::open(short, RemoteOptions::default()).is_err());
-    assert!(RemoteArchive::open(Src::new(vec![0; 10]), RemoteOptions::default()).is_err());
+    assert!(Archive::open_remote(short, RemoteOptions::default()).is_err());
+    assert!(Archive::open_remote(Src::new(vec![0; 10]), RemoteOptions::default()).is_err());
 }
 
 /// Flips every single byte of the served archive in turn: each operation must
@@ -535,12 +588,12 @@ fn single_byte_corruption_is_never_silent() {
             let mut bytes = f.bytes.clone();
             bytes[i] ^= 0xA5;
             let mut seen = false;
-            match RemoteArchive::open(Src::new(bytes), RemoteOptions::default()) {
+            match Archive::open_remote(Src::new(bytes), RemoteOptions::default()) {
                 Err(_) => seen = true,
                 Ok(a) => {
                     for (p, d) in &f.model {
                         match a.get(p) {
-                            Ok(got) => assert_eq!(got.as_ref(), Some(d), "byte {i}, {p}"),
+                            Ok(got) => assert_eq!(got.as_deref(), Some(&d[..]), "byte {i}, {p}"),
                             Err(_) => seen = true,
                         }
                     }
@@ -570,7 +623,7 @@ fn stress_tiny_cache_with_random_failures() {
     let f = Arc::new(fixture());
     let src = Src::new(f.bytes.clone());
     let biggest = f.blocks.iter().map(|b| b.2).max().unwrap() as usize;
-    let a = RemoteArchive::open(
+    let a = Archive::open_remote(
         src.clone(),
         RemoteOptions {
             block_cache_bytes: 2 * biggest,
@@ -611,7 +664,7 @@ fn stress_tiny_cache_with_random_failures() {
                     match next(5) {
                         0 => match a.get(p) {
                             Ok(got) => {
-                                assert_eq!(got.as_ref(), Some(want), "{p}");
+                                assert_eq!(got.as_deref(), Some(&want[..]), "{p}");
                                 tally(true);
                             }
                             Err(_) => tally(false),
@@ -749,7 +802,7 @@ fn open_rejects_a_length_mismatch_with_the_source() {
             total,
             ..Default::default()
         }));
-        let r = RemoteArchive::open(src, RemoteOptions::default());
+        let r = Archive::open_remote(src, RemoteOptions::default());
         assert_eq!(r.is_ok(), ok, "{total:?}");
     }
 }
@@ -760,7 +813,7 @@ fn layout(path: &std::path::Path) -> (Vec<u8>, Header, u64) {
     let header = Header::parse(&bytes).unwrap();
     let local = Archive::open(path).unwrap();
     local.verify().unwrap();
-    let mut e = local.entries();
+    let mut e = local.entries().unwrap();
     let mut data_start = u64::MAX;
     while let Some(entry) = e.next().unwrap() {
         if let corfs::Entry::File { extent, .. } = entry {
@@ -776,7 +829,7 @@ fn open_log(bytes: &[u8], model: &Model) -> Vec<(u64, u64)> {
     let a = open(&src);
     let log = src.take_log();
     for (p, d) in model {
-        assert_eq!(a.get(p).unwrap().as_ref(), Some(d), "{p}");
+        assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
     }
     log
 }
@@ -891,26 +944,26 @@ fn open_requests_by_root_position() {
         ..Default::default()
     }));
     assert!(matches!(
-        RemoteArchive::open(liar, RemoteOptions::default()),
+        Archive::open_remote(liar, RemoteOptions::default()),
         Err(Error::Remote(_))
     ));
 }
 
 // ---- get_many ----------------------------------------------------------------------
 
-fn open_gap(src: &Src, merge_gap_bytes: u64) -> RemoteArchive {
+fn open_gap(src: &Src, merge_gap_bytes: u64) -> Archive {
     let opts = RemoteOptions {
         merge_gap_bytes,
         ..Default::default()
     };
-    RemoteArchive::open(src.clone(), opts).unwrap()
+    Archive::open_remote(src.clone(), opts).unwrap()
 }
 
 /// Every file's extent, by path as spelled in the archive.
 fn extents_of(path: &std::path::Path) -> BTreeMap<String, corfs::Extent> {
     let local = Archive::open(path).unwrap();
     let mut out = BTreeMap::new();
-    let mut e = local.entries();
+    let mut e = local.entries().unwrap();
     while let Some(entry) = e.next().unwrap() {
         if let corfs::Entry::File { path, extent, .. } = entry {
             out.insert(path.to_owned(), extent);
@@ -1049,7 +1102,7 @@ fn counted_archive(tmp: &tempfile::TempDir) -> (Vec<u8>, BTreeMap<String, corfs:
 }
 
 /// Looks every path up once, so that the following requests are data only.
-fn warm(a: &RemoteArchive, src: &Src, m: &Model) {
+fn warm(a: &Archive, src: &Src, m: &Model) {
     for p in m.keys() {
         a.stat(p).unwrap();
     }
@@ -1063,8 +1116,11 @@ fn get_many_request_counts() {
     let src = Src::new(bytes);
     let a = open_gap(&src, 1000);
     warm(&a, &src, &m);
-    let want = |paths: &[&str]| -> Vec<Option<Vec<u8>>> {
-        paths.iter().map(|p| m.get(*p).cloned()).collect()
+    let want = |paths: &[&str]| -> Vec<Option<Cow<'_, [u8]>>> {
+        paths
+            .iter()
+            .map(|p| m.get(*p).map(|d| Cow::Borrowed(d.as_slice())))
+            .collect()
     };
 
     assert!(a.get_many(&[]).unwrap().is_empty());
@@ -1152,7 +1208,7 @@ fn get_many_detects_a_corrupt_member() {
     let rest: Vec<&str> = all.iter().copied().filter(|p| *p != "a/5").collect();
     let got = a.get_many(&rest).unwrap();
     for (p, g) in rest.iter().zip(got) {
-        assert_eq!(g.as_ref(), m.get(*p), "{p}");
+        assert_eq!(g.as_deref(), m.get(*p).map(Vec::as_slice), "{p}");
     }
 }
 

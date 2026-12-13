@@ -3,7 +3,6 @@
 //! remote archive's header, root and index blocks are fetched once.
 
 use corfs::Archive;
-use corfs::remote::RemoteArchive;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,12 +19,6 @@ pub struct Registry {
     map: Mutex<Map>,
     /// Successful archive opens, so tests can see that the cache is used.
     opens: AtomicUsize,
-}
-
-#[derive(Clone)]
-enum Opened {
-    Local(Archive),
-    Remote(RemoteArchive),
 }
 
 /// A local archive by its canonical path; one behind another GDAL file system by its
@@ -45,7 +38,7 @@ struct Entry {
     /// Locked while this archive is being opened, which the map lock never is: a
     /// remote open is network round trips, and users of other archives must not wait
     /// for it. Concurrent first uses of the same archive wait here and share the result.
-    slot: Arc<Mutex<Option<(Opened, Stamp)>>>,
+    slot: Arc<Mutex<Option<(Archive, Stamp)>>>,
     last_used: u64,
 }
 
@@ -88,11 +81,7 @@ impl Registry {
             len: meta.len(),
             mtime: meta.modified().ok(),
         };
-        let open = || Archive::open(&key).map(Opened::Local);
-        match self.get_or_open(Key::Local(key.clone()), stamp, open)? {
-            Opened::Local(a) => Ok(a),
-            Opened::Remote(_) => unreachable!("local keys only hold local archives"),
-        }
+        self.get_or_open(Key::Local(key.clone()), stamp, || Archive::open(&key))
     }
 
     /// The archive at VSI path `key`, from the cache if its `stamp` (from GDAL's stat,
@@ -102,21 +91,17 @@ impl Registry {
         &self,
         key: &str,
         stamp: Stamp,
-        open: impl FnOnce() -> corfs::Result<RemoteArchive>,
-    ) -> corfs::Result<RemoteArchive> {
-        let open = || open().map(Opened::Remote);
-        match self.get_or_open(Key::Vsi(key.to_owned()), stamp, open)? {
-            Opened::Remote(a) => Ok(a),
-            Opened::Local(_) => unreachable!("VSI keys only hold remote archives"),
-        }
+        open: impl FnOnce() -> corfs::Result<Archive>,
+    ) -> corfs::Result<Archive> {
+        self.get_or_open(Key::Vsi(key.to_owned()), stamp, open)
     }
 
     fn get_or_open(
         &self,
         key: Key,
         stamp: Stamp,
-        open: impl FnOnce() -> corfs::Result<Opened>,
-    ) -> corfs::Result<Opened> {
+        open: impl FnOnce() -> corfs::Result<Archive>,
+    ) -> corfs::Result<Archive> {
         let slot = {
             let mut m = self.lock();
             m.tick += 1;
@@ -191,8 +176,8 @@ mod tests {
         // A different spelling of the same file hits the same entry.
         let y = r.get(&t.path().join(".").join("a.corfs")).unwrap();
         assert_eq!(r.opens(), 1);
-        assert_eq!(x.get("f.txt").unwrap(), Some(&b"one"[..]));
-        assert_eq!(y.get("f.txt").unwrap(), Some(&b"one"[..]));
+        assert_eq!(x.get("f.txt").unwrap().as_deref(), Some(&b"one"[..]));
+        assert_eq!(y.get("f.txt").unwrap().as_deref(), Some(&b"one"[..]));
     }
 
     #[test]
@@ -206,8 +191,11 @@ mod tests {
         fs::rename(&b, &a).unwrap();
         let new = r.get(&a).unwrap();
         assert_eq!(r.opens(), 2);
-        assert_eq!(new.get("f.txt").unwrap(), Some(&b"second version"[..]));
-        assert_eq!(old.get("f.txt").unwrap(), Some(&b"one"[..]));
+        assert_eq!(
+            new.get("f.txt").unwrap().as_deref(),
+            Some(&b"second version"[..])
+        );
+        assert_eq!(old.get("f.txt").unwrap().as_deref(), Some(&b"one"[..]));
     }
 
     #[test]
@@ -291,7 +279,7 @@ mod tests {
                             // Block the open until the main thread lets it finish, so the
                             // other threads arrive while it is in progress.
                             lock(&rx).recv().unwrap();
-                            RemoteArchive::open(Mem(bytes.clone()), Default::default())
+                            Archive::open_remote(Mem(bytes.clone()), Default::default())
                         })
                         .unwrap()
                     })
@@ -304,7 +292,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             tx.send(()).unwrap();
             for h in hs {
-                assert_eq!(h.join().unwrap().get("f.txt").unwrap().unwrap(), b"remote");
+                assert_eq!(
+                    h.join().unwrap().get("f.txt").unwrap().as_deref(),
+                    Some(&b"remote"[..])
+                );
             }
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -325,14 +316,14 @@ mod tests {
                 r.get_remote("/vsicurl/http://h/slow.corfs", stamp(1), || {
                     entered_tx.send(()).unwrap();
                     lock(&go_rx).recv().unwrap();
-                    RemoteArchive::open(Mem(bytes.clone()), Default::default())
+                    Archive::open_remote(Mem(bytes.clone()), Default::default())
                 })
             });
             entered_rx.recv().unwrap();
             // While that open is in progress, other archives (local and remote) open.
             assert!(r.get(&local).is_ok());
             let other = r.get_remote("/vsimem/other.corfs", stamp(2), || {
-                RemoteArchive::open(Mem(bytes.clone()), Default::default())
+                Archive::open_remote(Mem(bytes.clone()), Default::default())
             });
             assert!(other.is_ok());
             go_tx.send(()).unwrap();
@@ -348,7 +339,7 @@ mod tests {
         let two = archive_bytes(b"second version");
         let r = Registry::new(4);
         let key = "/vsicurl/http://h/a.corfs";
-        let open = |b: &Vec<u8>| RemoteArchive::open(Mem(b.clone()), Default::default());
+        let open = |b: &Vec<u8>| Archive::open_remote(Mem(b.clone()), Default::default());
         let err = r.get_remote(key, stamp(1), || Err(corfs::Error::Remote("404".into())));
         assert!(err.is_err());
         let a = r.get_remote(key, stamp(1), || open(&one)).unwrap();
@@ -356,11 +347,14 @@ mod tests {
         let b = r
             .get_remote(key, stamp(1), || panic!("must be cached"))
             .unwrap();
-        assert_eq!(b.get("f.txt").unwrap().unwrap(), b"one");
+        assert_eq!(b.get("f.txt").unwrap().as_deref(), Some(&b"one"[..]));
         // A different stamp (GDAL's stat saw another size or mtime): opened again.
         let c = r.get_remote(key, stamp(2), || open(&two)).unwrap();
-        assert_eq!(c.get("f.txt").unwrap().unwrap(), b"second version");
-        assert_eq!(a.get("f.txt").unwrap().unwrap(), b"one");
+        assert_eq!(
+            c.get("f.txt").unwrap().as_deref(),
+            Some(&b"second version"[..])
+        );
+        assert_eq!(a.get("f.txt").unwrap().as_deref(), Some(&b"one"[..]));
         assert_eq!(r.opens(), 2);
         // Local and VSI keys never collide, even with the same spelling.
         assert!(r.get(Path::new(key)).is_err());

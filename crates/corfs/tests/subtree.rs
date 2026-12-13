@@ -27,7 +27,7 @@ fn entries_in_is_entries_filtered_by_prefix() {
             let p = pack(&t, ci, 80);
             let a = &p.archive;
             assert!(a.block_count() > 3);
-            let all = collect(a.entries());
+            let all = collect(a.entries().unwrap());
             assert_eq!(collect(a.entries_in("").unwrap()), all);
             for d in dirs(&t).into_iter().filter(|d| !d.is_empty()) {
                 // `a/` only: `a.txt`, `ab`, `a-`, `a b` and `a0` are not below `a`.
@@ -115,7 +115,7 @@ fn entries_in_reads_only_the_subtree_blocks() {
         let a = Archive::open(&p.path).unwrap();
         assert!(a.verify().is_err());
         assert!(
-            collect_result(a.entries()).is_err(),
+            collect_result(a.entries().unwrap()).is_err(),
             "the whole scan hits a smashed block"
         );
         assert_eq!(

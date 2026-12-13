@@ -81,6 +81,7 @@ impl From<corfs::Error> for AppError {
                 ErrorKind::InvalidPath
             }
             corfs::Error::Format(_) | corfs::Error::Corrupt { .. } => ErrorKind::Corrupt,
+            corfs::Error::Unsupported(_) => ErrorKind::NotForRemote,
             _ => ErrorKind::Io,
         };
         AppError::new(kind, e.to_string())

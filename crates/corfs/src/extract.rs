@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 /// Names are restored as spelled in the archive (also in a case-insensitive one).
 ///
 /// A failed extract leaves whatever it wrote so far in `out_dir`; remove it before
-/// retrying.
+/// retrying. `archive` must be local ([`Error::Unsupported`] otherwise).
 pub fn extract(archive: &Archive, out_dir: &Path) -> Result<u64> {
     extract_dir_with_progress(archive, "", out_dir, |_| ControlFlow::Continue(()))
 }
@@ -64,6 +64,8 @@ pub fn extract_dir_with_progress(
         }
         None => return Err(Error::InvalidInput(format!("{dir}: no such directory"))),
     }
+    // Before `out_dir` is touched: a remote archive fails here with `Unsupported`.
+    let mut entries = archive.entries_in(dir)?;
     let total = dir.is_empty().then(|| archive.file_count());
     let mut rep = Reporter::new(progress, total);
     // Paths below `dir` start with it and a '/' (folding keeps lengths).
@@ -104,7 +106,6 @@ pub fn extract_dir_with_progress(
     let mut tree = DirTracker::new(false);
     let mut closed = Vec::new();
     let mut count = 0;
-    let mut entries = archive.entries_in(dir)?;
     while let Some(entry) = entries.next()? {
         let (full, file) = match entry {
             Entry::File { path, data, extent } => (path, Some((data, extent))),

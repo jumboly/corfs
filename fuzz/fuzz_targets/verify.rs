@@ -3,7 +3,7 @@
 //! real file, so each process rewrites one temp file under `fuzz/tmp/`. Mode byte as in
 //! `archive`.
 use corfs::{Archive, Entry, Kind, Stat};
-use corfs_fuzz::{Reader, crawl, fix_crcs, input_path};
+use corfs_fuzz::{by_kind, crawl, fix_crcs, input_path};
 use libfuzzer_sys::fuzz_target;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = ar.index_bytes();
     let verified = ar.verify().is_ok();
     let path = input_path(data);
-    let all = collect(ar.entries(), bytes.len());
+    let all = ar.entries().ok().and_then(|e| collect(e, bytes.len()));
     assert!(all.is_some() || !verified, "entries() fails on a verified archive");
     let ci = ar.header().case_insensitive;
     let fold = |s: &str| if ci { s.to_ascii_lowercase() } else { s.to_owned() };
@@ -85,7 +85,7 @@ fuzz_target!(|data: &[u8]| {
             match (ar.stat(&asked).unwrap(), extent) {
                 (Some(Stat::File(e)), Some(want)) => {
                     assert_eq!(e, *want, "{p}");
-                    assert_eq!(ar.get(p).unwrap().map(<[u8]>::len), Some(e.length as usize));
+                    assert_eq!(ar.get(p).unwrap().map(|d| d.len()), Some(e.length as usize));
                 }
                 (Some(Stat::Dir), None) => assert_eq!(ar.stat(p).unwrap(), Some(Stat::Dir), "{p}"),
                 (f, e) => panic!("{p}: {f:?} vs {e:?}"),
@@ -94,15 +94,15 @@ fuzz_target!(|data: &[u8]| {
         // Paging: resuming after each entry of a listing yields the rest of it, for
         // every kind.
         for (dir, _) in all.iter().filter(|(_, e)| e.is_none()).take(4).chain([(String::new(), None)].iter()) {
-            let Some(list) = Reader::read_dir(&ar, dir) else {
+            let Ok(list) = ar.read_dir(dir) else {
                 panic!("read_dir({dir:?}) fails on a verified archive");
             };
             for (i, e) in list.iter().enumerate().take(16) {
                 let rest = &list[i + 1..];
-                let got = ar.by_kind(dir, None, Some((&e.name, e.stat.kind())));
+                let got = by_kind(&ar, dir, None, Some((&e.name, e.stat.kind())));
                 assert_eq!(got.as_deref(), Some(rest), "{dir} after {}", e.name);
                 let dirs: Vec<_> = rest.iter().filter(|x| x.stat == Stat::Dir).cloned().collect();
-                let got = ar.by_kind(dir, Some(Kind::Dir), Some((&e.name, e.stat.kind())));
+                let got = by_kind(&ar, dir, Some(Kind::Dir), Some((&e.name, e.stat.kind())));
                 assert_eq!(got, Some(dirs), "{dir} dirs after {}", e.name);
             }
         }

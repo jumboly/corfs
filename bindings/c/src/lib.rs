@@ -13,7 +13,6 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_camel_case_types)]
 
-use corfs::remote::{RemoteArchive, RemoteFile};
 use corfs::{Archive, File, Kind, Stat};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -111,6 +110,7 @@ fn code_of(e: &corfs::Error) -> corfs_status {
         Error::Format(_) | Error::Corrupt { .. } => CORFS_CORRUPT,
         Error::InvalidInput(_) => CORFS_INVALID_ARGUMENT,
         Error::Remote(_) => CORFS_REMOTE_ERROR,
+        Error::Unsupported(_) => CORFS_UNSUPPORTED,
     }
 }
 
@@ -193,25 +193,16 @@ unsafe fn take<T>(p: *mut T) {
 
 // ---- Handles -----------------------------------------------------------------------
 
-/// `corfs_archive`. Both readers are `Clone` (an `Arc`) and `Send + Sync`, which is
-/// what lets files and listings keep the archive alive and threads share the handle.
-#[derive(Clone)]
-pub enum CorfsArchive {
-    Local(Archive),
-    Remote(RemoteArchive),
-}
-
-/// `corfs_file`. Neither variant's position (`Read`/`Seek`) is used: reads go through
-/// `read_at`-style access, so the handle can be shared between threads.
-pub enum CorfsFile {
-    Local(File),
-    Remote(RemoteFile),
-}
+// `corfs_archive` is a boxed `Archive` and `corfs_file` a boxed `File`. `Archive` is
+// `Clone` (an `Arc`) and `Send + Sync`, which is what lets files and listings keep the
+// archive alive and threads share the handle. A `File`'s position (`Read`/`Seek`) is
+// not used: reads go through `read_at`-style access, so the handle can be shared
+// between threads.
 
 /// `corfs_dir`: pulls the push-style listing in batches of [`DIR_BATCH`], resuming
 /// after the last entry each time.
 pub struct CorfsDir {
-    archive: CorfsArchive,
+    archive: Archive,
     dir: String,
     /// `None` lists both kinds.
     kinds: Option<Kind>,
@@ -220,51 +211,6 @@ pub struct CorfsDir {
     last: Option<(String, Kind)>,
     buf: VecDeque<(String, Stat)>,
     done: bool,
-}
-
-impl CorfsArchive {
-    fn header(&self) -> &corfs::Header {
-        match self {
-            CorfsArchive::Local(a) => a.header(),
-            CorfsArchive::Remote(a) => a.header(),
-        }
-    }
-
-    fn stat(&self, path: &str) -> corfs::Result<Option<Stat>> {
-        match self {
-            CorfsArchive::Local(a) => a.stat(path),
-            CorfsArchive::Remote(a) => a.stat(path),
-        }
-    }
-
-    fn open_file(&self, path: &str) -> corfs::Result<Option<CorfsFile>> {
-        Ok(match self {
-            CorfsArchive::Local(a) => a.open_file(path)?.map(CorfsFile::Local),
-            CorfsArchive::Remote(a) => a.open_file(path)?.map(CorfsFile::Remote),
-        })
-    }
-
-    fn list<B>(
-        &self,
-        dir: &str,
-        kinds: Option<Kind>,
-        after: Option<(&str, Kind)>,
-        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
-    ) -> corfs::Result<ControlFlow<B>> {
-        match self {
-            CorfsArchive::Local(a) => a.list(dir, kinds, after, f),
-            CorfsArchive::Remote(a) => a.list(dir, kinds, after, f),
-        }
-    }
-}
-
-impl CorfsFile {
-    fn len(&self) -> u64 {
-        match self {
-            CorfsFile::Local(f) => f.len(),
-            CorfsFile::Remote(f) => f.len(),
-        }
-    }
 }
 
 impl CorfsDir {
@@ -317,7 +263,7 @@ pub extern "C" fn corfs_last_error() -> *const c_char {
 pub unsafe extern "C" fn corfs_archive_open(
     path: *const c_char,
     path_len: usize,
-    out: *mut *mut CorfsArchive,
+    out: *mut *mut Archive,
 ) -> corfs_status {
     guard("corfs_archive_open", || {
         required(out, "out")?;
@@ -330,7 +276,7 @@ pub unsafe extern "C" fn corfs_archive_open(
         }
         let a = Archive::open(Path::new(path))?;
         // SAFETY: checked above.
-        unsafe { give(out, CorfsArchive::Local(a)) };
+        unsafe { give(out, a) };
         Ok(())
     })
 }
@@ -339,7 +285,7 @@ pub unsafe extern "C" fn corfs_archive_open(
 pub unsafe extern "C" fn corfs_archive_open_url(
     url: *const c_char,
     url_len: usize,
-    out: *mut *mut CorfsArchive,
+    out: *mut *mut Archive,
 ) -> corfs_status {
     guard("corfs_archive_open_url", || {
         required(out, "out")?;
@@ -349,22 +295,22 @@ pub unsafe extern "C" fn corfs_archive_open_url(
         let url = unsafe { text(url, url_len, "url") }?;
         let a = open_url(url)?;
         // SAFETY: checked above.
-        unsafe { give(out, CorfsArchive::Remote(a)) };
+        unsafe { give(out, a) };
         Ok(())
     })
 }
 
 #[cfg(feature = "http")]
-fn open_url(url: &str) -> Res<RemoteArchive> {
+fn open_url(url: &str) -> Res<Archive> {
     use corfs::remote::{HttpSource, RemoteOptions};
-    Ok(RemoteArchive::open(
+    Ok(Archive::open_remote(
         HttpSource::new(url)?,
         RemoteOptions::default(),
     )?)
 }
 
 #[cfg(not(feature = "http"))]
-fn open_url(_url: &str) -> Res<RemoteArchive> {
+fn open_url(_url: &str) -> Res<Archive> {
     Err(fail(
         CORFS_UNSUPPORTED,
         "this library was built without URL support (cargo feature \"http\")",
@@ -372,7 +318,7 @@ fn open_url(_url: &str) -> Res<RemoteArchive> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn corfs_archive_close(archive: *mut CorfsArchive) {
+pub unsafe extern "C" fn corfs_archive_close(archive: *mut Archive) {
     // SAFETY: NULL or a handle from `corfs_archive_open*` closed only once (contract).
     guard("corfs_archive_close", || {
         unsafe { take(archive) };
@@ -382,7 +328,7 @@ pub unsafe extern "C" fn corfs_archive_close(archive: *mut CorfsArchive) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_archive_info(
-    archive: *const CorfsArchive,
+    archive: *const Archive,
     file_count: *mut u64,
     archive_size: *mut u64,
     case_insensitive: *mut i32,
@@ -403,7 +349,7 @@ pub unsafe extern "C" fn corfs_archive_info(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_stat(
-    archive: *const CorfsArchive,
+    archive: *const Archive,
     path: *const c_char,
     path_len: usize,
     kind: *mut i32,
@@ -425,10 +371,10 @@ pub unsafe extern "C" fn corfs_stat(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_file_open(
-    archive: *const CorfsArchive,
+    archive: *const Archive,
     path: *const c_char,
     path_len: usize,
-    out: *mut *mut CorfsFile,
+    out: *mut *mut File,
 ) -> corfs_status {
     guard("corfs_file_open", || {
         required(out, "out")?;
@@ -445,7 +391,7 @@ pub unsafe extern "C" fn corfs_file_open(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn corfs_file_close(file: *mut CorfsFile) {
+pub unsafe extern "C" fn corfs_file_close(file: *mut File) {
     // SAFETY: NULL or a handle from `corfs_file_open` closed only once (contract).
     guard("corfs_file_close", || {
         unsafe { take(file) };
@@ -454,7 +400,7 @@ pub unsafe extern "C" fn corfs_file_close(file: *mut CorfsFile) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn corfs_file_size(file: *const CorfsFile, size: *mut u64) -> corfs_status {
+pub unsafe extern "C" fn corfs_file_size(file: *const File, size: *mut u64) -> corfs_status {
     guard("corfs_file_size", || {
         required(size, "size")?;
         // SAFETY: NULL or a live handle; `size` is non-NULL and writable (contract).
@@ -466,7 +412,7 @@ pub unsafe extern "C" fn corfs_file_size(file: *const CorfsFile, size: *mut u64)
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_file_read_at(
-    file: *const CorfsFile,
+    file: *const File,
     offset: u64,
     buf: *mut c_void,
     buf_len: usize,
@@ -491,25 +437,25 @@ pub unsafe extern "C" fn corfs_file_read_at(
             return Ok(());
         }
         let dst = buf.cast::<u8>();
-        match f {
-            CorfsFile::Local(file) => {
+        match f.as_bytes() {
+            Some(bytes) => {
                 // `offset < len` here, and the file's bytes are in memory.
                 let src = usize::try_from(offset)
                     .ok()
-                    .and_then(|o| file.as_bytes().get(o..o.checked_add(n)?))
+                    .and_then(|o| bytes.get(o..o.checked_add(n)?))
                     .ok_or_else(|| fail(CORFS_INTERNAL_ERROR, "read range out of bounds"))?;
                 // SAFETY: `dst` is writable for `buf_len >= n` bytes (contract) and cannot
                 // overlap the read-only mapping `src` lies in.
                 unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n) };
             }
-            CorfsFile::Remote(file) => {
+            None => {
                 // SAFETY: `dst` is writable for `buf_len >= n` bytes (contract). Zeroed
                 // first because a `&mut [u8]` must not cover uninitialised memory.
                 let dst = unsafe {
                     std::ptr::write_bytes(dst, 0, n);
                     std::slice::from_raw_parts_mut(dst, n)
                 };
-                let got = file.read_at(offset, dst)?;
+                let got = f.read_at(offset, dst)?;
                 if got != n {
                     return Err(fail(CORFS_INTERNAL_ERROR, "short remote read"));
                 }
@@ -523,7 +469,7 @@ pub unsafe extern "C" fn corfs_file_read_at(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_file_data(
-    file: *const CorfsFile,
+    file: *const File,
     data: *mut *const u8,
     len: *mut usize,
 ) -> corfs_status {
@@ -532,16 +478,13 @@ pub unsafe extern "C" fn corfs_file_data(
         required(len, "len")?;
         // SAFETY: NULL or a live handle (contract).
         let f = unsafe { handle(file, "file") }?;
-        let bytes = match f {
-            // The slice is in the mapping, which the file handle keeps alive through
-            // its `Archive` clone; that is the lifetime the header promises.
-            CorfsFile::Local(file) => file.as_bytes(),
-            CorfsFile::Remote(_) => {
-                return Err(fail(
-                    CORFS_UNSUPPORTED,
-                    "zero-copy access needs a local archive; use corfs_file_read_at",
-                ));
-            }
+        // The slice is in the mapping, which the file handle keeps alive through its
+        // `Archive` clone; that is the lifetime the header promises.
+        let Some(bytes) = f.as_bytes() else {
+            return Err(fail(
+                CORFS_UNSUPPORTED,
+                "zero-copy access needs a local archive; use corfs_file_read_at",
+            ));
         };
         // SAFETY: both outputs are non-NULL and writable (contract).
         unsafe {
@@ -555,7 +498,7 @@ pub unsafe extern "C" fn corfs_file_data(
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_dir_open(
-    archive: *const CorfsArchive,
+    archive: *const Archive,
     dir: *const c_char,
     dir_len: usize,
     kinds: i32,

@@ -1,4 +1,4 @@
-//! `plan_ranges`: which byte ranges `RemoteArchive::get_many` requests.
+//! `plan_ranges`: which byte ranges `Archive::get_many` (remote) requests.
 
 use corfs::Extent;
 use corfs::remote::{PlannedRange, plan_ranges};

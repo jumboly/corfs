@@ -1,5 +1,6 @@
 use crate::index::{self, Index, enter_spelled};
 use crate::progress::{CHUNK, Progress, Reporter};
+use crate::remote::{RangeSource, Remote, RemoteOptions};
 use crate::tree::{Closed, DirTracker, join, stem};
 use crate::{DirEntry, Error, Result, Stat, io_at};
 use corfs_core::{
@@ -7,34 +8,289 @@ use corfs_core::{
     decode_key, fold_ascii, name_spelling, validate_path,
 };
 use memmap2::Mmap;
+use std::borrow::Cow;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
-/// A local archive opened through one shared read-only memory mapping.
+/// An open archive: a local file read through one shared read-only memory mapping
+/// ([`open`](Self::open)), or an object read through byte-range requests
+/// ([`open_remote`](Self::open_remote)).
 ///
 /// `Clone` is cheap (an `Arc`), and the value is `Send + Sync`, so threads can share it.
-/// Lookups take no locks and check no CRCs; call [`verify`](Self::verify) for a full check.
+/// Lookups, listings and reads work the same way on both; whole-archive scans
+/// ([`entries`](Self::entries), [`verify`](Self::verify), extraction, diff) need a
+/// local archive and fail with [`Error::Unsupported`] on a remote one.
 ///
-/// **Operating condition:** the file must not be modified or truncated while it is
-/// open. A read-only mapping does not stop other processes from doing so; changed
-/// bytes would show through, and truncation can kill the process with `SIGBUS`.
+/// **Local:** lookups take no locks and check no CRCs; call [`verify`](Self::verify)
+/// for a full check. Operating condition: the file must not be modified or truncated
+/// while it is open. A read-only mapping does not stop other processes from doing so;
+/// changed bytes would show through, and truncation can kill the process with `SIGBUS`.
+///
+/// **Remote:** only the header and the root table are fetched at open (one request, at
+/// most two); index blocks are fetched on demand, CRC-checked on every fetch (spec §7),
+/// and kept in a bounded LRU cache, so a lookup costs at most two range requests.
+/// [`get`](Self::get) checks file data too: bytes cross a network and possibly
+/// caches, so corruption is more likely than on a local disk.
 #[derive(Clone)]
 pub struct Archive {
-    inner: Arc<Inner>,
+    backend: Backend,
 }
 
-struct Inner {
+#[derive(Clone)]
+enum Backend {
+    Local(Arc<Local>),
+    Remote(Arc<Remote>),
+}
+
+/// Runs `$body` with `$ix` bound to the backend's [`Index`]: one match per call, and
+/// the body is compiled for each backend, so the local path keeps its borrowed blocks.
+macro_rules! with_index {
+    ($archive:expr, $ix:ident => $body:expr) => {
+        match &$archive.backend {
+            Backend::Local($ix) => {
+                let $ix = &**$ix;
+                $body
+            }
+            Backend::Remote($ix) => {
+                let $ix = &**$ix;
+                $body
+            }
+        }
+    };
+}
+
+impl Archive {
+    /// Opens a local archive. Checks the header, the real file length and the root
+    /// table's CRC; nothing that grows with the file count.
+    pub fn open(path: &Path) -> Result<Archive> {
+        Ok(Archive {
+            backend: Backend::Local(Arc::new(Local::open(path)?)),
+        })
+    }
+
+    /// Opens an archive through `source`: one request for the start of the object
+    /// (header and, with the standard writer's front root, the root table), plus one
+    /// more only for the part of the root that it did not cover. The root is
+    /// CRC-checked against the header.
+    pub fn open_remote(source: impl RangeSource + 'static, opts: RemoteOptions) -> Result<Archive> {
+        Ok(Archive {
+            backend: Backend::Remote(Arc::new(Remote::open(Box::new(source), opts)?)),
+        })
+    }
+
+    /// Whether this archive was opened by [`open`](Self::open) (memory-mapped), so
+    /// that the operations that need a local archive are available.
+    pub fn is_local(&self) -> bool {
+        matches!(self.backend, Backend::Local(_))
+    }
+
+    pub fn header(&self) -> &Header {
+        with_index!(self, ix => ix.header())
+    }
+
+    pub fn file_count(&self) -> u64 {
+        self.header().file_count
+    }
+
+    /// Number of index blocks (root table entries).
+    pub fn block_count(&self) -> usize {
+        with_index!(self, ix => ix.root().map_or(0, |r| r.len()))
+    }
+
+    /// Bytes of the whole index: the root table plus every index block. Summed from the
+    /// block extents in the root, so it costs one step per block and reads no block
+    /// (and makes no request).
+    pub fn index_bytes(&self) -> u64 {
+        with_index!(self, ix => index::index_bytes(ix))
+    }
+
+    /// Whole file contents; `None` if `path` is not a file. Local: a slice of the
+    /// mapping, without copying. Remote: one request, CRC-checked against the index
+    /// entry.
+    pub fn get(&self, path: &str) -> Result<Option<Cow<'_, [u8]>>> {
+        match &self.backend {
+            Backend::Local(l) => match index::file(&**l, path)? {
+                Some(e) => Ok(Some(Cow::Borrowed(l.data(&e)?))),
+                None => Ok(None),
+            },
+            Backend::Remote(r) => Ok(r.get(path)?.map(Cow::Owned)),
+        }
+    }
+
+    /// Whole contents of several files, in the order of `paths`; `None` where a path is
+    /// not a file. The result is what [`get`](Self::get) would return for each path.
+    ///
+    /// Remote: same lookup, same range checks and per-file CRC check as `get`, but
+    /// file data that lies close together in the archive is fetched in one request:
+    /// see [`plan_ranges`](crate::remote::plan_ranges) and
+    /// [`RemoteOptions::merge_gap_bytes`]. A file shared by several paths
+    /// (deduplicated, or a path given twice) is fetched once. Index blocks are looked
+    /// up first, path by path, as `get` does. Then the planned requests are made one
+    /// after another. Any failed request or CRC mismatch fails the whole call; no
+    /// partial results are returned. Peak memory is the results plus one merged
+    /// request buffer, which is at most 16 MiB, or the size of a single file (or
+    /// overlapping files) larger than that.
+    pub fn get_many(&self, paths: &[&str]) -> Result<Vec<Option<Cow<'_, [u8]>>>> {
+        match &self.backend {
+            Backend::Local(_) => paths.iter().map(|p| self.get(p)).collect(),
+            Backend::Remote(r) => Ok(r
+                .get_many(paths)?
+                .into_iter()
+                .map(|d| d.map(Cow::Owned))
+                .collect()),
+        }
+    }
+
+    /// What `path` is, a file (with its extent) or a directory; `""` is the root
+    /// directory. Remote: a file costs at most one block fetch (shared with a
+    /// following `get`/`open_file`), a directory at most two.
+    pub fn stat(&self, path: &str) -> Result<Option<Stat>> {
+        with_index!(self, ix => index::stat(ix, path))
+    }
+
+    /// The path of the entry at `path` as stored in the archive (which differs from
+    /// `path` only in ASCII case, in a case-insensitive archive). `""` is the root
+    /// directory.
+    ///
+    /// Cost: as [`stat`](Self::stat) in a case-sensitive archive (the stored path is
+    /// the one given). In a case-insensitive archive the stored spelling of each
+    /// ancestor directory is held by that directory's own entry (spec §6.4), so a path
+    /// of `n` components costs `n` lookups (plus one when it is a directory); remote,
+    /// up to one block fetch per path component (fewer when blocks are shared or
+    /// cached).
+    pub fn stored_path(&self, path: &str) -> Result<Option<String>> {
+        with_index!(self, ix => index::stored_path(ix, path))
+    }
+
+    /// Immediate children of `dir`: its files, then its subdirectories, each group in
+    /// key order (spec §6.2; not a mixed name order, and in a case-insensitive archive
+    /// `ab` comes before `a`). Names are as spelled in the archive.
+    /// A missing directory lists nothing. Remote: fetches only the blocks holding the
+    /// listing.
+    pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
+        with_index!(self, ix => index::read_dir(ix, dir))
+    }
+
+    /// Streams the children of `dir` in [`read_dir`](Self::read_dir) order without
+    /// materialising the listing; `f` returning `Break` stops it.
+    ///
+    /// `kinds` restricts the listing to the files or the subdirectories of `dir`
+    /// (`None` lists both). Only the index range of the kinds asked for is read (or
+    /// fetched): a directory's files and its subdirectories are separate ranges
+    /// (spec §6.2).
+    ///
+    /// With `after` (a name and kind from an earlier listing) the listing continues
+    /// right after that entry, so a long directory can be paged. `after` means what it
+    /// means in the combined order, so after a directory no file follows and after a
+    /// file every directory does.
+    pub fn list<B>(
+        &self,
+        dir: &str,
+        kinds: Option<Kind>,
+        after: Option<(&str, Kind)>,
+        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>> {
+        with_index!(self, ix => index::list(ix, dir, kinds, after, f))
+    }
+
+    /// Opens file `path` for reading at any position (see [`File`]).
+    pub fn open_file(&self, path: &str) -> Result<Option<File>> {
+        let Some(e) = with_index!(self, ix => index::file(ix, path))? else {
+            return Ok(None);
+        };
+        match &self.backend {
+            // Also checks that the range fits in memory, so that `File` can slice the
+            // mapping without failing.
+            Backend::Local(l) => drop(range(&e, l.header.archive_length)?),
+            Backend::Remote(_) => e.check_within(self.header().archive_length)?,
+        }
+        Ok(Some(File {
+            archive: self.clone(),
+            start: e.offset,
+            len: e.length,
+            pos: 0,
+        }))
+    }
+
+    /// Every file and directory entry in key order (spec §6.2), across all blocks.
+    /// Callers that want only files skip [`Entry::Dir`]. Local archives only.
+    pub fn entries(&self) -> Result<Entries<'_>> {
+        Ok(Entries::new(self.local()?))
+    }
+
+    /// [`entries`](Self::entries) restricted to everything below directory `dir` (its
+    /// files and directories at any depth, not `dir` itself; `""` is the whole archive).
+    /// Paths are full archive paths as stored, in key order. `dir` may be given in any
+    /// ASCII case in a case-insensitive archive; a missing directory, or a file, yields
+    /// nothing. Local archives only.
+    ///
+    /// The subtree is one contiguous range of keys, those starting with `dir/` (spec
+    /// §6.2), so only the blocks holding it are read, plus at most the one before when
+    /// the subtree starts on a block boundary (the root cannot tell whether that block
+    /// still holds some of it). In a case-insensitive archive the stored spelling of
+    /// each directory is looked up once as the scan enters it, as in `entries`; for
+    /// `dir` and its ancestors that is a lookup outside the subtree.
+    pub fn entries_in(&self, dir: &str) -> Result<Entries<'_>> {
+        let local = self.local()?;
+        let mut e = Entries::new(local);
+        if dir.is_empty() {
+            return Ok(e);
+        }
+        validate_path(dir.as_bytes())?;
+        e.prefix.extend_from_slice(dir.as_bytes());
+        if local.header.case_insensitive {
+            fold_ascii(&mut e.prefix);
+        }
+        e.prefix.push(b'/');
+        e.next_block = local.root()?.floor(&e.prefix)?.unwrap_or(0);
+        e.seek = true;
+        Ok(e)
+    }
+
+    /// Full check of every structure and every byte the archive references, including
+    /// the archive-wide rules of spec §5 and §6.3. Memory is bounded by the listings of
+    /// the directories on the current path (see `tree`), not by the archive size.
+    /// Local archives only.
+    pub fn verify(&self) -> Result<()> {
+        self.verify_with_progress(|_| ControlFlow::Continue(()))
+    }
+
+    /// [`verify`](Self::verify) with progress reports and cancellation (see
+    /// [`Progress`] for when `progress` is called; `total_files` is the header's file
+    /// count). Paths in the reports are as in `verify`'s messages: in a
+    /// case-insensitive archive the parent directories appear folded. A cancelled
+    /// check fails with an error for which [`Error::is_cancelled`] is true; the archive
+    /// is only ever read.
+    pub fn verify_with_progress(
+        &self,
+        progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.local()?.verify_with_progress(progress)
+    }
+
+    /// The local backend, or [`Error::Unsupported`]: whole-archive scans read every
+    /// index block, which through range requests would cost a request per block.
+    pub(crate) fn local(&self) -> Result<&Local> {
+        match &self.backend {
+            Backend::Local(l) => Ok(l),
+            Backend::Remote(_) => Err(Error::Unsupported(
+                "this operation needs a local archive, not one read through range requests",
+            )),
+        }
+    }
+}
+
+/// The memory-mapped backend.
+pub(crate) struct Local {
     map: Mmap,
     header: Header,
     root: (usize, usize),
 }
 
-impl Archive {
-    /// Checks the header, the real file length and the root table's CRC; nothing
-    /// that grows with the file count.
-    pub fn open(path: &Path) -> Result<Archive> {
+impl Local {
+    fn open(path: &Path) -> Result<Local> {
         let file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
         let real_len = file.metadata().map_err(|e| io_at(path, e))?.len();
         // Mapping an empty file fails on some platforms; it is truncated either way.
@@ -62,162 +318,14 @@ impl Archive {
             });
         }
         Table::parse(root_bytes)?;
-        Ok(Archive {
-            inner: Arc::new(Inner { map, header, root }),
-        })
+        Ok(Local { map, header, root })
     }
 
-    pub fn header(&self) -> &Header {
-        &self.inner.header
-    }
-
-    pub fn file_count(&self) -> u64 {
-        self.inner.header.file_count
-    }
-
-    /// Number of index blocks (root table entries).
-    pub fn block_count(&self) -> usize {
-        self.root().map_or(0, |r| r.len())
-    }
-
-    /// Bytes of the whole index: the root table plus every index block. Summed from the
-    /// block extents in the root, so it costs one step per block and reads no block.
-    pub fn index_bytes(&self) -> u64 {
-        index::index_bytes(self)
-    }
-
-    /// File contents as a slice of the mapping, without copying.
-    pub fn get(&self, path: &str) -> Result<Option<&[u8]>> {
-        match index::file(self, path)? {
-            Some(e) => self.data(&e).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// What `path` is, a file (with its extent) or a directory; `""` is the root
-    /// directory.
-    pub fn stat(&self, path: &str) -> Result<Option<Stat>> {
-        index::stat(self, path)
-    }
-
-    /// The path of the entry at `path` as stored in the archive (which differs from
-    /// `path` only in ASCII case, in a case-insensitive archive). `""` is the root
-    /// directory.
-    ///
-    /// Cost: as [`stat`](Self::stat) in a case-sensitive archive (the stored path is
-    /// the one given). In a case-insensitive archive the stored spelling of each
-    /// ancestor directory is held by that directory's own entry (spec §6.4), so a path
-    /// of `n` components costs `n` lookups (plus one when it is a directory).
-    pub fn stored_path(&self, path: &str) -> Result<Option<String>> {
-        index::stored_path(self, path)
-    }
-
-    /// Immediate children of `dir`: its files, then its subdirectories, each group in
-    /// key order (spec §6.2; not a mixed name order, and in a case-insensitive archive
-    /// `ab` comes before `a`). Names are as spelled in the archive.
-    /// A missing directory lists nothing.
-    pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
-        index::read_dir(self, dir)
-    }
-
-    /// Streams the children of `dir` in [`read_dir`](Self::read_dir) order without
-    /// materialising the listing; `f` returning `Break` stops it.
-    ///
-    /// `kinds` restricts the listing to the files or the subdirectories of `dir`
-    /// (`None` lists both). Only the index range of the kinds asked for is read: a
-    /// directory's files and its subdirectories are separate ranges (spec §6.2).
-    ///
-    /// With `after` (a name and kind from an earlier listing) the listing continues
-    /// right after that entry, so a long directory can be paged. `after` means what it
-    /// means in the combined order, so after a directory no file follows and after a
-    /// file every directory does.
-    pub fn list<B>(
-        &self,
-        dir: &str,
-        kinds: Option<Kind>,
-        after: Option<(&str, Kind)>,
-        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>> {
-        index::list(self, dir, kinds, after, f)
-    }
-
-    pub fn open_file(&self, path: &str) -> Result<Option<File>> {
-        let Some(e) = index::file(self, path)? else {
-            return Ok(None);
-        };
-        let (start, end) = range(&e, self.inner.header.archive_length)?;
-        Ok(Some(File {
-            archive: self.clone(),
-            start,
-            end,
-            pos: 0,
-        }))
-    }
-
-    /// Every file and directory entry in key order (spec §6.2), across all blocks.
-    /// Callers that want only files skip [`Entry::Dir`].
-    pub fn entries(&self) -> Entries<'_> {
-        Entries {
-            archive: self,
-            next_block: 0,
-            block_len: 0,
-            cursor: None,
-            prefix: Vec::new(),
-            seek: false,
-            parent: Vec::new(),
-            parent_path_len: 0,
-            dir: Vec::new(),
-            dir_spelled: Vec::new(),
-            path: String::new(),
-        }
-    }
-
-    /// [`entries`](Self::entries) restricted to everything below directory `dir` (its
-    /// files and directories at any depth, not `dir` itself; `""` is the whole archive).
-    /// Paths are full archive paths as stored, in key order. `dir` may be given in any
-    /// ASCII case in a case-insensitive archive; a missing directory, or a file, yields
-    /// nothing.
-    ///
-    /// The subtree is one contiguous range of keys, those starting with `dir/` (spec
-    /// §6.2), so only the blocks holding it are read, plus at most the one before when
-    /// the subtree starts on a block boundary (the root cannot tell whether that block
-    /// still holds some of it). In a case-insensitive archive the stored spelling of
-    /// each directory is looked up once as the scan enters it, as in `entries`; for
-    /// `dir` and its ancestors that is a lookup outside the subtree.
-    pub fn entries_in(&self, dir: &str) -> Result<Entries<'_>> {
-        let mut e = self.entries();
-        if dir.is_empty() {
-            return Ok(e);
-        }
-        validate_path(dir.as_bytes())?;
-        e.prefix.extend_from_slice(dir.as_bytes());
-        if self.inner.header.case_insensitive {
-            fold_ascii(&mut e.prefix);
-        }
-        e.prefix.push(b'/');
-        e.next_block = self.root()?.floor(&e.prefix)?.unwrap_or(0);
-        e.seek = true;
-        Ok(e)
-    }
-
-    /// Full check of every structure and every byte the archive references, including
-    /// the archive-wide rules of spec §5 and §6.3. Memory is bounded by the listings of
-    /// the directories on the current path (see `tree`), not by the archive size.
-    pub fn verify(&self) -> Result<()> {
-        self.verify_with_progress(|_| ControlFlow::Continue(()))
-    }
-
-    /// [`verify`](Self::verify) with progress reports and cancellation (see
-    /// [`Progress`] for when `progress` is called; `total_files` is the header's file
-    /// count). Paths in the reports are as in `verify`'s messages: in a
-    /// case-insensitive archive the parent directories appear folded. A cancelled
-    /// check fails with an error for which [`Error::is_cancelled`] is true; the archive
-    /// is only ever read.
-    pub fn verify_with_progress(
+    fn verify_with_progress(
         &self,
         progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
     ) -> Result<()> {
-        let mut rep = Reporter::new(progress, Some(self.inner.header.file_count));
+        let mut rep = Reporter::new(progress, Some(self.header.file_count));
         // The current path for reports, rebuilt only when the parent changes (as in
         // `Entries`), so that reporting costs no allocation or copy of the parent per entry.
         let mut cur = String::new();
@@ -230,8 +338,8 @@ impl Archive {
         };
         let root = self.root()?;
         root.validate().map_err(|c| at("root table".into(), c))?;
-        let len = self.inner.header.archive_length;
-        let ci = self.inner.header.case_insensitive;
+        let len = self.header.archive_length;
+        let ci = self.header.case_insensitive;
         let mut roots = root.cursor(0)?;
         let mut prev: Vec<u8> = Vec::new();
         // `prev[..prev_parent]` is the previous key's parent, which decode_key accepted.
@@ -302,11 +410,7 @@ impl Archive {
                 match d.kind {
                     Kind::File => {
                         let (s, end) = range(&e, len).map_err(|c| at(path_at(), c))?;
-                        let data = self
-                            .inner
-                            .map
-                            .get(s..end)
-                            .ok_or(corfs_core::Error::Truncated)?;
+                        let data = self.map.get(s..end).ok_or(corfs_core::Error::Truncated)?;
                         if crc_reporting(data, &mut rep, &cur, true)? != e.crc32c {
                             return Err(at(path_at(), corfs_core::Error::ChecksumMismatch));
                         }
@@ -332,7 +436,7 @@ impl Archive {
         }
         tree.finish(&mut closed);
         check_closed(&mut closed)?;
-        if files != self.inner.header.file_count {
+        if files != self.header.file_count {
             return Err(corrupt(
                 "header".into(),
                 "file_count does not match the number of file entries",
@@ -342,12 +446,8 @@ impl Archive {
     }
 
     fn root(&self) -> Result<Table<'_>> {
-        let (s, e) = self.inner.root;
-        let bytes = self
-            .inner
-            .map
-            .get(s..e)
-            .ok_or(corfs_core::Error::Truncated)?;
+        let (s, e) = self.root;
+        let bytes = self.map.get(s..e).ok_or(corfs_core::Error::Truncated)?;
         Ok(Table::parse(bytes)?)
     }
 
@@ -355,32 +455,25 @@ impl Archive {
         if e.length > MAX_BLOCK_LEN {
             return Err(corfs_core::Error::Corrupt("index block larger than 16 MiB"));
         }
-        let (s, end) = range(e, self.inner.header.archive_length)?;
-        self.inner
-            .map
-            .get(s..end)
-            .ok_or(corfs_core::Error::Truncated)
+        let (s, end) = range(e, self.header.archive_length)?;
+        self.map.get(s..end).ok_or(corfs_core::Error::Truncated)
     }
 
     fn data(&self, e: &Extent) -> Result<&[u8]> {
-        let (s, end) = range(e, self.inner.header.archive_length)?;
-        Ok(self
-            .inner
-            .map
-            .get(s..end)
-            .ok_or(corfs_core::Error::Truncated)?)
+        let (s, end) = range(e, self.header.archive_length)?;
+        Ok(self.map.get(s..end).ok_or(corfs_core::Error::Truncated)?)
     }
 }
 
-impl Index for Archive {
+impl Index for Local {
     type Block<'a> = &'a [u8];
 
     fn header(&self) -> &Header {
-        &self.inner.header
+        &self.header
     }
 
     fn root(&self) -> Result<Table<'_>> {
-        Archive::root(self)
+        Local::root(self)
     }
 
     fn block(&self, i: usize) -> Result<&[u8]> {
@@ -459,7 +552,7 @@ pub enum Entry<'p, 'a> {
 /// folded parents (spec §6.4), so each directory's spelling is looked up once each
 /// time the scan enters it (one lookup per directory, not per entry).
 pub struct Entries<'a> {
-    archive: &'a Archive,
+    archive: &'a Local,
     next_block: usize,
     block_len: usize,
     cursor: Option<Cursor<'a>>,
@@ -480,6 +573,22 @@ pub struct Entries<'a> {
 }
 
 impl<'a> Entries<'a> {
+    fn new(archive: &'a Local) -> Self {
+        Entries {
+            archive,
+            next_block: 0,
+            block_len: 0,
+            cursor: None,
+            prefix: Vec::new(),
+            seek: false,
+            parent: Vec::new(),
+            parent_path_len: 0,
+            dir: Vec::new(),
+            dir_spelled: Vec::new(),
+            path: String::new(),
+        }
+    }
+
     /// Ends the scan for good: later calls yield nothing either.
     fn end<T>(&mut self) -> Option<T> {
         self.next_block = usize::MAX;
@@ -535,7 +644,7 @@ impl<'a> Entries<'a> {
         if !key.starts_with(&self.prefix) {
             return Ok(self.end());
         }
-        let ci = self.archive.inner.header.case_insensitive;
+        let ci = self.archive.header.case_insensitive;
         let d = decode_key(key, ci, &self.parent).map_err(|cause| Error::Corrupt {
             at: key.escape_ascii().to_string(),
             cause,
@@ -580,41 +689,74 @@ impl<'a> Entries<'a> {
 }
 
 /// An open file: a range of the archive with its own position.
+///
+/// Remote: each [`read_at`](Self::read_at) (and so each `Read::read`) is one range
+/// request, so wrap it in a `BufReader` for small reads. Partial reads are not
+/// CRC-checked; use [`Archive::get`] for a verified read.
 pub struct File {
     archive: Archive,
-    start: usize,
-    end: usize,
+    /// Checked against the archive at `open_file` (for a local archive, also to fit in
+    /// memory).
+    start: u64,
+    len: u64,
     pos: u64,
 }
 
 impl File {
-    pub fn as_bytes(&self) -> &[u8] {
-        // The range was checked against the mapping when the file was opened.
-        self.archive
-            .inner
-            .map
-            .get(self.start..self.end)
-            .unwrap_or_default()
-    }
-
     pub fn len(&self) -> u64 {
-        (self.end - self.start) as u64
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.end == self.start
+        self.len == 0
+    }
+
+    /// The whole file as a slice of the mapping, without copying; `None` for a remote
+    /// archive, whose bytes are not in memory.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match &self.archive.backend {
+            Backend::Local(l) => {
+                let s = usize::try_from(self.start).ok();
+                let end = self.start.checked_add(self.len);
+                let end = end.and_then(|e| usize::try_from(e).ok());
+                // The range was checked against the mapping when the file was opened.
+                Some(
+                    s.zip(end)
+                        .and_then(|(s, end)| l.map.get(s..end))
+                        .unwrap_or_default(),
+                )
+            }
+            Backend::Remote(_) => None,
+        }
+    }
+
+    /// Reads up to `buf.len()` bytes at `offset` within the file; `Ok(0)` at or past the end.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let left = self.len.saturating_sub(offset);
+        // At most `buf.len()`, so it fits in usize.
+        let n = left.min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let dst = buf.get_mut(..n).ok_or(corfs_core::Error::Truncated)?;
+        match &self.archive.backend {
+            Backend::Local(_) => {
+                let src = self
+                    .as_bytes()
+                    .and_then(|b| b.get(usize::try_from(offset).ok()?..)?.get(..n))
+                    .ok_or(corfs_core::Error::Truncated)?;
+                dst.copy_from_slice(src);
+            }
+            // Cannot overflow: start + len was checked against archive_length at open_file.
+            Backend::Remote(r) => r.read_into(self.start + offset, dst)?,
+        }
+        Ok(n)
     }
 }
 
 impl Read for File {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let bytes = self.as_bytes();
-        let rest = usize::try_from(self.pos)
-            .ok()
-            .and_then(|p| bytes.get(p..))
-            .unwrap_or_default();
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
+        let n = self.read_at(self.pos, buf).map_err(io::Error::other)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -624,7 +766,7 @@ impl Seek for File {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let (base, delta) = match to {
             SeekFrom::Start(p) => (p, 0),
-            SeekFrom::End(d) => (self.len(), d),
+            SeekFrom::End(d) => (self.len, d),
             SeekFrom::Current(d) => (self.pos, d),
         };
         self.pos = base.checked_add_signed(delta).ok_or_else(|| {

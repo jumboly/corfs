@@ -204,7 +204,7 @@ fn fixture_reads_back_through_the_library() {
     let mut seen = Model::new();
     let mut dirs = BTreeSet::new();
     let mut extents = BTreeMap::new();
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     while let Some(entry) = e.next().unwrap() {
         match entry {
             Entry::File { path, data, extent } => {
@@ -219,7 +219,7 @@ fn fixture_reads_back_through_the_library() {
     assert_eq!(seen, model.0);
     assert_eq!(dirs, all_dirs(&model));
     for (p, d) in &model.0 {
-        assert_eq!(a.get(p).unwrap(), Some(d.as_slice()), "{p}");
+        assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
     }
     assert_eq!(
         extents["dup/one"], extents["dup/two"],
@@ -245,7 +245,7 @@ fn fixture_reads_back_through_the_library() {
     front.verify().unwrap();
     assert_eq!(front.header().root.offset, 64);
     for (p, d) in &model.0 {
-        assert_eq!(front.get(p).unwrap(), Some(d.as_slice()), "{p}");
+        assert_eq!(front.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
     }
 
     let path = tmp.path().join("v1-case-insensitive.corfs");
@@ -257,11 +257,11 @@ fn fixture_reads_back_through_the_library() {
     assert!(a.block_count() >= 3, "{} blocks", a.block_count());
     for (p, d) in &model.0 {
         for q in [p.clone(), fold(p), p.to_ascii_uppercase()] {
-            assert_eq!(a.get(&q).unwrap(), Some(d.as_slice()), "{q}");
+            assert_eq!(a.get(&q).unwrap().as_deref(), Some(d.as_slice()), "{q}");
         }
     }
     let (mut seen, mut dirs) = (Model::new(), BTreeSet::new());
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     while let Some(entry) = e.next().unwrap() {
         match entry {
             Entry::File { path, data, .. } => {

@@ -2,7 +2,7 @@
 //!
 //! Every number is printed as `key=value` lines so the shell transcript is the record.
 
-use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
+use corfs::remote::{RangeSource, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Dedup, Entry, Stat, WriteOptions};
 use std::fs;
 use std::io::{Read, Write};
@@ -232,7 +232,7 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
     // reads the same random sequence.
     let a = Archive::open(corfs_path).unwrap();
     let mut paths = Vec::new();
-    let mut e = a.entries();
+    let mut e = a.entries().unwrap();
     while let Some(entry) = e.next().unwrap() {
         if let Entry::File { path, .. } = entry {
             paths.push(path.to_owned());
@@ -283,7 +283,7 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
     if only == "corfs" && hot.is_none() {
         // Index walk alone: entries() without touching any file byte.
         let t = Instant::now();
-        let mut it = a.entries();
+        let mut it = a.entries().unwrap();
         let mut n = 0usize;
         while let Some(entry) = it.next().unwrap() {
             if let Entry::File { data, .. } = entry {
@@ -403,7 +403,7 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                 let f0 = faults();
                 let t = Instant::now();
                 let (mut n, mut bytes, mut sum) = (0, 0u64, 0u64);
-                let mut it = a.entries();
+                let mut it = a.entries().unwrap();
                 while let Some(entry) = it.next().unwrap() {
                     let Entry::File { data: d, .. } = entry else {
                         continue;
@@ -427,7 +427,7 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                 for &i in &seq {
                     let b = a.get(&paths[i]).unwrap().unwrap();
                     bytes += b.len() as u64;
-                    sum += checksum(b);
+                    sum += checksum(&b);
                 }
                 report_rate(
                     &format!("random corfs get round{round} sum={sum}"),
@@ -450,7 +450,7 @@ fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, onl
                                 for &i in c {
                                     let b = a.get(&paths[i]).unwrap().unwrap();
                                     bytes += b.len() as u64;
-                                    std::hint::black_box(checksum(b));
+                                    std::hint::black_box(checksum(&b));
                                 }
                                 bytes
                             })
@@ -839,14 +839,14 @@ fn b_query(path: &Path, lookups: usize) {
 
     // Warm-up scan: the archive was usually just written, or evicted by another process,
     // so the timed scan below would otherwise mostly measure page faults.
-    let mut it = a.entries();
+    let mut it = a.entries().unwrap();
     while it.next().unwrap().is_some() {}
     // Full scan; every stride-th path is kept as a lookup key (the branch is negligible).
     let stride = (n / lookups as u64).max(1);
     let mut keys = Vec::with_capacity(lookups + 1);
     let t = Instant::now();
     let (mut i, mut kb, mut ndirs) = (0u64, 0u64, 0u64);
-    let mut it = a.entries();
+    let mut it = a.entries().unwrap();
     while let Some(entry) = it.next().unwrap() {
         let Entry::File { path, .. } = entry else {
             ndirs += 1;
@@ -887,7 +887,7 @@ fn b_query(path: &Path, lookups: usize) {
     for round in 1..=2 {
         let t = Instant::now();
         for k in &keys {
-            assert_eq!(a.get(k).unwrap().map(<[u8]>::len), Some(0));
+            assert_eq!(a.get(k).unwrap().map(|d| d.len()), Some(0));
         }
         report_rate(
             &format!("b-get hit threads=1 round{round}"),
@@ -1033,7 +1033,7 @@ impl RangeSource for CountingFile {
 }
 
 /// Requests and bytes for `open`, then for each operation on a freshly opened (cold
-/// cache, default options) `RemoteArchive`. Ops: `get:<path>`, `read_dir:<dir>`,
+/// cache, default options) remote `Archive`. Ops: `get:<path>`, `read_dir:<dir>`,
 /// `stat:<path>`.
 fn b_remote(path: &Path, ops: &[&str]) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1042,7 +1042,7 @@ fn b_remote(path: &Path, ops: &[&str]) {
     let open = || {
         let file = fs::File::open(path).unwrap();
         let len = file.metadata().unwrap().len();
-        RemoteArchive::open(
+        Archive::open_remote(
             CountingFile {
                 file,
                 len,
@@ -1104,7 +1104,7 @@ fn lookup_anatomy(path: &Path, reads: usize) {
     use corfs_core::{Kind, Table, find_block, find_in_block, query_key};
     let a = Archive::open(path).unwrap();
     let mut paths = Vec::new();
-    let mut it = a.entries();
+    let mut it = a.entries().unwrap();
     while let Some(entry) = it.next().unwrap() {
         if let Entry::File { path, .. } = entry {
             paths.push(path.to_owned());

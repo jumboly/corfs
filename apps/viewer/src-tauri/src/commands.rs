@@ -260,8 +260,8 @@ pub async fn stat(app: AppHandle, id: ArchiveId, path: String) -> AppResult<File
                 // Only the head, and only when the type depends on it: remotely that is
                 // one request of at most 64 KiB, or none.
                 let head = if preview::needs_head(&s.path) {
-                    match o.archive.open(&s.path)? {
-                        Some(b) => b.read(0, preview::TEXT_PREVIEW_BYTES as u64)?,
+                    match o.archive.open_file(&s.path)? {
+                        Some(b) => crate::source::read(&b, 0, preview::TEXT_PREVIEW_BYTES as u64)?,
                         None => Vec::new(),
                     }
                 } else {
@@ -307,7 +307,7 @@ pub async fn save_file(
         };
         let src = o
             .archive
-            .open(&s.path)?
+            .open_file(&s.path)?
             .ok_or_else(|| AppError::new(ErrorKind::NotFound, path.clone()))?;
         let name = s.path.rsplit('/').next().unwrap_or(&s.path).to_owned();
         // The dialog asks before replacing an existing file.
@@ -334,13 +334,13 @@ pub async fn save_file(
     .await
 }
 
-fn copy_checked(src: &crate::source::Body<'_>, crc: u32, dest: &Path) -> AppResult<()> {
+fn copy_checked(src: &corfs::File, crc: u32, dest: &Path) -> AppResult<()> {
     use std::io::Write;
     let mut out = std::fs::File::create(dest)?;
     let mut got = 0u32;
     let mut at = 0u64;
     while at < src.len() {
-        let chunk = src.read(at, SAVE_CHUNK)?;
+        let chunk = crate::source::read(src, at, SAVE_CHUNK)?;
         if chunk.is_empty() {
             return Err(AppError::new(ErrorKind::Io, "the file ended early"));
         }
@@ -486,7 +486,7 @@ pub async fn start_verify(
     id: ArchiveId,
 ) -> AppResult<TaskId> {
     guard(|| {
-        let a = shared.registry.get(id)?.archive.local()?.clone();
+        let a = crate::source::local(&shared.registry.get(id)?.archive)?.clone();
         shared
             .tasks
             .start(TaskKind::Verify, Some(id), sink(&app), jobs::verify(a))
@@ -506,7 +506,7 @@ pub async fn start_extract(
 ) -> AppResult<TaskId> {
     guard(|| {
         let o = shared.registry.get(id)?;
-        let a = o.archive.local()?.clone();
+        let a = crate::source::local(&o.archive)?.clone();
         listing::check_path(&dir)?;
         listing::ensure_dir(&o.archive, &dir)?;
         let mut out = shared.picks.get(&parent, Role::ExtractParent)?;
@@ -533,7 +533,7 @@ pub async fn start_search(
     pattern: String,
 ) -> AppResult<TaskId> {
     guard(|| {
-        let a = shared.registry.get(id)?.archive.local()?.clone();
+        let a = crate::source::local(&shared.registry.get(id)?.archive)?.clone();
         shared.tasks.start(
             TaskKind::Search,
             Some(id),

@@ -59,7 +59,7 @@ impl Drop for File {
 
 impl VsiSource {
     /// Opens `path` for reading. `len` is the object's size as GDAL's stat reported it,
-    /// which `RemoteArchive::open` checks against the archive header.
+    /// which `Archive::open_remote` checks against the archive header.
     pub fn open(path: &str, len: u64) -> corfs::Result<VsiSource> {
         let path = CString::new(path).map_err(|_| remote_err(path, "path contains NUL"))?;
         let s = VsiSource {

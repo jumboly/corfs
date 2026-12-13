@@ -833,9 +833,9 @@ mod tests {
         assert_eq!(stats.data_bytes, 20);
         let a = Archive::open(&dst).unwrap();
         a.verify().unwrap();
-        assert_eq!(a.get("a").unwrap(), Some(&b"same-len-1"[..]));
-        assert_eq!(a.get("b").unwrap(), Some(&b"same-len-2"[..]));
-        assert_eq!(a.get("c").unwrap(), Some(&b"same-len-1"[..]));
+        assert_eq!(a.get("a").unwrap().as_deref(), Some(&b"same-len-1"[..]));
+        assert_eq!(a.get("b").unwrap().as_deref(), Some(&b"same-len-2"[..]));
+        assert_eq!(a.get("c").unwrap().as_deref(), Some(&b"same-len-1"[..]));
     }
 
     #[test]

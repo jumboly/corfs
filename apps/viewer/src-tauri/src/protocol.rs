@@ -25,7 +25,7 @@
 //! requested range is fetched from the server (one request), never the whole file
 //! first. The WebView never talks to the network itself.
 
-use crate::error::ErrorKind;
+use crate::error::{AppError, ErrorKind};
 use crate::listing::check_path;
 use crate::preview::image_type;
 use crate::registry::{ArchiveId, Registry};
@@ -208,7 +208,7 @@ fn respond(reg: &Registry, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         }
         Err(_) => return plain(StatusCode::NOT_FOUND, "no such archive"),
     };
-    let data = match opened.archive.open(&path) {
+    let data = match opened.archive.open_file(&path).map_err(AppError::from) {
         Ok(Some(d)) => d,
         Ok(None) => return plain(StatusCode::NOT_FOUND, "no such file"),
         Err(e) if e.kind == ErrorKind::Corrupt => {
@@ -243,7 +243,7 @@ fn respond(reg: &Registry, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     let body = if head || body_len == 0 {
         Vec::new()
     } else {
-        match data.read(start, body_len) {
+        match crate::source::read(&data, start, body_len) {
             Ok(b) if b.len() as u64 == body_len => b,
             Ok(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "short read"),
             Err(_) => return plain(StatusCode::BAD_GATEWAY, "read failed"),

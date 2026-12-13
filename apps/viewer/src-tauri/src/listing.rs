@@ -9,7 +9,6 @@
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::natural;
 use crate::sorted::starts_with_ignore_ascii_case;
-use crate::source::Source;
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
 
@@ -79,7 +78,7 @@ pub fn check_path(path: &str) -> AppResult<()> {
 
 /// `list` lists a missing directory as empty; the UI must be able to
 /// tell "empty" from "not there".
-pub fn ensure_dir(a: &Source, dir: &str) -> AppResult<()> {
+pub fn ensure_dir(a: &corfs::Archive, dir: &str) -> AppResult<()> {
     dir_check(a.stat(dir)?, dir)
 }
 
@@ -104,7 +103,7 @@ fn join(dir: &str, name: &str) -> String {
 /// Up to `limit` (capped to [`MAX_LIMIT`]) children of `dir` after `after`: folders,
 /// then files. With `dirs_only` the file range is not read at all (the tree).
 pub fn list_dir(
-    a: &Source,
+    a: &corfs::Archive,
     dir: &str,
     after: Option<&Cursor>,
     limit: usize,
@@ -173,7 +172,7 @@ pub fn list_dir(
 ///   true: before U+E000 comes U+D7FF (no surrogates in a `str`), and if `c'` is
 ///   `A`-`Z` it is replaced by `@`, because folded keys never contain `A`-`Z` while
 ///   `fold` would turn `c'` into a lower-case letter far above `c`.
-pub fn seek(a: &Source, dir: &str, kind: Kind, prefix: &str) -> AppResult<Option<Item>> {
+pub fn seek(a: &corfs::Archive, dir: &str, kind: Kind, prefix: &str) -> AppResult<Option<Item>> {
     check_path(dir)?;
     if prefix.is_empty() || prefix.contains(['/', '\0']) {
         return Ok(None);
@@ -223,7 +222,7 @@ fn before(p: &str) -> String {
 /// A page that starts at `hit` (inclusive) and continues in list order. This is how
 /// the UI shows an entry deep inside a huge directory without counting the entries
 /// before it: the list is re-anchored there.
-pub fn page_from(a: &Source, dir: &str, hit: Item, limit: usize) -> AppResult<Page> {
+pub fn page_from(a: &corfs::Archive, dir: &str, hit: Item, limit: usize) -> AppResult<Page> {
     let limit = limit.clamp(1, MAX_LIMIT);
     let mut page = if limit > 1 {
         list_dir(a, dir, Some(&hit.cursor()), limit - 1, false)?
@@ -246,7 +245,7 @@ pub fn page_from(a: &Source, dir: &str, hit: Item, limit: usize) -> AppResult<Pa
 
 /// The entry named `name` in `dir` (any ASCII case in a case-insensitive archive),
 /// with its stored spelling.
-pub fn child(a: &Source, dir: &str, name: &str) -> AppResult<Option<Item>> {
+pub fn child(a: &corfs::Archive, dir: &str, name: &str) -> AppResult<Option<Item>> {
     if name.is_empty() || name.contains('/') {
         return Ok(None);
     }
@@ -264,7 +263,7 @@ pub fn child(a: &Source, dir: &str, name: &str) -> AppResult<Option<Item>> {
 /// What `path` is, with its stored path. `stored_path` searches the same keys as
 /// `stat` (and more in a case-insensitive archive), so the blocks `stat` reads are
 /// read again from the cache: a remote archive makes no extra request.
-fn stat_stored(a: &Source, path: &str) -> AppResult<Option<(corfs::Stat, String)>> {
+fn stat_stored(a: &corfs::Archive, path: &str) -> AppResult<Option<(corfs::Stat, String)>> {
     let Some(s) = a.stat(path)? else {
         return Ok(None);
     };
@@ -284,7 +283,7 @@ pub struct Stat {
 }
 
 /// File or directory at `path` (any ASCII case in a case-insensitive archive).
-pub fn stat(a: &Source, path: &str) -> AppResult<Stat> {
+pub fn stat(a: &corfs::Archive, path: &str) -> AppResult<Stat> {
     check_path(path)?;
     match stat_stored(a, path)? {
         Some((corfs::Stat::File(extent), path)) => Ok(Stat {
@@ -312,7 +311,7 @@ mod tests {
     use corfs::Archive;
 
     /// Every page of `dir` with `limit`, concatenated.
-    fn all(a: &Source, dir: &str, limit: usize, dirs_only: bool) -> Vec<Item> {
+    fn all(a: &corfs::Archive, dir: &str, limit: usize, dirs_only: bool) -> Vec<Item> {
         let mut out = Vec::new();
         let mut after = None;
         loop {
@@ -343,7 +342,7 @@ mod tests {
     /// Mixed-case names (both `a` and `A` in a case-sensitive archive), names that
     /// prefix each other (the case-insensitive `ab` before `a` order), Japanese names,
     /// characters around the folding boundary, many index blocks.
-    fn big(ci: bool) -> (tempfile::TempDir, Source, Vec<Item>) {
+    fn big(ci: bool) -> (tempfile::TempDir, corfs::Archive, Vec<Item>) {
         let dir = tempfile::tempdir().unwrap();
         let mut files: Vec<String> = (0..300).map(|i| format!("big/F{i:04}.txt")).collect();
         let extra_cs = [
@@ -377,7 +376,7 @@ mod tests {
             raw.block_count()
         );
         let expect = expected(&raw, "big");
-        let a = Source::from(raw);
+        let a = raw;
         assert_eq!(expect.len(), 300 + extra.len() + 5 + 44);
         (dir, a, expect)
     }
@@ -573,7 +572,7 @@ mod tests {
     fn empty_missing_and_file() {
         let dir = tempfile::tempdir().unwrap();
         let p = pack_with(dir.path(), "a.corfs", &[("f.txt", b"x")], &["empty"], false);
-        let a = Source::from(Archive::open(&p).unwrap());
+        let a = Archive::open(&p).unwrap();
         let p = list_dir(&a, "empty", None, 10, false).unwrap();
         assert_eq!(
             p,
@@ -614,7 +613,7 @@ mod tests {
         let names: Vec<String> = (0..1100).map(|i| format!("{i:05}")).collect();
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
         let p = pack(dir.path(), "a.corfs", &files, false);
-        let a = Source::from(Archive::open(&p).unwrap());
+        let a = Archive::open(&p).unwrap();
         let p = list_dir(&a, "", None, usize::MAX, false).unwrap();
         assert_eq!(p.entries.len(), MAX_LIMIT);
         assert!(p.next.is_some());
@@ -631,7 +630,7 @@ mod tests {
             &[("Map/ROADS.SHP", b"roads"), ("Map/a.txt", b"a")],
             true,
         );
-        let a = Source::from(Archive::open(&p).unwrap());
+        let a = Archive::open(&p).unwrap();
         let s = stat(&a, "map/roads.shp").unwrap();
         assert_eq!(s.kind, Kind::File);
         assert_eq!(s.path, "Map/ROADS.SHP");
@@ -694,7 +693,7 @@ mod tests {
             std::fs::write(&bad, &bytes).unwrap();
             let r = crate::error::guard(|| {
                 let a = match Archive::open(&bad) {
-                    Ok(a) => Source::from(a),
+                    Ok(a) => a,
                     Err(e) => {
                         let e: AppError = e.into();
                         corrupt_seen |= e.kind == ErrorKind::Corrupt;
@@ -710,7 +709,9 @@ mod tests {
                 }
                 for f in ["a.txt", "d/b.png", "d/e/c", "d", "nope"] {
                     let _ = stat(&a, f);
-                    let _ = a.open(f).map(|b| b.map(|b| b.read(0, 64)));
+                    let _ = a
+                        .open_file(f)
+                        .map(|b| b.map(|b| crate::source::read(&b, 0, 64)));
                 }
                 Ok(())
             });
@@ -728,7 +729,7 @@ mod tests {
             &[("地図/東京.txt", "とうきょう".as_bytes())],
             false,
         );
-        let a = Source::from(Archive::open(&p).unwrap());
+        let a = Archive::open(&p).unwrap();
         let l = list_dir(&a, "地図", None, 10, false).unwrap();
         assert_eq!(l.entries[0].name, "東京.txt");
         assert_eq!(stat(&a, "地図/東京.txt").unwrap().len, Some(15));

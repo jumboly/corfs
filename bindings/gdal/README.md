@@ -151,7 +151,7 @@ GDAL は `GDAL_DRIVER_PATH` の各ディレクトリ（区切りは Unix が `:`
 ## リモートのアーカイブ（`/vsicurl/`・`/vsis3/`・`/vsiaz/`・`/vsigs/`・`/vsimem/` …）
 
 `<アーカイブ>` が `/vsi` で始まると、アーカイブを **GDAL 自身の VSI 関数**（`VSIStatExL` / `VSIFOpenL` / `VSIFReadL`）で範囲読み出しする
-（`corfs::remote::RemoteArchive` に、それらで実装した `RangeSource` を渡す）。HTTP の処理・認証・プロキシ・再試行・設定オプション・GDAL の HTTP キャッシュは
+（`corfs::Archive::open_remote` に、それらで実装した `RangeSource` を渡す）。HTTP の処理・認証・プロキシ・再試行・設定オプション・GDAL の HTTP キャッシュは
 すべて GDAL のもので、プラグインは HTTP のコードを持たない（`corfs` の `http` 機能も使わない）。ローカルの通常パスは段階 1 と同じく mmap で読む。
 
 ```shell
@@ -252,7 +252,7 @@ AWS_REGION=ap-northeast-1 gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/til
   プラグイン独自のキャッシュ消去関数は用意していない（GDAL 側を消せば足りるため）。
 - 置き換えに気づかないまま使った場合: 後から読む **索引ブロックは CRC で照合されるので、古いルートと食い違えばエラーになる**
   （`index block 1: CRC-32C mismatch`。誤った答えにはならない）。一方、**ファイルの中身の部分読み出しは CRC を照合できない**
-  （GDAL のドライバーはファイルを範囲ごとに読むため。`corfs` の `RemoteFile::read_at` と同じ）。同じ大きさで中身だけ違うオブジェクトに置き換わると、
+  （GDAL のドライバーはファイルを範囲ごとに読むため。`corfs` の `File::read_at` と同じ）。同じ大きさで中身だけ違うオブジェクトに置き換わると、
   新しいオブジェクトのバイトを古い索引の位置から読んでしまい、検出できない。運用は「アーカイブを上書きせず、新しい名前（URL）で置く」こと。
 
 ### 失敗のしかた（テストで確認したもの）

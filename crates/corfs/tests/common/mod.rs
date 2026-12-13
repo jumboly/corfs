@@ -3,7 +3,7 @@
 //! `RangeSource` that logs its requests.
 #![allow(dead_code)]
 
-use corfs::remote::{RangeSource, RemoteArchive, RemoteOptions};
+use corfs::remote::{RangeSource, RemoteOptions};
 use corfs::{Archive, Result, Stats, WriteOptions, pack_dir};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -205,8 +205,8 @@ impl Src {
         std::mem::take(&mut *self.0.log.lock().unwrap())
     }
 
-    pub fn open(&self) -> RemoteArchive {
-        let a = RemoteArchive::open(self.clone(), RemoteOptions::default()).unwrap();
+    pub fn open(&self) -> Archive {
+        let a = Archive::open_remote(self.clone(), RemoteOptions::default()).unwrap();
         self.take_log();
         a
     }
