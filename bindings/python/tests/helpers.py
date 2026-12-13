@@ -261,6 +261,10 @@ class RangeServer:
             # Keep-alive, as the servers archives are read from (http.server's default
             # is HTTP/1.0, one connection per request).
             protocol_version = "HTTP/1.1"
+            # The handler writes the head and the body separately; with Nagle's
+            # algorithm the body then waits for the client's delayed ACK (40 ms on
+            # Linux) on a kept connection. Servers set TCP_NODELAY for the same reason.
+            disable_nagle_algorithm = True
 
             def log_message(self, *args: Any) -> None:
                 pass
