@@ -13,6 +13,7 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_camel_case_types)]
 
+use corfs::remote::{FileSource, RemoteOptions};
 use corfs::{Archive, File, Kind, Stat};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -282,6 +283,29 @@ pub unsafe extern "C" fn corfs_archive_open(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn corfs_archive_open_unmapped(
+    path: *const c_char,
+    path_len: usize,
+    out: *mut *mut Archive,
+) -> corfs_status {
+    guard("corfs_archive_open_unmapped", || {
+        required(out, "out")?;
+        // SAFETY: `out` is non-NULL and, by the contract, writable.
+        unsafe { out.write(std::ptr::null_mut()) };
+        // SAFETY: `path` points to `path_len` bytes (contract).
+        let path = unsafe { text(path, path_len, "path") }?;
+        if path.is_empty() {
+            return Err(invalid("path is empty"));
+        }
+        let source = FileSource::open(Path::new(path))?;
+        let a = Archive::open_remote(source, RemoteOptions::default())?;
+        // SAFETY: checked above.
+        unsafe { give(out, a) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_archive_open_url(
     url: *const c_char,
     url_len: usize,
@@ -302,7 +326,7 @@ pub unsafe extern "C" fn corfs_archive_open_url(
 
 #[cfg(feature = "http")]
 fn open_url(url: &str) -> Res<Archive> {
-    use corfs::remote::{HttpSource, RemoteOptions};
+    use corfs::remote::HttpSource;
     Ok(Archive::open_remote(
         HttpSource::new(url)?,
         RemoteOptions::default(),
@@ -483,7 +507,7 @@ pub unsafe extern "C" fn corfs_file_data(
         let Some(bytes) = f.as_bytes() else {
             return Err(fail(
                 CORFS_UNSUPPORTED,
-                "zero-copy access needs a local archive; use corfs_file_read_at",
+                "zero-copy access needs a memory-mapped archive (corfs_archive_open); use corfs_file_read_at",
             ));
         };
         // SAFETY: both outputs are non-NULL and writable (contract).

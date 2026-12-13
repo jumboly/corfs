@@ -321,6 +321,21 @@ static void errors() {
     CHECK_THROWS(CORFS_INVALID_ARGUMENT, (void)corfs::archive::open("\xff.corfs"));
 }
 
+/* The same archive read without a mapping: same answers, no zero-copy access. */
+static void unmapped() {
+    corfs::archive a = corfs::archive::open_unmapped("test.corfs");
+    CHECK(a.info().file_count == BIG + 6);
+    CHECK(a.stat("a.txt")->size == 5);
+    CHECK(!a.stat("nope"));
+    CHECK(names(a.list("big")).size() == BIG);
+    auto c = a.open_file("dir/sub/c.txt");
+    CHECK(c && c->read_all() == c_txt());
+    CHECK_THROWS(CORFS_UNSUPPORTED, (void)c->data());
+    CHECK_THROWS(CORFS_NOT_FOUND, (void)corfs::archive::open_unmapped("missing.corfs"));
+    CHECK_THROWS(CORFS_CORRUPT, (void)corfs::archive::open_unmapped("corrupt.corfs"));
+    CHECK(corfs::archive::open_unmapped(JA ".corfs").info().file_count == BIG + 6);
+}
+
 static void threads(const corfs::archive &a) {
     auto shared = a.open_file("dir/sub/c.txt");
     const std::string want = c_txt();
@@ -433,6 +448,8 @@ int main(int argc, char **argv) {
         listings(a);
         threads(a);
         errors();
+        unmapped();
+        threads(corfs::archive::open_unmapped("test.corfs"));
         moved_from(corfs::archive::open("test.corfs"));
         // A Japanese archive file name (UTF-8 on every OS).
         corfs::archive ja = corfs::archive::open(JA ".corfs");

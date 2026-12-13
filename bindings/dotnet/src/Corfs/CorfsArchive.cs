@@ -5,7 +5,8 @@ using System.IO;
 namespace Corfs
 {
     /// <summary>
-    /// A CORFS archive opened for reading: a local file (memory-mapped) or a URL (HTTP Range requests).
+    /// A CORFS archive opened for reading: a local file (memory-mapped, or with positioned reads for network file
+    /// systems) or a URL (HTTP Range requests).
     /// </summary>
     /// <remarks>
     /// <para>All members may be called from any number of threads at once.</para>
@@ -14,7 +15,7 @@ namespace Corfs
     /// what they need alive); dispose them separately.
     /// </para>
     /// <para>
-    /// A local archive is memory-mapped: do not modify or truncate the file while it is open, including from other
+    /// An archive opened by <see cref="Open"/> is memory-mapped: do not modify or truncate the file while it is open, including from other
     /// processes (truncation can kill the process). Replace an archive by writing a new file and switching.
     /// </para>
     /// <para>
@@ -44,7 +45,25 @@ namespace Corfs
         /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>.</exception>
         /// <exception cref="InvalidDataException">The file is not a CORFS archive or is damaged.</exception>
         /// <exception cref="CorfsException">The OS refused, or the archive's format version is not supported.</exception>
-        public static CorfsArchive Open(string path)
+        public static CorfsArchive Open(string path) => OpenPath(path, unmapped: false);
+
+        /// <summary>
+        /// Opens an archive file with positioned reads instead of a memory mapping. Use it for archives on network file
+        /// systems (NFS, SMB, EFS, ...): there a failed read of a mapping kills the process, while a positioned read
+        /// throws. On a local disk prefer <see cref="Open"/>, which is faster; the library does not choose for you.
+        /// </summary>
+        /// <remarks>
+        /// The archive is read like one opened by <see cref="OpenUrl"/>: index blocks are cached (64 MiB) and checked on
+        /// every read, <see cref="CorfsFileStream"/> reads ahead 64 KiB at a time, and zero-copy access
+        /// (<c>UseData</c>) is not supported. Do not modify the file while it is open.
+        /// </remarks>
+        /// <param name="path">The archive's path in the file system (any Unicode path on every OS).</param>
+        /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>.</exception>
+        /// <exception cref="InvalidDataException">The file is not a CORFS archive or is damaged.</exception>
+        /// <exception cref="CorfsException">The OS refused or a read failed, or the format version is not supported.</exception>
+        public static CorfsArchive OpenUnmapped(string path) => OpenPath(path, unmapped: true);
+
+        private static CorfsArchive OpenPath(string path, bool unmapped)
         {
             byte[] utf8 = Native.ToUtf8(path, nameof(path));
             Native.EnsureAbi();
@@ -52,7 +71,9 @@ namespace Corfs
             int status;
             fixed (byte* p = utf8)
             {
-                status = Native.corfs_archive_open(p, (UIntPtr)utf8.Length, out handle);
+                status = unmapped
+                    ? Native.corfs_archive_open_unmapped(p, (UIntPtr)utf8.Length, out handle)
+                    : Native.corfs_archive_open(p, (UIntPtr)utf8.Length, out handle);
             }
             if (status == Native.NotFound)
             {
@@ -61,7 +82,8 @@ namespace Corfs
                 handle.Dispose();
                 throw new FileNotFoundException(message, path);
             }
-            return FromHandle(handle, status, remote: false);
+            // Not memory-mapped, every stream read is a native read: buffer as for a URL.
+            return FromHandle(handle, status, remote: unmapped);
         }
 
         /// <summary>

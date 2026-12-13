@@ -41,7 +41,7 @@ namespace Corfs
         private readonly long _length;
         private long _position;
 
-        // Read-ahead for remote files only (null for local ones). The file never changes,
+        // Read-ahead for files that are not memory-mapped only (null for mapped ones). The file never changes,
         // so the buffered bytes stay valid whatever the position does.
         private byte[]? _buffer;
         private long _bufferStart;
@@ -159,7 +159,7 @@ namespace Corfs
         }
 
         /// <summary>
-        /// Calls <paramref name="func"/> with the whole file's bytes in place, without copying (a local archive only).
+        /// Calls <paramref name="func"/> with the whole file's bytes in place, without copying (an archive opened by <see cref="CorfsArchive.Open"/> only).
         /// </summary>
         /// <remarks>
         /// The bytes live in the archive's memory mapping, which stays valid only while the native file handle is
@@ -168,7 +168,7 @@ namespace Corfs
         /// the call returns. A returned <c>ReadOnlySpan</c> or <c>Memory</c> could outlive the handle and read
         /// unmapped memory, which is why there is none.
         /// </remarks>
-        /// <exception cref="NotSupportedException">The archive is remote, or the file is 2 GiB or larger.</exception>
+        /// <exception cref="NotSupportedException">The archive is not memory-mapped (opened by URL or unmapped), or the file is 2 GiB or larger.</exception>
         public TResult UseData<TState, TResult>(TState state, CorfsDataFunc<TState, TResult> func)
         {
             ArgumentNullException.ThrowIfNull(func);

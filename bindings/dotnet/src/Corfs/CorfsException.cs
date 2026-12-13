@@ -21,7 +21,7 @@ namespace Corfs
         UnsupportedVersion = 5,
         /// <summary>A range request failed (network, HTTP status, server without Range, object changed).</summary>
         RemoteError = 6,
-        /// <summary>Not available here (URLs in a build without them, zero-copy access to a remote file).</summary>
+        /// <summary>Not available here (URLs in a build without them, zero-copy access to a file that is not memory-mapped).</summary>
         Unsupported = 7,
         /// <summary>A bug in the native library (a caught panic).</summary>
         InternalError = 8,

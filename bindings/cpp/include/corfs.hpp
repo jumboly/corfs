@@ -28,13 +28,13 @@
  *   are used by one thread at a time. Moving or destroying an object must not
  *   overlap with other uses of it.
  *
- * Zero-copy. file::data() points into the archive's mapping (local archives only)
+ * Zero-copy. file::data() points into the archive's mapping (archive::open only)
  *   and stays valid while the file object lives and is not moved from (moving the
  *   file moves the right to the bytes; the pointer itself stays valid in the new
  *   owner). data() cannot be called on a temporary file, which rules out the most
  *   common dangling case at compile time; the rest is up to the caller.
  *
- * ABI version. archive::open and archive::open_url check corfs_abi_version()
+ * ABI version. The archive::open* functions check corfs_abi_version()
  *   against CORFS_ABI_VERSION and throw (CORFS_UNSUPPORTED) on a mismatch. Every
  *   other object comes from an archive, so this covers all use without a global
  *   initialiser, and the check costs nothing next to opening an archive.
@@ -316,6 +316,16 @@ public:
         detail::check_abi();
         corfs_archive *h = nullptr;
         detail::check(corfs_archive_open(path.data(), path.size(), &h));
+        return archive(h);
+    }
+
+    /* A local-path archive read with positioned reads instead of a mapping: for
+     * archives on network file systems, where a failed read then throws instead of
+     * killing the process. See corfs_archive_open_unmapped for the differences. */
+    [[nodiscard]] static archive open_unmapped(std::string_view path) {
+        detail::check_abi();
+        corfs_archive *h = nullptr;
+        detail::check(corfs_archive_open_unmapped(path.data(), path.size(), &h));
         return archive(h);
     }
 

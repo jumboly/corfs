@@ -492,6 +492,89 @@ fn threads_share_archive_and_file() {
     }
 }
 
+/// `corfs_archive_open_unmapped`: the same answers as the mapped archive through
+/// positioned reads, in every build (no `http` needed).
+#[test]
+fn unmapped_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = build(tmp.path(), "t.corfs");
+    let p = path.to_str().unwrap();
+    let mut a = null_mut();
+    let st = unsafe { corfs_archive_open_unmapped(s(p).0, s(p).1, &mut a) };
+    assert_eq!(st, CORFS_OK, "{}", last_error());
+    let mapped = open(&path);
+    let mut size = 0;
+    assert_eq!(
+        unsafe { corfs_archive_info(a, null_mut(), &mut size, null_mut()) },
+        CORFS_OK
+    );
+    assert_eq!(size, std::fs::metadata(&path).unwrap().len());
+    for q in [
+        "a.txt",
+        "empty.bin",
+        "dir",
+        "",
+        "日本語/ファイル.txt",
+        "nope",
+        "big/f2499.txt",
+    ] {
+        assert_eq!(stat(a, q), stat(mapped, q), "{q}");
+    }
+    for (d, k) in [
+        ("", CORFS_LIST_ALL),
+        ("big", CORFS_LIST_FILES),
+        ("dir", CORFS_LIST_DIRS),
+    ] {
+        assert_eq!(list(a, d, k, None), list(mapped, d, k, None), "{d}");
+    }
+    let f = file(a, "dir/sub/c.txt").unwrap();
+    assert_eq!(read_all(f), c_txt());
+    let mut buf = [0u8; 10];
+    let mut n = 0;
+    let st = unsafe { corfs_file_read_at(f, 995, buf.as_mut_ptr().cast(), 10, &mut n) };
+    assert_eq!((st, n), (CORFS_OK, 5));
+    assert_eq!(&buf[..5], &c_txt()[995..]);
+    let (mut data, mut len) = (null(), 0);
+    assert_eq!(
+        unsafe { corfs_file_data(f, &mut data, &mut len) },
+        CORFS_UNSUPPORTED
+    );
+    assert!(!last_error().is_empty());
+    unsafe {
+        corfs_archive_close(a);
+        corfs_archive_close(mapped);
+    }
+    // The file keeps the archive (and its file handle) alive.
+    assert_eq!(read_all(f), c_txt());
+
+    // Truncated after open: an I/O error, not a crash.
+    // Cut right after the header, well before any file data.
+    let cut = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    cut.set_len(100).unwrap();
+    drop(cut);
+    let st = unsafe { corfs_file_read_at(f, 0, buf.as_mut_ptr().cast(), 10, &mut n) };
+    assert_eq!(st, CORFS_IO_ERROR, "{}", last_error());
+    unsafe { corfs_file_close(f) };
+
+    let open_unmapped = |p: &Path| {
+        let p = p.to_str().unwrap();
+        let mut a = null_mut();
+        let st = unsafe { corfs_archive_open_unmapped(s(p).0, s(p).1, &mut a) };
+        assert!(a.is_null());
+        st
+    };
+    assert_eq!(
+        open_unmapped(&tmp.path().join("missing.corfs")),
+        CORFS_NOT_FOUND
+    );
+    assert!(last_error().contains("missing.corfs"), "{}", last_error());
+    assert_eq!(open_unmapped(&path), CORFS_CORRUPT, "length mismatch");
+    assert_eq!(
+        unsafe { corfs_archive_open_unmapped(null(), 0, &mut a) },
+        CORFS_INVALID_ARGUMENT
+    );
+}
+
 #[cfg(not(feature = "http"))]
 #[test]
 fn url_unsupported_without_http() {

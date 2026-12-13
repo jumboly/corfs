@@ -48,9 +48,10 @@
  * Panics. An internal error of the library never unwinds into the caller: the call
  *   returns CORFS_INTERNAL_ERROR. The handles passed to it can still be closed.
  *
- * Local archives are memory-mapped. The archive file must not be modified or
- *   truncated while it is open (including by other processes); truncation can kill
- *   the process with SIGBUS. Replace an archive by writing a new file and switching.
+ * Archives opened by corfs_archive_open are memory-mapped. The archive file must not
+ *   be modified or truncated while it is open (including by other processes);
+ *   truncation can kill the process with SIGBUS. Replace an archive by writing a new
+ *   file and switching. On network file systems use corfs_archive_open_unmapped.
  *
  * Linking. Only functions are exported (no data), so the same header serves the
  *   shared library and the static one, and no __declspec(dllimport) is needed. The
@@ -80,7 +81,7 @@ typedef int32_t corfs_status;
 #define CORFS_NOT_FOUND 1
 /* NULL handle or output, non-UTF-8 text, a bad URL, an out-of-range constant. */
 #define CORFS_INVALID_ARGUMENT 2
-/* The operating system refused (permission, ...). */
+/* The operating system refused (permission, ...) or a read failed. */
 #define CORFS_IO_ERROR 3
 /* Not a CORFS archive, or a damaged one (bad magic, truncated, CRC mismatch). */
 #define CORFS_CORRUPT 4
@@ -88,7 +89,8 @@ typedef int32_t corfs_status;
 #define CORFS_UNSUPPORTED_VERSION 5
 /* A range request failed (network, HTTP status, server without Range, object changed). */
 #define CORFS_REMOTE_ERROR 6
-/* Not available here: URLs in a build without them, zero-copy access to a remote file. */
+/* Not available here: URLs in a build without them, zero-copy access to a file of an
+ * archive that is not memory-mapped. */
 #define CORFS_UNSUPPORTED 7
 /* A bug in the library (a caught panic). */
 #define CORFS_INTERNAL_ERROR 8
@@ -119,6 +121,21 @@ const char *corfs_last_error(void);
  * root table; nothing that grows with the number of files. A missing file gives
  * CORFS_NOT_FOUND (with a message). */
 corfs_status corfs_archive_open(const char *path, size_t path_len, corfs_archive **out);
+
+/* Opens a local-path archive with positioned reads (pread) instead of a memory
+ * mapping. Use it for archives on network file systems (NFS, SMB, EFS, ...): there a
+ * failed read of a mapping kills the process (SIGBUS, or an access violation on
+ * Windows), while a positioned read fails with CORFS_IO_ERROR. On a local disk prefer
+ * corfs_archive_open, which is faster; the library does not choose for you.
+ * The archive is read like a remote one: one read (sometimes two) at open; each
+ * lookup reads at most one index block (kept in a 64 MiB cache, CRC-checked on every
+ * read); each corfs_file_read_at is one read, and partial reads are not checked
+ * against the file's CRC; corfs_file_data gives CORFS_UNSUPPORTED. The file must not
+ * be modified while it is open (truncation gives CORFS_IO_ERROR, other changes
+ * CORFS_CORRUPT where a CRC is checked). A missing file gives CORFS_NOT_FOUND (with
+ * a message). Available in every build. */
+corfs_status corfs_archive_open_unmapped(const char *path, size_t path_len,
+                                         corfs_archive **out);
 
 /* Opens an archive over HTTP(S) Range requests: one request (sometimes two) at open;
  * later each lookup fetches at most one index block (kept in a 64 MiB cache) and
@@ -151,15 +168,16 @@ corfs_status corfs_file_size(const corfs_file *file, uint64_t *size);
 
 /* Copies min(buf_len, size - offset) bytes at `offset` into `buf` and sets *n_read
  * to that count: always that many, never fewer, so 0 means offset >= size (not an
- * error). For a remote archive each call is one range request; buffer small reads.
- * Partial reads of a remote file are not checked against the file's CRC. */
+ * error). For an archive opened by URL or unmapped each call is one range request
+ * (or positioned read); buffer small reads. Partial reads of such a file are not
+ * checked against the file's CRC. */
 corfs_status corfs_file_read_at(const corfs_file *file, uint64_t offset, void *buf,
                                 size_t buf_len, size_t *n_read);
 
-/* Zero-copy access to a local file: *data points into the archive's mapping and
- * stays valid until `file` is closed (closing the archive handle does not end it).
- * When *len is 0, *data must not be dereferenced. CORFS_UNSUPPORTED for a file of a
- * remote archive. */
+/* Zero-copy access to a file of a memory-mapped archive (corfs_archive_open): *data
+ * points into the archive's mapping and stays valid until `file` is closed (closing
+ * the archive handle does not end it). When *len is 0, *data must not be
+ * dereferenced. CORFS_UNSUPPORTED for a file of an archive opened by URL or unmapped. */
 corfs_status corfs_file_data(const corfs_file *file, const uint8_t **data, size_t *len);
 
 /* ---- Directory listings ------------------------------------------------------ */

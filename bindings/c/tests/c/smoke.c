@@ -119,6 +119,19 @@ int main(int argc, char **argv) {
     CHECK(corfs_archive_open(S("missing.corfs"), &missing) == CORFS_NOT_FOUND);
     CHECK(missing == NULL);
     CHECK(strlen(corfs_last_error()) > 0);
+
+    /* The same archive read without a mapping: same answers, no zero-copy access. */
+    CHECK(corfs_archive_open_unmapped(argv[1], strlen(argv[1]), &a) == CORFS_OK);
+    CHECK(corfs_stat(a, S("dir"), &kind, &size) == CORFS_OK && kind == CORFS_KIND_DIR);
+    CHECK(corfs_file_open(a, S("a.txt"), &f) == CORFS_OK);
+    CHECK(corfs_file_read_at(f, 1, buf, 3, &n) == CORFS_OK && n == 3);
+    CHECK(memcmp(buf, "ell", 3) == 0);
+    CHECK(corfs_file_data(f, &data, &data_len) == CORFS_UNSUPPORTED);
+    corfs_file_close(f);
+    corfs_archive_close(a);
+    a = NULL;
+    CHECK(corfs_archive_open_unmapped(S("missing.corfs"), &missing) == CORFS_NOT_FOUND);
+    CHECK(missing == NULL);
     CHECK(corfs_file_open(NULL, S("a.txt"), &none) == CORFS_INVALID_ARGUMENT);
     CHECK(none == NULL);
 
