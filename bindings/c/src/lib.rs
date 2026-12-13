@@ -3,7 +3,7 @@
 //! functions here must match it, and `tests/header.rs` compiles and runs C and C++
 //! programs against it to catch a mismatch.
 //!
-//! Every exported function runs inside [`guard`], so a panic becomes
+//! Every exported function runs inside `guard`, so a panic becomes
 //! `CORFS_INTERNAL_ERROR` instead of unwinding into C. All `unsafe` is about the
 //! caller's pointers and is kept to the small helpers below and the exported
 //! functions' argument handling.
@@ -200,7 +200,7 @@ unsafe fn take<T>(p: *mut T) {
 // not used: reads go through `read_at`-style access, so the handle can be shared
 // between threads.
 
-/// `corfs_dir`: pulls the push-style listing in batches of [`DIR_BATCH`], resuming
+/// `corfs_dir`: pulls the push-style listing in batches of `DIR_BATCH`, resuming
 /// after the last entry each time.
 pub struct CorfsDir {
     archive: Archive,

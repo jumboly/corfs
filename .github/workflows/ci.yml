@@ -24,6 +24,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # Broken or private intra-doc links only surface in rustdoc, not in clippy.
+      # Docs do not depend on the OS, so one runner is enough.
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       # corfs-core must stay Sans-I/O and build for the browser.
       - if: matrix.os == 'ubuntu-latest'
         run: |
