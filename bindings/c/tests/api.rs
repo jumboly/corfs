@@ -14,7 +14,7 @@ use std::ptr::{null, null_mut};
 fn open(path: &Path) -> *mut Archive {
     let p = path.to_str().unwrap();
     let mut a = null_mut();
-    let st = unsafe { corfs_archive_open(s(p).0, s(p).1, &mut a) };
+    let st = unsafe { corfs_archive_open_mapped(s(p).0, s(p).1, &mut a) };
     assert_eq!(st, CORFS_OK, "{}", last_error());
     a
 }
@@ -207,7 +207,7 @@ fn not_found_and_bad_arguments() {
     let st = unsafe { corfs_file_open(a, bad.as_ptr().cast(), 2, &mut f) };
     assert_eq!(st, CORFS_INVALID_ARGUMENT);
     let mut x = null_mut();
-    let st = unsafe { corfs_archive_open(bad.as_ptr().cast(), 2, &mut x) };
+    let st = unsafe { corfs_archive_open_mapped(bad.as_ptr().cast(), 2, &mut x) };
     assert_eq!(st, CORFS_INVALID_ARGUMENT);
     // A NUL inside a path never matches.
     assert_eq!(stat(a, "a.txt\0"), Err(CORFS_NOT_FOUND));
@@ -222,7 +222,7 @@ fn not_found_and_bad_arguments() {
         CORFS_INVALID_ARGUMENT
     );
     assert_eq!(
-        unsafe { corfs_archive_open(s("x").0, 1, null_mut()) },
+        unsafe { corfs_archive_open_mapped(s("x").0, 1, null_mut()) },
         CORFS_INVALID_ARGUMENT
     );
     let mut size = 0;
@@ -373,7 +373,7 @@ fn japanese_archive_path() {
 fn open_err(path: &Path) -> i32 {
     let p = path.to_str().unwrap();
     let mut a = null_mut();
-    let st = unsafe { corfs_archive_open(s(p).0, s(p).1, &mut a) };
+    let st = unsafe { corfs_archive_open_mapped(s(p).0, s(p).1, &mut a) };
     assert!(a.is_null());
     assert_ne!(st, CORFS_OK);
     assert!(!last_error().is_empty());
@@ -388,7 +388,7 @@ fn bad_archives() {
     assert!(last_error().contains("missing.corfs"), "{}", last_error());
     let mut a = null_mut();
     assert_eq!(
-        unsafe { corfs_archive_open(null(), 0, &mut a) },
+        unsafe { corfs_archive_open_mapped(null(), 0, &mut a) },
         CORFS_INVALID_ARGUMENT
     );
 

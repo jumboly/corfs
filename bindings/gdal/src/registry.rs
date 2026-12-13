@@ -81,7 +81,9 @@ impl Registry {
             len: meta.len(),
             mtime: meta.modified().ok(),
         };
-        self.get_or_open(Key::Local(key.clone()), stamp, || Archive::open(&key))
+        self.get_or_open(Key::Local(key.clone()), stamp, || {
+            Archive::open_mapped(&key)
+        })
     }
 
     /// The archive at VSI path `key`, from the cache if its `stamp` (from GDAL's stat,

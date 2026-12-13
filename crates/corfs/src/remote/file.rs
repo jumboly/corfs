@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 /// Meant for archives on network file systems (NFS, SMB, EFS, ...): there a failed
 /// read of a mapping is not an error but a signal (`SIGBUS`, or an exception on
 /// Windows) that kills the process, while a positioned read fails with an I/O error.
-/// Open such an archive with
-/// `Archive::open_remote(FileSource::open(path)?, RemoteOptions::default())`; on a
-/// local disk prefer [`Archive::open`](crate::Archive::open), which is faster. The
-/// library does not guess which one a path needs: mapped drives and mount points
-/// cannot be told apart reliably from a path, and a wrong guess would risk a crash.
+/// [`Archive::open_unmapped`](crate::Archive::open_unmapped) opens an archive through
+/// it (or pass it to [`Archive::open_remote`](crate::Archive::open_remote) for other
+/// [`RemoteOptions`](super::RemoteOptions)); on a local disk prefer
+/// [`Archive::open_mapped`](crate::Archive::open_mapped), which is faster. The library
+/// does not guess which one a path needs: mapped drives and mount points cannot be
+/// told apart reliably from a path, and a wrong guess would risk a crash.
 ///
 /// The file's length is read once at [`open`](Self::open) and must match the
 /// archive's header. The file must not be modified while it is open; a truncation is

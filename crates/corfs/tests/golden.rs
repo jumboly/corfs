@@ -195,7 +195,7 @@ fn fixture_reads_back_through_the_library() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("v1.corfs");
     fs::write(&path, fixture("v1.corfs")).unwrap();
-    let a = Archive::open(&path).unwrap();
+    let a = Archive::open_mapped(&path).unwrap();
     a.verify().unwrap();
     let model = golden_model();
     assert_eq!(a.file_count(), model.0.len() as u64);
@@ -241,7 +241,7 @@ fn fixture_reads_back_through_the_library() {
     // The front-root variant reads the same through the library.
     let path = tmp.path().join("v1-front-root.corfs");
     fs::write(&path, fixture("v1-front-root.corfs")).unwrap();
-    let front = Archive::open(&path).unwrap();
+    let front = Archive::open_mapped(&path).unwrap();
     front.verify().unwrap();
     assert_eq!(front.header().root.offset, 64);
     for (p, d) in &model.0 {
@@ -250,7 +250,7 @@ fn fixture_reads_back_through_the_library() {
 
     let path = tmp.path().join("v1-case-insensitive.corfs");
     fs::write(&path, fixture("v1-case-insensitive.corfs")).unwrap();
-    let a = Archive::open(&path).unwrap();
+    let a = Archive::open_mapped(&path).unwrap();
     a.verify().unwrap();
     assert!(a.header().case_insensitive);
     let model = ci_model();

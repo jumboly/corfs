@@ -422,7 +422,7 @@ mod tests {
             ci,
             256,
         );
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         (dir, a)
     }
 
@@ -490,7 +490,7 @@ mod tests {
         }
         let refs: Vec<&str> = files.iter().map(String::as_str).collect();
         let p = write_entries(dir.path(), "a.corfs", &refs, &[], false, 256);
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         let cache = SnapshotCache::default();
         for d in 0..6 {
             cache
@@ -541,7 +541,7 @@ mod tests {
             let refs: Vec<&str> = files.iter().map(String::as_str).collect();
             let p = write_entries(dir.path(), "m.corfs", &refs, &[], false, 64 << 10);
             drop(files);
-            let a = Archive::open(&p).unwrap();
+            let a = Archive::open_mapped(&p).unwrap();
             let heap0 = crate::testutil::reset_peak_heap();
             let t = std::time::Instant::now();
             let entries = load(&a, "d", usize::MAX).unwrap().unwrap();

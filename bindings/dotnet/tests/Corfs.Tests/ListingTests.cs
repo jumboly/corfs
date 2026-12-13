@@ -8,7 +8,7 @@ namespace Corfs.Tests
 {
     public class ListingTests : IDisposable
     {
-        private readonly CorfsArchive _archive = CorfsArchive.Open(TestArchives.Main);
+        private readonly CorfsArchive _archive = CorfsArchive.OpenMapped(TestArchives.Main);
 
         public void Dispose() => _archive.Dispose();
 

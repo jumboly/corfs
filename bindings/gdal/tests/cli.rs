@@ -69,7 +69,7 @@ fn fixture() -> Fixture {
         ],
     );
     pack(&src, &root.join("a.corfs"), false);
-    let a = corfs::Archive::open(&root.join("a.corfs")).unwrap();
+    let a = corfs::Archive::open_mapped(&root.join("a.corfs")).unwrap();
     corfs::extract(&a, &root.join("plain")).unwrap();
     Fixture {
         _tmp: tmp,
@@ -328,7 +328,7 @@ fn broken_inputs_fail_with_a_message() {
     )
     .unwrap();
     fs::write(f.root.join("truncated.corfs"), &good[..good.len() / 2]).unwrap();
-    let header = *corfs::Archive::open(&f.root.join("a.corfs"))
+    let header = *corfs::Archive::open_mapped(&f.root.join("a.corfs"))
         .unwrap()
         .header();
     let mut bad_root = good.clone();
@@ -346,7 +346,7 @@ fn broken_inputs_fail_with_a_message() {
         *b ^= 0x5A;
     }
     fs::write(f.root.join("badblock.corfs"), &bad_block).unwrap();
-    let bb = corfs::Archive::open(&f.root.join("badblock.corfs")).unwrap();
+    let bb = corfs::Archive::open_mapped(&f.root.join("badblock.corfs")).unwrap();
     assert!(
         bb.verify().is_err(),
         "corruption should be in the index, not the root"

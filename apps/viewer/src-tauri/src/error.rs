@@ -148,7 +148,7 @@ mod tests {
     fn cancellation_has_its_own_kind() {
         let dir = tempfile::tempdir().unwrap();
         let p = crate::testutil::pack(dir.path(), "a.corfs", &[("a.txt", b"aaaa")], false);
-        let a = corfs::Archive::open(&p).unwrap();
+        let a = corfs::Archive::open_mapped(&p).unwrap();
         let err = a
             .verify_with_progress(|_| std::ops::ControlFlow::Break(()))
             .unwrap_err();

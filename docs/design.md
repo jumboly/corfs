@@ -115,7 +115,7 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
 
 ## 5. 読み出し
 
-- 型は `Archive` 1 つで、ローカル（`Archive::open`、mmap）とリモート（`Archive::open_remote`、`RangeSource`）を内部の backend で持つ。
+- 型は `Archive` 1 つで、ローカル（`Archive::open_mapped`、mmap）とリモート（`Archive::open_remote`、`RangeSource`）を内部の backend で持つ。
   検索・一覧・読み出し（`get`・`get_many`・`stat`・`stored_path`・`read_dir`・`list`・`open_file`）は両方で同じに使える。`get` は `Cow` を返し、ローカルは借用（コピーなし）、リモートは所有（CRC 検査済み）。
   全体を走査する操作（`entries`・`verify`・取り出し・差分）はローカル専用で、リモートでは `Error::Unsupported` を返す（ブロックごとに 1 リクエストかかるため）。利用側は `is_local()` で機能を出し分ける。
 - ローカル: アーカイブごとに 1 つの共有 mmap（`Archive` は `Arc`）。検索は パス → エントリーキー → ルートでブロックを特定 → ブロック parse → 一致 → 範囲検査 → スライス。

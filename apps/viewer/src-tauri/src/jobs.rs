@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(r["dirs"], 7);
         assert_eq!(r["dedupedFiles"], 1, "dup.bin equals f0000.bin");
         assert_eq!(r["archiveBytes"], std::fs::metadata(&dst).unwrap().len());
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         assert!(a.header().case_insensitive);
         a.verify().unwrap();
         assert_eq!(names_in(&out), vec!["a.corfs"], "no temporary files left");
@@ -321,7 +321,7 @@ mod tests {
                 TaskKind::Verify,
                 Some(1),
                 sink.clone(),
-                verify(Archive::open(&p).unwrap()),
+                verify(Archive::open_mapped(&p).unwrap()),
             )
             .unwrap();
         let end = rec.until_end(id);
@@ -335,13 +335,13 @@ mod tests {
                 TaskKind::Verify,
                 Some(1),
                 csink,
-                verify(Archive::open(&p).unwrap()),
+                verify(Archive::open_mapped(&p).unwrap()),
             )
             .unwrap();
         assert_eq!(crec.until_end(id).outcome, Outcome::Cancelled);
 
         // One flipped byte in a file's data: the first problem, named by path.
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         let Some(corfs::Stat::File(extent)) = a.stat("d/f07").unwrap() else {
             panic!("file")
         };
@@ -355,7 +355,7 @@ mod tests {
                 TaskKind::Verify,
                 Some(2),
                 sink,
-                verify(Archive::open(&bad).unwrap()),
+                verify(Archive::open_mapped(&bad).unwrap()),
             )
             .unwrap();
         let end = rec.until_end(id);
@@ -424,7 +424,11 @@ mod tests {
                 TaskKind::Extract,
                 Some(1),
                 sink,
-                extract(Archive::open(&p).unwrap(), "t/s1".into(), out.clone()),
+                extract(
+                    Archive::open_mapped(&p).unwrap(),
+                    "t/s1".into(),
+                    out.clone(),
+                ),
             )
             .unwrap();
         let end = rec.until_end(id);
@@ -440,7 +444,11 @@ mod tests {
                 TaskKind::Extract,
                 Some(1),
                 csink,
-                extract(Archive::open(&p).unwrap(), String::new(), out.clone()),
+                extract(
+                    Archive::open_mapped(&p).unwrap(),
+                    String::new(),
+                    out.clone(),
+                ),
             )
             .unwrap();
         let end = crec.until_end(id);
@@ -457,7 +465,11 @@ mod tests {
                 TaskKind::Extract,
                 Some(1),
                 csink,
-                extract(Archive::open(&p).unwrap(), String::new(), out.clone()),
+                extract(
+                    Archive::open_mapped(&p).unwrap(),
+                    String::new(),
+                    out.clone(),
+                ),
             )
             .unwrap();
         let end = crec.until_end(id);
@@ -480,7 +492,7 @@ mod tests {
                 Some(1),
                 sink,
                 search(
-                    Archive::open(&p).unwrap(),
+                    Archive::open_mapped(&p).unwrap(),
                     "z".into(),
                     "TILE_1?5.png".into(),
                 ),

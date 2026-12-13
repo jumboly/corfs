@@ -57,7 +57,7 @@
 - 取り出しでサブツリーの総ファイル数が分からない（進捗が不確定表示になる）。
 - `Error::Remote` が文字列だけで、404・Range 非対応・タイムアウト・接続不可を種類で区別できない（ビューアー段階 3a は文言で分類している）。
 - ネットワークファイルシステム（NFS・SMB 等）上のアーカイブ向けに、ファイルを位置指定で読む `RangeSource`（mmap と違い、通信障害がクラッシュでなくエラーになる）。**実装済み。**
-  - 使い分け: ローカルディスクは mmap（`Archive::open`）、ネットワークファイルシステムは位置指定読み出し。
+  - 使い分け: ローカルディスクは mmap（`Archive::open_mapped`）、ネットワークファイルシステムは位置指定読み出し。
   - どちらで開くかは利用側が明示的に選ぶ。ライブラリは置き場所を自動判定しない（割り当てドライブやマウントはパスから確実に見分けられず、誤判定するとクラッシュしうる側に倒れるため）。
   - 作ったもの: `corfs::remote::FileSource`（feature 不要。Unix は `read_exact_at`、Windows は `seek_read` の繰り返し）を `Archive::open_remote` で使う。
     `Archive` に専用のコンストラクターは足していない（1 行で書けるため）。C ABI `corfs_archive_open_unmapped`、C++ `archive::open_unmapped`、.NET `CorfsArchive.OpenUnmapped`。

@@ -112,7 +112,7 @@ fn entries_in_reads_only_the_subtree_blocks() {
         for &i in &outside {
             smash_block(&p.path, i);
         }
-        let a = Archive::open(&p.path).unwrap();
+        let a = Archive::open_mapped(&p.path).unwrap();
         assert!(a.verify().is_err());
         assert!(
             collect_result(a.entries().unwrap()).is_err(),
@@ -128,7 +128,7 @@ fn entries_in_reads_only_the_subtree_blocks() {
         let p2 = pack(&t, ci, 128);
         drop(p2.archive);
         smash_block(&p2.path, (first_b + last_b) / 2);
-        let a = Archive::open(&p2.path).unwrap();
+        let a = Archive::open_mapped(&p2.path).unwrap();
         assert!(collect_result(a.entries_in("b").unwrap()).is_err());
     }
 }

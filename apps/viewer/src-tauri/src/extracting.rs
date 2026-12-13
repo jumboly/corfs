@@ -268,7 +268,7 @@ mod tests {
     fn archive(dir: &Path, n: usize) -> Archive {
         let f = files(n);
         let refs: Vec<(&str, &[u8])> = f.iter().map(|(p, d)| (p.as_str(), d.as_slice())).collect();
-        Archive::open(&pack(dir, "a.corfs", &refs, false)).unwrap()
+        Archive::open_mapped(&pack(dir, "a.corfs", &refs, false)).unwrap()
     }
 
     /// Stops after `n` files.

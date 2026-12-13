@@ -54,7 +54,7 @@ use corfs::{Archive, WriteOptions};
 
 corfs::pack_dir("data".as_ref(), "dataset.corfs".as_ref(), WriteOptions::default())?;
 
-let fs = Archive::open("dataset.corfs".as_ref())?;       // 共有 mmap。Clone は Arc
+let fs = Archive::open_mapped("dataset.corfs".as_ref())?; // 共有 mmap。Clone は Arc
 let bytes = fs.get("map/osaka/roads.shp")?;                 // Option<Cow<[u8]>>。ローカルはゼロコピー
 let mut f = fs.open_file("map/osaka/roads.shp")?.unwrap(); // std::io::Read + Seek
 for e in fs.read_dir("map/osaka")? { println!("{}", e.name); }
@@ -74,9 +74,11 @@ let set = fs.get_many(&["map/osaka/roads.dbf", "map/osaka/roads.shp", "map/osaka
 ローカルと同じ `Archive` 型で、検索・一覧・読み出しは同じように使える。全体を走査する操作（`entries`・`verify`・取り出し・差分）はローカルだけで、リモートでは `Error::Unsupported` になる。
 静的ファイルとして置くだけでよく、専用サーバーは要らない。`RangeSource` トレイト（メソッド 1 つ）を実装すれば他のストレージも読める。
 
-ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブは、mmap ではなく位置指定読み出しで開く:
-`Archive::open_remote(FileSource::open(path)?, RemoteOptions::default())`（feature 不要）。mmap は通信障害でプロセスが落ちる（SIGBUS 等）が、こちらはエラーになる。
-ローカルディスクは `Archive::open` のほうが速い。どちらで開くかは利用側が選ぶ（ライブラリは置き場所を判定しない）。
+ローカルのファイルは 2 通りの開き方があり、どちらで開くかを名前で選ぶ（ライブラリは置き場所を判定しない）。
+
+- `Archive::open_mapped(path)`: mmap。ローカルディスク向けで、最も速く、`get` はコピーしない。
+- `Archive::open_unmapped(path)`: 位置指定読み出し（feature 不要）。ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブ向け。
+  mmap は通信障害でプロセスが落ちる（SIGBUS 等）が、こちらはエラーになる。読み方はリモートと同じ（ブロックキャッシュ、CRC 検査）。
 
 ## 運用上の前提
 

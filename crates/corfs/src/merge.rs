@@ -36,7 +36,7 @@ pub fn merge(
     for p in inputs {
         let p = p.as_ref();
         source.inputs.push(Input {
-            archive: Archive::open(p)?,
+            archive: Archive::open_mapped(p)?,
             name: p.display().to_string(),
         });
     }

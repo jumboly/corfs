@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn open_unmapped(path: &Path) -> Result<Archive> {
-    Archive::open_remote(FileSource::open(path)?, RemoteOptions::default())
+    Archive::open_unmapped(path)
 }
 
 /// Every listing of `dir` through `list`, both kinds and each kind alone.

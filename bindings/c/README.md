@@ -43,7 +43,7 @@ int main(void) {
     uint64_t off = 0;
     const char *path = "data/readme.txt";
 
-    if (corfs_archive_open("dataset.corfs", strlen("dataset.corfs"), &a) != CORFS_OK) {
+    if (corfs_archive_open_mapped("dataset.corfs", strlen("dataset.corfs"), &a) != CORFS_OK) {
         fprintf(stderr, "%s\n", corfs_last_error());
         return 1;
     }
@@ -80,15 +80,18 @@ int main(void) {
   `*_close` だけは他の使用と重ねない。
 - **一覧**: 反復ハンドル（`corfs_dir_open` → `corfs_dir_next` → `corfs_dir_close`）。内部では 1,024 件ずつ取り出して続きから再開するので、
   巨大なディレクトリでもメモリは一定。`after` で途中から始められる。存在しない（またはファイルである）ディレクトリは `CORFS_NOT_FOUND`。
-- **ローカルのアーカイブは mmap**: 開いている間にファイルを変更・切り詰めしないこと（切り詰めは SIGBUS になりうる）。
-- **ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブ**は `corfs_archive_open_unmapped` で開く。mmap ではなく位置指定読み出しなので、
-  通信障害はプロセスの異常終了ではなく `CORFS_IO_ERROR` になる。読み方は URL と同じ（インデックスブロックは 64 MiB のキャッシュ、`corfs_file_read_at` は 1 回の読み出し、
-  `corfs_file_data` は `CORFS_UNSUPPORTED`）。ローカルディスクでは `corfs_archive_open` のほうが速い。どちらを使うかは呼び出し側が選ぶ。URL 対応なしのビルドでも使える。
+- **ローカルのアーカイブの開き方は 2 つ**で、どちらで開くかを関数の名前で選ぶ（ライブラリは置き場所を判定しない）。
+  - `corfs_archive_open_mapped`: mmap。ローカルディスク向けで最も速く、`corfs_file_data` でゼロコピー参照できる。
+    開いている間にファイルを変更・切り詰めしないこと（切り詰めは SIGBUS になりうる）。
+  - `corfs_archive_open_unmapped`: 位置指定読み出し。ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブ向けで、
+    通信障害はプロセスの異常終了ではなく `CORFS_IO_ERROR` になる。読み方は URL と同じ（インデックスブロックは 64 MiB のキャッシュ、`corfs_file_read_at` は 1 回の読み出し、
+    `corfs_file_data` は `CORFS_UNSUPPORTED`）。URL 対応なしのビルドでも使える。
 
 ## ABI の互換方針
 
 `CORFS_ABI_VERSION`（= `corfs_abi_version()`）は互換でない変更のときだけ上げる: 関数の削除、引数・意味の変更、定数の付け替え、上の規則の緩和。
 関数や定数（エラーコードを含む）の追加では上げない。利用側は読み込み時に `corfs_abi_version() == CORFS_ABI_VERSION` を確かめる。
+版 1 は最初に公開する時点の形であり、それまでの変更（開く関数の改名など）では上げていない。
 
 ## 入れていないもの
 

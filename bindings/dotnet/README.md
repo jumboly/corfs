@@ -17,7 +17,7 @@ P/Invoke で呼ぶ薄い層で、ファイルを `System.IO.Stream` として返
 ```csharp
 using Corfs;
 
-using var archive = CorfsArchive.Open("dataset.corfs");          // URL なら CorfsArchive.OpenUrl("https://...")
+using var archive = CorfsArchive.OpenMapped("dataset.corfs");    // URL なら CorfsArchive.OpenUrl("https://...")
 Console.WriteLine($"{archive.FileCount} files");
 
 using (Stream s = archive.OpenRead("map/osaka/roads.shp"))      // 無ければ FileNotFoundException
@@ -39,7 +39,7 @@ if (archive.GetEntry("map/osaka") is { Kind: CorfsEntryKind.Directory })
 
 ## API
 
-- `CorfsArchive.Open(path)` / `OpenUnmapped(path)` / `OpenUrl(url)`、`FileCount`、`Length`（アーカイブのバイト数）、`IsCaseInsensitive`
+- `CorfsArchive.OpenMapped(path)` / `OpenUnmapped(path)` / `OpenUrl(url)`、`FileCount`、`Length`（アーカイブのバイト数）、`IsCaseInsensitive`
 - `GetEntry(path)` → `CorfsEntry?`、`Exists(path)`、`OpenRead(path)` → `CorfsFileStream`、`ReadAllBytes(path)`
 - `EnumerateEntries(directory = "", kinds = All)`、`EnumerateEntries(directory, kinds, afterKind, afterName)`（続きから）
 - `CorfsFileStream`: 読み取り専用・シーク可能な `Stream`。`ReadAt(position, …)`（位置を使わず、複数スレッドから同時に呼べる）。
@@ -55,7 +55,7 @@ if (archive.GetEntry("map/osaka") is { Kind: CorfsEntryKind.Directory })
 | `GetEntry` / `Exists` | `null` / `false` | 存在の確認が目的の操作で、無いのは正常な答え（`ZipArchive.GetEntry` と同じ） |
 | `OpenRead` / `ReadAllBytes` | `FileNotFoundException`（`FileName` にパス） | 中身を求めた呼び出しで、`File.OpenRead` と同じ。ディレクトリを指したときも同じ |
 | `EnumerateEntries` | `DirectoryNotFoundException`（列挙の開始時） | `Directory.EnumerateFiles` と同じ型。遅延列挙なので呼び出し時ではなく最初の `MoveNext` で出る |
-| `Open`（アーカイブのファイル） | `FileNotFoundException` | `File.Open` と同じ |
+| `OpenMapped` / `OpenUnmapped`（アーカイブのファイル） | `FileNotFoundException` | `File.Open` と同じ |
 
 ### 例外
 
@@ -68,7 +68,7 @@ if (archive.GetEntry("map/osaka") is { Kind: CorfsEntryKind.Directory })
 | `UNSUPPORTED` | `NotSupportedException`（URL 非対応のビルドでの `OpenUrl`、`OpenUrl`・`OpenUnmapped` で開いたアーカイブでの `UseData`） |
 | `IO_ERROR`、`UNSUPPORTED_VERSION`、`REMOTE_ERROR`、`INTERNAL_ERROR`、将来の未知のコード | `CorfsException`（`IOException` の派生。`Error` でコードが分かる） |
 
-破棄後の使用は `ObjectDisposedException`。読み込んだネイティブライブラリの ABI の版（`corfs_abi_version()`）が合わなければ、最初の `Open` / `OpenUrl` で
+破棄後の使用は `ObjectDisposedException`。読み込んだネイティブライブラリの ABI の版（`corfs_abi_version()`）が合わなければ、最初の `OpenMapped` / `OpenUnmapped` / `OpenUrl` で
 `InvalidOperationException`、ライブラリが見つからなければ `DllNotFoundException`。
 
 ## 寿命とスレッド安全性
@@ -95,10 +95,12 @@ int sum = s.UseData(0, static (ReadOnlySpan<byte> data, int _) => Checksum(data)
 コールバックに渡すスパンは `ref struct` で保存できず、呼び出しの間はハンドルの参照カウントを上げているので、別スレッドから `Dispose` されても
 呼び出しが終わるまでは有効。2 GiB 以上のファイルとリモートのアーカイブでは `NotSupportedException`。
 
-### ネットワークファイルシステム上のアーカイブ
+### mmap と位置指定読み出し（ネットワークファイルシステム上のアーカイブ）
 
+ローカルのファイルの開き方は 2 つで、どちらで開くかを名前で選ぶ（ライブラリは置き場所を判定しない）。
+ローカルディスクは `CorfsArchive.OpenMapped(path)`（mmap。最も速く、`UseData` でゼロコピー参照できる）。
 NFS・SMB・EFS などの上のアーカイブは `CorfsArchive.OpenUnmapped(path)` で開く。mmap ではなく位置指定読み出しなので、通信障害はプロセスの異常終了ではなく例外になる。
-読み方は `OpenUrl` と同じ（下記の先読みバッファ、`UseData` 不可）。ローカルディスクでは `Open` のほうが速い。どちらを使うかは呼び出し側が選ぶ。
+読み方は `OpenUrl` と同じ（下記の先読みバッファ、`UseData` 不可）。
 
 ### リモートの読み出しとバッファ
 

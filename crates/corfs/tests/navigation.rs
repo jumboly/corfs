@@ -338,6 +338,6 @@ fn index_bytes_is_the_index_size_without_requests() {
         .unwrap()
         .finish()
         .unwrap();
-    let a = Archive::open(&path).unwrap();
+    let a = Archive::open_mapped(&path).unwrap();
     assert_eq!((a.index_bytes(), s.index_bytes), (8, 8));
 }

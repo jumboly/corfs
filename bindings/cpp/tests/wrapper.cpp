@@ -311,14 +311,14 @@ static void moved_from(corfs::archive a) {
 }
 
 static void errors() {
-    CHECK_THROWS(CORFS_NOT_FOUND, (void)corfs::archive::open("missing.corfs"));
+    CHECK_THROWS(CORFS_NOT_FOUND, (void)corfs::archive::open_mapped("missing.corfs"));
     try {
-        (void)corfs::archive::open("missing.corfs");
+        (void)corfs::archive::open_mapped("missing.corfs");
     } catch (const corfs::error &e) {
         CHECK(std::strstr(e.what(), "missing.corfs") != nullptr);
     }
-    CHECK_THROWS(CORFS_CORRUPT, (void)corfs::archive::open("corrupt.corfs"));
-    CHECK_THROWS(CORFS_INVALID_ARGUMENT, (void)corfs::archive::open("\xff.corfs"));
+    CHECK_THROWS(CORFS_CORRUPT, (void)corfs::archive::open_mapped("corrupt.corfs"));
+    CHECK_THROWS(CORFS_INVALID_ARGUMENT, (void)corfs::archive::open_mapped("\xff.corfs"));
 }
 
 /* The same archive read without a mapping: same answers, no zero-copy access. */
@@ -441,7 +441,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     try {
-        corfs::archive a = corfs::archive::open("test.corfs");
+        corfs::archive a = corfs::archive::open_mapped("test.corfs");
         info_and_stat(a);
         files(a);
         streams(a);
@@ -450,9 +450,9 @@ int main(int argc, char **argv) {
         errors();
         unmapped();
         threads(corfs::archive::open_unmapped("test.corfs"));
-        moved_from(corfs::archive::open("test.corfs"));
+        moved_from(corfs::archive::open_mapped("test.corfs"));
         // A Japanese archive file name (UTF-8 on every OS).
-        corfs::archive ja = corfs::archive::open(JA ".corfs");
+        corfs::archive ja = corfs::archive::open_mapped(JA ".corfs");
         CHECK(ja.info().file_count == BIG + 6);
         remote(argv[1], argv[2]);
     } catch (const std::exception &e) {

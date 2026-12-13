@@ -297,7 +297,7 @@ mod tests {
                 refs.clone()
             };
             let p = write_entries(dir.path(), name, &refs, &["empty", "地図/空"], ci, 128);
-            let a = Archive::open(&p).unwrap();
+            let a = Archive::open_mapped(&p).unwrap();
             assert!(a.block_count() > 3, "several index blocks");
             for (scope, pattern) in [
                 ("", "readme"),
@@ -368,7 +368,7 @@ mod tests {
         let files: Vec<String> = (0..50).map(|i| format!("d/f{i:02}.txt")).collect();
         let refs: Vec<&str> = files.iter().map(String::as_str).collect();
         let p = write_entries(dir.path(), "a.corfs", &refs, &[], false, 128);
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         let go = |_: u64, _: &str| ControlFlow::Continue(());
         let all = Matcher::new("*.txt");
         assert_eq!(

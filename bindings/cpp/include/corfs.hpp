@@ -28,7 +28,7 @@
  *   are used by one thread at a time. Moving or destroying an object must not
  *   overlap with other uses of it.
  *
- * Zero-copy. file::data() points into the archive's mapping (archive::open only)
+ * Zero-copy. file::data() points into the archive's mapping (archive::open_mapped only)
  *   and stays valid while the file object lives and is not moved from (moving the
  *   file moves the right to the bytes; the pointer itself stays valid in the new
  *   owner). data() cannot be called on a temporary file, which rules out the most
@@ -203,7 +203,7 @@ public:
         return s;
     }
 
-    /* Zero-copy view of a file of a memory-mapped archive (archive::open); throws
+    /* Zero-copy view of a file of a memory-mapped archive (archive::open_mapped); throws
      * CORFS_UNSUPPORTED for one opened by URL or unmapped.
      * Not callable on an rvalue: the bytes would outlive their owner. */
     bytes_view data() const & {
@@ -312,11 +312,12 @@ private:
 
 class archive {
 public:
-    /* A local archive (memory-mapped). `path` is UTF-8 on every OS. */
-    [[nodiscard]] static archive open(std::string_view path) {
+    /* A local archive, memory-mapped: fastest on a local disk, file::data() works. On
+     * a network file system use open_unmapped. `path` is UTF-8 on every OS. */
+    [[nodiscard]] static archive open_mapped(std::string_view path) {
         detail::check_abi();
         corfs_archive *h = nullptr;
-        detail::check(corfs_archive_open(path.data(), path.size(), &h));
+        detail::check(corfs_archive_open_mapped(path.data(), path.size(), &h));
         return archive(h);
     }
 

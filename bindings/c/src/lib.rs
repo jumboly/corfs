@@ -13,7 +13,7 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_camel_case_types)]
 
-use corfs::remote::{FileSource, RemoteOptions};
+use corfs::remote::RemoteOptions;
 use corfs::{Archive, File, Kind, Stat};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -261,12 +261,12 @@ pub extern "C" fn corfs_last_error() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn corfs_archive_open(
+pub unsafe extern "C" fn corfs_archive_open_mapped(
     path: *const c_char,
     path_len: usize,
     out: *mut *mut Archive,
 ) -> corfs_status {
-    guard("corfs_archive_open", || {
+    guard("corfs_archive_open_mapped", || {
         required(out, "out")?;
         // SAFETY: `out` is non-NULL and, by the contract, writable.
         unsafe { out.write(std::ptr::null_mut()) };
@@ -275,7 +275,7 @@ pub unsafe extern "C" fn corfs_archive_open(
         if path.is_empty() {
             return Err(invalid("path is empty"));
         }
-        let a = Archive::open(Path::new(path))?;
+        let a = Archive::open_mapped(Path::new(path))?;
         // SAFETY: checked above.
         unsafe { give(out, a) };
         Ok(())
@@ -297,8 +297,7 @@ pub unsafe extern "C" fn corfs_archive_open_unmapped(
         if path.is_empty() {
             return Err(invalid("path is empty"));
         }
-        let source = FileSource::open(Path::new(path))?;
-        let a = Archive::open_remote(source, RemoteOptions::default())?;
+        let a = Archive::open_unmapped(Path::new(path))?;
         // SAFETY: checked above.
         unsafe { give(out, a) };
         Ok(())
@@ -507,7 +506,7 @@ pub unsafe extern "C" fn corfs_file_data(
         let Some(bytes) = f.as_bytes() else {
             return Err(fail(
                 CORFS_UNSUPPORTED,
-                "zero-copy access needs a memory-mapped archive (corfs_archive_open); use corfs_file_read_at",
+                "zero-copy access needs a memory-mapped archive (corfs_archive_open_mapped); use corfs_file_read_at",
             ));
         };
         // SAFETY: both outputs are non-NULL and writable (contract).

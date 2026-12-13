@@ -233,7 +233,7 @@ fn round_trip() {
     assert_eq!(stats.archive_bytes, fs::metadata(&dst).unwrap().len());
     assert!(leftovers(tmp.path()).is_empty());
 
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     assert!(a.block_count() > 100, "{} blocks", a.block_count());
     // `pack_dir` reserved room for the root after the header, the root went there,
     // and file data starts after the reservation, which is zeros up to there.
@@ -334,7 +334,7 @@ fn every_block_boundary_is_found() {
         model.insert(format!("d{}/f{i:04}", i % 7), i.to_le_bytes().to_vec());
     }
     write_model(&dst, opts(1), &model);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     // Plus one block per directory entry d0..d6.
     assert_eq!(a.block_count(), model.len() + 7);
     check_archive(&a, &model);
@@ -350,7 +350,7 @@ fn empty_archive() {
     let stats = pack_dir(&src, &dst, WriteOptions::default()).unwrap();
     assert_eq!((stats.files, stats.dirs), (0, 0));
     assert_eq!(stats.archive_bytes, 64 + 8);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     check_archive(&a, &Model::new());
     assert_eq!(a.block_count(), 0);
     assert!(a.read_dir("").unwrap().is_empty());
@@ -370,7 +370,7 @@ fn archive_of_only_empty_directories() {
     let dst = tmp.path().join("e.corfs");
     let stats = pack_dir(&src, &dst, WriteOptions::default()).unwrap();
     assert_eq!((stats.files, stats.dirs), (0, 4));
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     assert_eq!(a.file_count(), 0);
     let names = |d| {
@@ -394,7 +394,7 @@ fn archive_of_only_empty_directories() {
     let mut w = ArchiveWriter::create(&dst, WriteOptions::default()).unwrap();
     w.add_dir("lonely").unwrap();
     assert_eq!(w.finish().unwrap().dirs, 1);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     assert_eq!(
         read_dir_pairs(&a, ""),
@@ -454,7 +454,7 @@ fn dedup_scopes() {
         assert_eq!(s.deduped_files, expect, "{dedup:?}");
         assert_eq!(s.deduped_bytes, expect * 10_000);
         assert_eq!(s.data_bytes, (5 - expect) * 10_000);
-        let ar = Archive::open(&dst).unwrap();
+        let ar = Archive::open_mapped(&dst).unwrap();
         check_archive(&ar, &model);
         sizes.push(s.archive_bytes);
     }
@@ -487,7 +487,7 @@ fn dedup_of_last_file_truncates() {
         assert_eq!(s.archive_bytes, fs::metadata(&dst).unwrap().len());
         assert!(s.archive_bytes < 101_000);
         let model: Model = [("a".into(), data.clone()), ("b".into(), data.clone())].into();
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         assert_eq!(a.header().root.offset == 64, root_reserve > 0);
         check_archive(&a, &model);
     }
@@ -566,7 +566,7 @@ fn writer_stays_usable_after_rejected_path() {
     w.add("b", &mut &b"3"[..]).unwrap();
     w.finish().unwrap();
     let model: Model = [("a".into(), b"1".to_vec()), ("b".into(), b"3".to_vec())].into();
-    check_archive(&Archive::open(&dst).unwrap(), &model);
+    check_archive(&Archive::open_mapped(&dst).unwrap(), &model);
     assert!(leftovers(tmp.path()).is_empty());
 }
 
@@ -698,7 +698,7 @@ fn corruption_is_detected_without_panics() {
         w.add_dir("b/z").unwrap();
         w.finish().unwrap();
         let good = fs::read(&dst).unwrap();
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         a.verify().unwrap();
         assert!(a.block_count() >= 2);
         let root = a.header().root;
@@ -717,7 +717,7 @@ fn corruption_is_detected_without_panics() {
                 let mut bytes = good.clone();
                 bytes[i] ^= mask;
                 fs::write(&bad, &bytes).unwrap();
-                let detected = match Archive::open(&bad) {
+                let detected = match Archive::open_mapped(&bad) {
                     Err(_) => true,
                     Ok(a) => {
                         poke(&a);
@@ -733,12 +733,12 @@ fn corruption_is_detected_without_panics() {
         }
         for len in 0..good.len() {
             fs::write(&bad, &good[..len]).unwrap();
-            assert!(Archive::open(&bad).is_err(), "truncated to {len}");
+            assert!(Archive::open_mapped(&bad).is_err(), "truncated to {len}");
         }
         let mut longer = good.clone();
         longer.push(0);
         fs::write(&bad, &longer).unwrap();
-        assert!(Archive::open(&bad).is_err());
+        assert!(Archive::open_mapped(&bad).is_err());
     }
 }
 
@@ -754,7 +754,7 @@ fn concurrent_reads() {
         );
     }
     write_model(&dst, opts(1024), &model);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     let keys: Vec<&String> = model.keys().collect();
     std::thread::scope(|s| {
         for t in 0..8u64 {
@@ -781,7 +781,7 @@ fn extract_refuses_non_empty_or_file_target() {
     let mut w = ArchiveWriter::create(&dst, WriteOptions::default()).unwrap();
     w.add("a", &mut &b"x"[..]).unwrap();
     w.finish().unwrap();
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     let out = tmp.path().join("out");
     fs::create_dir(&out).unwrap();
     fs::write(out.join("stray"), b"").unwrap();
@@ -799,7 +799,7 @@ fn open_rejects_foreign_files() {
     let p = tmp.path().join("x");
     for data in [vec![], vec![0u8; 64], rand_bytes(9, 1000)] {
         fs::write(&p, data).unwrap();
-        assert!(Archive::open(&p).is_err());
+        assert!(Archive::open_mapped(&p).is_err());
     }
-    assert!(Archive::open(&tmp.path().join("missing")).is_err());
+    assert!(Archive::open_mapped(&tmp.path().join("missing")).is_err());
 }

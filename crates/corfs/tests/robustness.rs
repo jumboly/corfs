@@ -236,7 +236,7 @@ fn future_version_is_rejected_as_unsupported() {
     let crc = crc32c(&bytes[..60]);
     bytes[60..64].copy_from_slice(&crc.to_le_bytes());
     fs::write(&path, &bytes).unwrap();
-    match Archive::open(&path) {
+    match Archive::open_mapped(&path) {
         Err(Error::Format(FormatError::UnsupportedVersion(2))) => {}
         Err(e) => panic!("wrong error: {e:?}"),
         Ok(_) => panic!("version 2 accepted"),
@@ -267,7 +267,7 @@ fn foreign_files_are_rejected_cleanly() {
     let path = tmp.path().join("f");
     for (name, bytes, want) in foreign_files() {
         fs::write(&path, &bytes).unwrap();
-        match Archive::open(&path) {
+        match Archive::open_mapped(&path) {
             Err(Error::Format(e)) => assert_eq!(e, want, "{name}"),
             Err(e) => panic!("{name}: wrong error {e:?}"),
             Ok(_) => panic!("{name}: accepted"),
@@ -305,7 +305,7 @@ fn extract_case_collision_fails_without_overwriting() {
         ]
         .into();
         write_model(&dst, WriteOptions::default(), &model);
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         a.verify().unwrap(); // valid per spec: paths are case-sensitive
         let out = tmp.path().join(format!("out-{}", first.replace('/', "_")));
         let err = extract(&a, &out).expect_err("case collision must fail");
@@ -427,7 +427,7 @@ fn hostile_index_paths_never_escape_out_dir() {
         let path = tmp.path().join("h.corfs");
         let blocks: Vec<&[Raw]> = blocks.iter().map(Vec::as_slice).collect();
         fs::write(&path, raw_archive(&blocks)).unwrap();
-        let a = Archive::open(&path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
+        let a = Archive::open_mapped(&path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
         let err = a.verify().expect_err(name);
         assert!(matches!(err, Error::Corrupt { .. }), "{name}: {err:?}");
         assert!(err.to_string().contains(why), "{name}: {err}");
@@ -497,7 +497,7 @@ fn hostile_subtree_paths_never_escape_out_dir() {
         fs::create_dir(&sandbox).unwrap();
         let path = tmp.path().join("h.corfs");
         fs::write(&path, raw_archive(&[&block])).unwrap();
-        let a = Archive::open(&path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
+        let a = Archive::open_mapped(&path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
         assert!(a.verify().is_err(), "{name}");
         let mut n = 0;
         if let Ok(mut e) = a.entries_in("a") {
@@ -545,7 +545,7 @@ fn extract_and_symlinked_output_paths() {
         WriteOptions::default(),
         &[("d/f".to_owned(), b"data".to_vec())].into(),
     );
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
 
     // Output directory that is itself a symlink to an empty directory: refused, untouched.
     let real = tmp.path().join("real");
@@ -688,7 +688,7 @@ fn source_changing_while_packed_stays_self_consistent() {
     w.finish().unwrap();
     assert_eq!(got["grow"].len(), 150_000);
     assert_eq!(got["shrink"].len(), 10_000);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     for (p, d) in &got {
         // Recorded length and CRC are those of the bytes actually read.
@@ -744,7 +744,7 @@ fn interrupted_and_short_reads_are_handled() {
     }
     let stats = w.finish().unwrap();
     assert_eq!(stats.deduped_files, 1);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     for (p, d) in &model {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
@@ -864,7 +864,7 @@ fn racing_writers_never_clobber() {
             matches!(loser, Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists),
             "{loser:?}"
         );
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         a.verify().unwrap();
         let mut e = a.entries().unwrap();
         let mut got = Model::new();
@@ -926,7 +926,7 @@ fn over_4gib_file_uses_64_bit_offsets() {
     let t_write = t0.elapsed();
     assert_eq!(stats.data_bytes, BIG + 17);
 
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     assert_eq!(
         a.get("b/small").unwrap().as_deref(),
         Some(&b"after the big one"[..])
@@ -996,7 +996,7 @@ fn path_of_4095_bytes_end_to_end_and_4096_rejected() {
     ));
     w.finish().unwrap();
 
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     assert_eq!(a.get(&long).unwrap().as_deref(), Some(&b"long"[..]));
     assert_eq!(a.get(&too_long).unwrap(), None);
@@ -1068,7 +1068,7 @@ fn directories_on_exact_block_boundaries() {
             } else {
                 assert_eq!(keys.len(), model.len() + 3);
             }
-            let a = Archive::open(&dst).unwrap();
+            let a = Archive::open_mapped(&dst).unwrap();
             a.verify().unwrap();
             for d in model_dirs(&model) {
                 assert_eq!(read_dir_pairs(&a, &d), model_dir(&model, &d), "n={n} {d:?}");
@@ -1127,7 +1127,7 @@ fn largest_block_size_is_readable_and_one_more_is_rejected() {
         blocks[0].length
     );
     drop(bytes);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     for i in [0, 1, 4000, n - 1] {
         assert_eq!(
@@ -1159,7 +1159,7 @@ fn mixed_concurrent_reads_match_model() {
     let dst = tmp.path().join("x.corfs");
     let model = concurrency_model();
     write_model(&dst, opts(512), &model);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     let keys: Vec<&String> = model.keys().collect();
     let dirs: Vec<(String, Vec<(String, KindLen)>)> = model_dirs(&model)
         .into_iter()
@@ -1221,7 +1221,7 @@ fn clones_dropped_across_threads_and_files_outlive_archive() {
     let dst = tmp.path().join("x.corfs");
     let model = Arc::new(concurrency_model());
     write_model(&dst, opts(512), &model);
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     let handles: Vec<_> = (0..8u64)
         .map(|t| {
             // Each clone is made here and dropped on its worker thread mid-way.

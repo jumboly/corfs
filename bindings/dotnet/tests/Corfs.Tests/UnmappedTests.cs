@@ -15,7 +15,7 @@ namespace Corfs.Tests
         public void OpenListAndRead()
         {
             using var a = CorfsArchive.OpenUnmapped(TestArchives.Main);
-            using var m = CorfsArchive.Open(TestArchives.Main);
+            using var m = CorfsArchive.OpenMapped(TestArchives.Main);
             Assert.Equal(m.FileCount, a.FileCount);
             Assert.Equal(new FileInfo(TestArchives.Main).Length, a.Length);
             Assert.Equal(1000, a.GetEntry("dir/sub/c.txt")!.Length);

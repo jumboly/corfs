@@ -612,7 +612,7 @@ mod tests {
         let stats = w.finish().unwrap();
         assert_eq!(stats.deduped_files, 1);
         assert_eq!(stats.data_bytes, 20);
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         a.verify().unwrap();
         assert_eq!(a.get("a").unwrap().as_deref(), Some(&b"same-len-1"[..]));
         assert_eq!(a.get("b").unwrap().as_deref(), Some(&b"same-len-2"[..]));

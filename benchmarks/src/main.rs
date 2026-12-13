@@ -165,7 +165,7 @@ fn open_bench(kind: &str, path: &Path) {
     let t = Instant::now();
     match kind {
         "corfs" => {
-            let a = Archive::open(path).unwrap();
+            let a = Archive::open_mapped(path).unwrap();
             let d = t.elapsed();
             println!(
                 "open corfs first: time_us={:.1} maxrss_delta_KB={} files={}",
@@ -176,7 +176,7 @@ fn open_bench(kind: &str, path: &Path) {
             let mut v: Vec<f64> = (0..50)
                 .map(|_| {
                     let t = Instant::now();
-                    std::hint::black_box(Archive::open(path).unwrap());
+                    std::hint::black_box(Archive::open_mapped(path).unwrap());
                     t.elapsed().as_secs_f64() * 1e6
                 })
                 .collect();
@@ -230,7 +230,7 @@ fn open_bench(kind: &str, path: &Path) {
 fn read_bench(tree: &Path, corfs_path: &Path, zip_path: &Path, reads: usize, only: &str) {
     // Paths come from the CORFS index only (no file data is touched), so every method
     // reads the same random sequence.
-    let a = Archive::open(corfs_path).unwrap();
+    let a = Archive::open_mapped(corfs_path).unwrap();
     let mut paths = Vec::new();
     let mut e = a.entries().unwrap();
     while let Some(entry) = e.next().unwrap() {
@@ -642,7 +642,7 @@ fn swap_case(p: &str) -> String {
 /// `verify` twice in one process: the first pass also pulls the archive into the page
 /// cache, the second is the warm number.
 fn verify_bench(path: &Path) {
-    let a = Archive::open(path).unwrap();
+    let a = Archive::open_mapped(path).unwrap();
     for round in 1..=2 {
         let f0 = faults();
         let t = Instant::now();
@@ -654,7 +654,7 @@ fn verify_bench(path: &Path) {
 }
 
 fn extract_bench(path: &Path, out: &Path) {
-    let a = Archive::open(path).unwrap();
+    let a = Archive::open_mapped(path).unwrap();
     let t = Instant::now();
     let n = corfs::extract(&a, out).unwrap();
     println!(
@@ -813,7 +813,7 @@ fn b_build(n: u64, dst: &Path) {
 fn b_query(path: &Path, lookups: usize) {
     let before = maxrss();
     let t = Instant::now();
-    let a = Archive::open(path).unwrap();
+    let a = Archive::open_mapped(path).unwrap();
     println!(
         "b-open first: time_us={:.1} maxrss_delta_KB={}",
         t.elapsed().as_secs_f64() * 1e6,
@@ -822,7 +822,7 @@ fn b_query(path: &Path, lookups: usize) {
     let mut v: Vec<f64> = (0..20)
         .map(|_| {
             let t = Instant::now();
-            std::hint::black_box(Archive::open(path).unwrap());
+            std::hint::black_box(Archive::open_mapped(path).unwrap());
             t.elapsed().as_secs_f64() * 1e6
         })
         .collect();
@@ -1102,7 +1102,7 @@ fn b_remote(path: &Path, ops: &[&str]) {
 /// before the entry-key revision; both are now one `Table::seek` per table).
 fn lookup_anatomy(path: &Path, reads: usize) {
     use corfs_core::{Kind, Table, find_block, find_in_block, query_key};
-    let a = Archive::open(path).unwrap();
+    let a = Archive::open_mapped(path).unwrap();
     let mut paths = Vec::new();
     let mut it = a.entries().unwrap();
     while let Some(entry) = it.next().unwrap() {

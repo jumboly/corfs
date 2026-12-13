@@ -1,6 +1,6 @@
 use crate::index::{self, Index, enter_spelled};
 use crate::progress::{CHUNK, Progress, Reporter};
-use crate::remote::{RangeSource, Remote, RemoteOptions};
+use crate::remote::{FileSource, RangeSource, Remote, RemoteOptions};
 use crate::tree::{Closed, DirTracker, join, stem};
 use crate::{DirEntry, Error, Result, Stat, io_at};
 use corfs_core::{
@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// An open archive: a local file read through one shared read-only memory mapping
-/// ([`open`](Self::open)), or an object read through byte-range requests
+/// ([`open_mapped`](Self::open_mapped)), or an object read through byte-range requests
 /// ([`open_remote`](Self::open_remote)).
 ///
 /// `Clone` is cheap (an `Arc`), and the value is `Send + Sync`, so threads can share it.
@@ -34,11 +34,11 @@ use std::sync::Arc;
 /// [`get`](Self::get) checks file data too: bytes cross a network and possibly
 /// caches, so corruption is more likely than on a local disk.
 ///
-/// **Archives on network file systems** (NFS, SMB, ...): open them through
-/// [`remote::FileSource`](crate::remote::FileSource) with
-/// [`open_remote`](Self::open_remote), not with [`open`](Self::open). A mapping that
-/// cannot be read there kills the process; positioned reads return an error. The
-/// caller chooses; nothing is guessed from the path.
+/// **Mapped or unmapped:** a local file is opened either way, and the name says which.
+/// [`open_mapped`](Self::open_mapped) is for local disks (fastest, zero-copy).
+/// [`open_unmapped`](Self::open_unmapped) is for network file systems (NFS, SMB, ...):
+/// a mapping that cannot be read there kills the process, positioned reads return an
+/// error. The caller chooses; nothing is guessed from the path.
 #[derive(Clone)]
 pub struct Archive {
     backend: Backend,
@@ -68,12 +68,24 @@ macro_rules! with_index {
 }
 
 impl Archive {
-    /// Opens a local archive. Checks the header, the real file length and the root
-    /// table's CRC; nothing that grows with the file count.
-    pub fn open(path: &Path) -> Result<Archive> {
+    /// Opens a local archive through one shared read-only memory mapping. Checks the
+    /// header, the real file length and the root table's CRC; nothing that grows with
+    /// the file count. The fastest way to read an archive on a local disk; on a
+    /// network file system use [`open_unmapped`](Self::open_unmapped) instead.
+    pub fn open_mapped(path: &Path) -> Result<Archive> {
         Ok(Archive {
             backend: Backend::Local(Arc::new(Local::open(path)?)),
         })
+    }
+
+    /// Opens a local archive with positioned reads instead of a memory mapping, for
+    /// archives on network file systems (NFS, SMB, EFS, ...): there a failed read of a
+    /// mapping kills the process, while a positioned read returns an error. Read like
+    /// a remote archive (see [`remote::FileSource`](crate::remote::FileSource)), with
+    /// [`RemoteOptions::default`]. The caller chooses between this and
+    /// [`open_mapped`](Self::open_mapped); nothing is guessed from the path.
+    pub fn open_unmapped(path: &Path) -> Result<Archive> {
+        Self::open_remote(FileSource::open(path)?, RemoteOptions::default())
     }
 
     /// Opens an archive through `source`: one request for the start of the object
@@ -86,7 +98,7 @@ impl Archive {
         })
     }
 
-    /// Whether this archive was opened by [`open`](Self::open) (memory-mapped), so
+    /// Whether this archive was opened by [`open_mapped`](Self::open_mapped) (memory-mapped), so
     /// that the operations that need a local archive are available.
     pub fn is_local(&self) -> bool {
         matches!(self.backend, Backend::Local(_))

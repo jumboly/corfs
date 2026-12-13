@@ -159,7 +159,7 @@ impl Registry {
                 path.display().to_string(),
             ));
         }
-        let archive = Archive::open(path)?;
+        let archive = Archive::open_mapped(path)?;
         let shown = path.display().to_string();
         let info = info(
             &archive,

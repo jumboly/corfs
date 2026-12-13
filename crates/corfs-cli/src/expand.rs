@@ -399,7 +399,7 @@ impl Expand {
                 Node::ZipDir(Rc::new(z), String::new())
             }
             Kind::Corfs => {
-                let archive = Archive::open(&path).map_err(|e| at(&label, e))?;
+                let archive = Archive::open_mapped(&path).map_err(|e| at(&label, e))?;
                 let c = Corfs {
                     label,
                     depth: c.depth,

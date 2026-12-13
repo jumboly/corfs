@@ -24,7 +24,12 @@ fuzz_target!(|data: &[u8]| {
     let Ok(ar) = Archive::open_remote(MemSource(bytes), opts) else {
         return;
     };
-    let _ = (ar.header(), ar.file_count(), ar.block_count(), ar.index_bytes());
+    let _ = (
+        ar.header(),
+        ar.file_count(),
+        ar.block_count(),
+        ar.index_bytes(),
+    );
     let path = input_path(data);
     crawl(&ar, &[&path]);
     let _ = ar.get_many(&[&path, "a", "dir/sub/file.txt", &path]);

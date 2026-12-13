@@ -159,7 +159,7 @@ namespace Corfs
         }
 
         /// <summary>
-        /// Calls <paramref name="func"/> with the whole file's bytes in place, without copying (an archive opened by <see cref="CorfsArchive.Open"/> only).
+        /// Calls <paramref name="func"/> with the whole file's bytes in place, without copying (an archive opened by <see cref="CorfsArchive.OpenMapped"/> only).
         /// </summary>
         /// <remarks>
         /// The bytes live in the archive's memory mapping, which stays valid only while the native file handle is

@@ -174,7 +174,7 @@ pub fn pack(t: &Tree, case_insensitive: bool, block_size: usize) -> Packed {
         ..Default::default()
     };
     let stats = pack_dir(&src, &path, opts).unwrap();
-    let archive = Archive::open(&path).unwrap();
+    let archive = Archive::open_mapped(&path).unwrap();
     archive.verify().unwrap();
     Packed {
         tmp,

@@ -48,10 +48,15 @@
  * Panics. An internal error of the library never unwinds into the caller: the call
  *   returns CORFS_INTERNAL_ERROR. The handles passed to it can still be closed.
  *
- * Archives opened by corfs_archive_open are memory-mapped. The archive file must not
- *   be modified or truncated while it is open (including by other processes);
- *   truncation can kill the process with SIGBUS. Replace an archive by writing a new
- *   file and switching. On network file systems use corfs_archive_open_unmapped.
+ * Mapped or unmapped. A local archive is opened in one of two ways, and the name of
+ *   the function says which; the library never guesses from the path.
+ *   corfs_archive_open_mapped memory-maps the file: fastest, and corfs_file_data gives
+ *   zero-copy access. Use it on local disks. The archive file must not be modified or
+ *   truncated while it is open (including by other processes); truncation can kill
+ *   the process with SIGBUS. Replace an archive by writing a new file and switching.
+ *   corfs_archive_open_unmapped reads with positioned reads (pread). Use it on network
+ *   file systems (NFS, SMB, EFS, ...), where a failed read of a mapping kills the
+ *   process but a positioned read returns an error.
  *
  * Linking. Only functions are exported (no data), so the same header serves the
  *   shared library and the static one, and no __declspec(dllimport) is needed. The
@@ -60,7 +65,8 @@
  * ABI VERSION. CORFS_ABI_VERSION changes only on an incompatible change: a function
  *   removed or its signature or meaning changed, a constant renumbered, a rule above
  *   weakened. Adding functions or constants does not change it. Check at load time
- *   that corfs_abi_version() == CORFS_ABI_VERSION.
+ *   that corfs_abi_version() == CORFS_ABI_VERSION. Version 1 is the ABI as first
+ *   published; changes made before that publication did not raise it.
  */
 #ifndef CORFS_H
 #define CORFS_H
@@ -117,16 +123,17 @@ const char *corfs_last_error(void);
 
 /* ---- Archives ---------------------------------------------------------------- */
 
-/* Opens a local archive (memory-mapped). Checks the header, the file length and the
- * root table; nothing that grows with the number of files. A missing file gives
- * CORFS_NOT_FOUND (with a message). */
-corfs_status corfs_archive_open(const char *path, size_t path_len, corfs_archive **out);
+/* Opens a local archive by memory-mapping it (see "Mapped or unmapped" above). Checks
+ * the header, the file length and the root table; nothing that grows with the number
+ * of files. A missing file gives CORFS_NOT_FOUND (with a message). */
+corfs_status corfs_archive_open_mapped(const char *path, size_t path_len,
+                                       corfs_archive **out);
 
-/* Opens a local-path archive with positioned reads (pread) instead of a memory
- * mapping. Use it for archives on network file systems (NFS, SMB, EFS, ...): there a
- * failed read of a mapping kills the process (SIGBUS, or an access violation on
- * Windows), while a positioned read fails with CORFS_IO_ERROR. On a local disk prefer
- * corfs_archive_open, which is faster; the library does not choose for you.
+/* Opens a local archive with positioned reads (pread) instead of a memory mapping
+ * (see "Mapped or unmapped" above). Use it for archives on network file systems (NFS,
+ * SMB, EFS, ...): there a failed read of a mapping kills the process (SIGBUS, or an
+ * access violation on Windows), while a positioned read fails with CORFS_IO_ERROR. On
+ * a local disk prefer corfs_archive_open_mapped, which is faster.
  * The archive is read like a remote one: one read (sometimes two) at open; each
  * lookup reads at most one index block (kept in a 64 MiB cache, CRC-checked on every
  * read); each corfs_file_read_at is one read, and partial reads are not checked
@@ -174,8 +181,8 @@ corfs_status corfs_file_size(const corfs_file *file, uint64_t *size);
 corfs_status corfs_file_read_at(const corfs_file *file, uint64_t offset, void *buf,
                                 size_t buf_len, size_t *n_read);
 
-/* Zero-copy access to a file of a memory-mapped archive (corfs_archive_open): *data
- * points into the archive's mapping and stays valid until `file` is closed (closing
+/* Zero-copy access to a file of a memory-mapped archive (corfs_archive_open_mapped):
+ * *data points into the archive's mapping and stays valid until `file` is closed (closing
  * the archive handle does not end it). When *len is 0, *data must not be
  * dereferenced. CORFS_UNSUPPORTED for a file of an archive opened by URL or unmapped. */
 corfs_status corfs_file_data(const corfs_file *file, const uint8_t **data, size_t *len);

@@ -150,7 +150,7 @@ fn any_case_finds_the_entry_and_listings_keep_spellings() {
     let tmp = tempfile::tempdir().unwrap();
     let dst = tmp.path().join("ci.corfs");
     write(&dst, ci(64), &sample());
-    let local = Archive::open(&dst).unwrap();
+    let local = Archive::open_mapped(&dst).unwrap();
     local.verify().unwrap();
     assert!(local.header().case_insensitive);
     let bytes = fs::read(&dst).unwrap();
@@ -283,7 +283,7 @@ fn extract_restores_spellings() {
     fs::create_dir_all(src.join("Empty/NESTED")).unwrap();
     let dst = tmp.path().join("x.corfs");
     pack_dir(&src, &dst, ci(64)).unwrap();
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     let out = tmp.path().join("out");
     extract(&a, &out).unwrap();
@@ -329,7 +329,7 @@ fn block_first_keys_are_found_in_any_case() {
     for bs in [1, 40, 64, 100, 4096] {
         let dst = tmp.path().join(format!("{bs}.corfs"));
         write(&dst, ci(bs), &items);
-        let local = Archive::open(&dst).unwrap();
+        let local = Archive::open_mapped(&dst).unwrap();
         local.verify().unwrap();
         let src = Mem::new(fs::read(&dst).unwrap());
         let mut paths = Vec::new();
@@ -404,7 +404,7 @@ fn writer_order_and_pack_dir_agree() {
     let packed = tmp.path().join("p.corfs");
     pack_dir(&src, &packed, ci(64)).unwrap();
     // `pack_dir` reserves room for the root (data starts after it); match it by hand.
-    let a = Archive::open(&packed).unwrap();
+    let a = Archive::open_mapped(&packed).unwrap();
     assert_eq!(a.header().root.offset, 64, "front root");
     let mut e = a.entries().unwrap();
     let mut data_start = u64::MAX;
@@ -478,7 +478,7 @@ fn key_length_limit() {
     ok.add(&format!("b{}", "b".repeat(4093)), &mut &b"y"[..])
         .unwrap();
     ok.finish().unwrap();
-    let a = Archive::open(&tmp.path().join("k.corfs")).unwrap();
+    let a = Archive::open_mapped(&tmp.path().join("k.corfs")).unwrap();
     a.verify().unwrap();
     assert_eq!(
         a.get(&name4096.to_ascii_uppercase()).unwrap().as_deref(),
@@ -519,7 +519,7 @@ fn unflagged_archives_stay_case_sensitive() {
             file("Map/ROADS.SHP", "shp"),
         ],
     );
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
     assert!(!a.header().case_insensitive);
     assert_eq!(a.get("README").unwrap().as_deref(), Some(&b"x"[..]));
@@ -545,7 +545,7 @@ fn empty_archives_in_both_modes() {
             ..Default::default()
         };
         ArchiveWriter::create(&dst, opts).unwrap().finish().unwrap();
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         a.verify().unwrap();
         let r = Archive::open_remote(Mem::new(fs::read(&dst).unwrap()), RemoteOptions::default())
             .unwrap();
@@ -663,7 +663,7 @@ fn verify_catches_each_invariant() {
     let path = tmp.path().join("h.corfs");
     let check = |keys: &[&[u8]], flag: bool, why: &str| {
         fs::write(&path, raw(keys, flag)).unwrap();
-        let a = Archive::open(&path).unwrap();
+        let a = Archive::open_mapped(&path).unwrap();
         let err = a.verify().expect_err(why).to_string();
         assert!(err.contains(why), "{keys:?}: {err}");
         // Every read API copes without panicking or escaping.
@@ -682,7 +682,7 @@ fn verify_catches_each_invariant() {
         raw(&[b"\0a\xfeA", b"map/\0b.txt\xfe", b"\xffmap\xfeMap"], true),
     )
     .unwrap();
-    Archive::open(&path).unwrap().verify().unwrap();
+    Archive::open_mapped(&path).unwrap().verify().unwrap();
 
     check(&[b"\0a\xfeA", b"\0a\xfea"], true, "spelling after 0xFE");
     check(&[b"\0a\xfe", b"\0a\xfeA"], true, "same path ignoring case");
@@ -714,12 +714,12 @@ fn unknown_flag_bits_are_rejected() {
     let crc = crc32c(&bytes[..60]);
     bytes[60..64].copy_from_slice(&crc.to_le_bytes());
     fs::write(&path, &bytes).unwrap();
-    match Archive::open(&path) {
+    match Archive::open_mapped(&path) {
         Err(Error::Format(FormatError::UnsupportedFlags(2))) => {}
         Err(e) => panic!("wrong error: {e:?}"),
         Ok(_) => panic!("unknown flag accepted"),
     }
-    let msg = Archive::open(&path).err().unwrap().to_string();
+    let msg = Archive::open_mapped(&path).err().unwrap().to_string();
     assert!(msg.contains("flags"), "{msg}");
     assert!(Archive::open_remote(Mem::new(bytes), RemoteOptions::default()).is_err());
 }

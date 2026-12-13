@@ -19,7 +19,10 @@ fn temp() -> &'static PathBuf {
 
 /// `(path, extent or None for a directory)` of every entry, or `None` on an error;
 /// bounded by `limit` entries.
-fn collect(mut e: corfs::Entries<'_>, limit: usize) -> Option<Vec<(String, Option<corfs::Extent>)>> {
+fn collect(
+    mut e: corfs::Entries<'_>,
+    limit: usize,
+) -> Option<Vec<(String, Option<corfs::Extent>)>> {
     let mut out = Vec::new();
     loop {
         match e.next() {
@@ -41,21 +44,35 @@ fuzz_target!(|data: &[u8]| {
         fix_crcs(&mut bytes, mode & 2 != 0);
     }
     std::fs::write(temp(), &bytes).unwrap();
-    let Ok(ar) = Archive::open(temp()) else {
+    let Ok(ar) = Archive::open_mapped(temp()) else {
         return;
     };
     let _ = ar.index_bytes();
     let verified = ar.verify().is_ok();
     let path = input_path(data);
     let all = ar.entries().ok().and_then(|e| collect(e, bytes.len()));
-    assert!(all.is_some() || !verified, "entries() fails on a verified archive");
+    assert!(
+        all.is_some() || !verified,
+        "entries() fails on a verified archive"
+    );
     let ci = ar.header().case_insensitive;
-    let fold = |s: &str| if ci { s.to_ascii_lowercase() } else { s.to_owned() };
+    let fold = |s: &str| {
+        if ci {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_owned()
+        }
+    };
 
     // Subtrees: of the input-derived path, and of the first directories seen.
     let mut subtrees = vec![path.clone(), "a".into(), String::new()];
     if let Some(all) = &all {
-        subtrees.extend(all.iter().filter(|(_, e)| e.is_none()).take(8).map(|(p, _)| p.clone()));
+        subtrees.extend(
+            all.iter()
+                .filter(|(_, e)| e.is_none())
+                .take(8)
+                .map(|(p, _)| p.clone()),
+        );
     }
     for dir in &subtrees {
         let Ok(e) = ar.entries_in(dir) else {
@@ -79,8 +96,15 @@ fuzz_target!(|data: &[u8]| {
     if let (true, Some(all)) = (verified, &all) {
         for (p, extent) in all.iter().take(64) {
             // Every entry is found again by its path, with its stored path and extent.
-            let asked = if ci { p.to_ascii_uppercase() } else { p.clone() };
-            let stored = ar.stored_path(&asked).unwrap().unwrap_or_else(|| panic!("{p}"));
+            let asked = if ci {
+                p.to_ascii_uppercase()
+            } else {
+                p.clone()
+            };
+            let stored = ar
+                .stored_path(&asked)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{p}"));
             assert_eq!(&stored, p);
             match (ar.stat(&asked).unwrap(), extent) {
                 (Some(Stat::File(e)), Some(want)) => {
@@ -93,7 +117,12 @@ fuzz_target!(|data: &[u8]| {
         }
         // Paging: resuming after each entry of a listing yields the rest of it, for
         // every kind.
-        for (dir, _) in all.iter().filter(|(_, e)| e.is_none()).take(4).chain([(String::new(), None)].iter()) {
+        for (dir, _) in all
+            .iter()
+            .filter(|(_, e)| e.is_none())
+            .take(4)
+            .chain([(String::new(), None)].iter())
+        {
             let Ok(list) = ar.read_dir(dir) else {
                 panic!("read_dir({dir:?}) fails on a verified archive");
             };
@@ -101,7 +130,11 @@ fuzz_target!(|data: &[u8]| {
                 let rest = &list[i + 1..];
                 let got = by_kind(&ar, dir, None, Some((&e.name, e.stat.kind())));
                 assert_eq!(got.as_deref(), Some(rest), "{dir} after {}", e.name);
-                let dirs: Vec<_> = rest.iter().filter(|x| x.stat == Stat::Dir).cloned().collect();
+                let dirs: Vec<_> = rest
+                    .iter()
+                    .filter(|x| x.stat == Stat::Dir)
+                    .cloned()
+                    .collect();
                 let got = by_kind(&ar, dir, Some(Kind::Dir), Some((&e.name, e.stat.kind())));
                 assert_eq!(got, Some(dirs), "{dir} dirs after {}", e.name);
             }

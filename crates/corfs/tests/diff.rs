@@ -192,7 +192,10 @@ fn check(ci: bool, block_size: usize, old: &Tree, new: &Tree) -> Vec<String> {
     let (pa, pb) = (tmp.path().join("old.corfs"), tmp.path().join("new.corfs"));
     write(&pa, opts(ci, block_size), old);
     write(&pb, opts(ci, block_size), new);
-    let (a, b) = (Archive::open(&pa).unwrap(), Archive::open(&pb).unwrap());
+    let (a, b) = (
+        Archive::open_mapped(&pa).unwrap(),
+        Archive::open_mapped(&pb).unwrap(),
+    );
     rebuilt_keys_are_stored_keys(&pa, &a);
     rebuilt_keys_are_stored_keys(&pb, &b);
     let at = format!("ci={ci} block_size={block_size}");
@@ -255,12 +258,12 @@ fn identical_archives_have_no_changes() {
                 ..WriteOptions::default()
             };
             pack_dir(&src, &p, o).unwrap();
-            archives.push(Archive::open(&p).unwrap());
+            archives.push(Archive::open_mapped(&p).unwrap());
         }
         // Packed twice the same way, then across block sizes and dedup settings.
         let again = tmp.path().join(format!("{ci}-again.corfs"));
         pack_dir(&src, &again, opts(ci, 64 << 10)).unwrap();
-        archives.push(Archive::open(&again).unwrap());
+        archives.push(Archive::open_mapped(&again).unwrap());
         for a in &archives {
             for b in &archives {
                 assert_eq!(changes(a, b, false), Vec::<String>::new());
@@ -596,7 +599,10 @@ fn exact_mode_catches_a_crc_collision() {
         w.add("g", &mut &b"same"[..]).unwrap();
         w.finish().unwrap();
     }
-    let (a, b) = (Archive::open(&pa).unwrap(), Archive::open(&pb).unwrap());
+    let (a, b) = (
+        Archive::open_mapped(&pa).unwrap(),
+        Archive::open_mapped(&pb).unwrap(),
+    );
     a.verify().unwrap();
     b.verify().unwrap();
     assert_eq!(changes(&a, &b, false), Vec::<String>::new());
@@ -610,7 +616,10 @@ fn different_case_modes_are_an_error() {
     let (pa, pb) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
     write(&pa, opts(false, 64), &t);
     write(&pb, opts(true, 64), &t);
-    let (a, b) = (Archive::open(&pa).unwrap(), Archive::open(&pb).unwrap());
+    let (a, b) = (
+        Archive::open_mapped(&pa).unwrap(),
+        Archive::open_mapped(&pb).unwrap(),
+    );
     let err = diff(&a, &b, false, |_| ControlFlow::<()>::Continue(())).unwrap_err();
     assert!(
         matches!(&err, Error::InvalidInput(m) if m.contains("--ignore-case")),
@@ -627,7 +636,10 @@ fn break_stops_early() {
     let (pa, pb) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
     write(&pa, opts(false, 1), &old);
     write(&pb, opts(false, 1), &new);
-    let (a, b) = (Archive::open(&pa).unwrap(), Archive::open(&pb).unwrap());
+    let (a, b) = (
+        Archive::open_mapped(&pa).unwrap(),
+        Archive::open_mapped(&pb).unwrap(),
+    );
     let mut seen = Vec::new();
     let flow = diff(&a, &b, false, |c| {
         seen.push(line(c));
@@ -659,7 +671,7 @@ fn corrupt_index_is_an_error() {
     let root =
         Table::parse(&bytes[h.root.offset as usize..(h.root.offset + h.root.length) as usize])
             .unwrap();
-    let a = Archive::open(&good).unwrap();
+    let a = Archive::open_mapped(&good).unwrap();
     let mut errors = 0;
     {
         let e = root.extent(0).unwrap();
@@ -670,7 +682,7 @@ fn corrupt_index_is_an_error() {
             bad[at as usize] ^= 0xFF;
             let p = tmp.path().join("bad.corfs");
             fs::write(&p, &bad).unwrap();
-            let bad = Archive::open(&p).unwrap();
+            let bad = Archive::open_mapped(&p).unwrap();
             for (x, y) in [(&a, &bad), (&bad, &a)] {
                 if diff(x, y, true, |_| ControlFlow::<()>::Continue(())).is_err() {
                     errors += 1;

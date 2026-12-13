@@ -25,13 +25,13 @@ namespace Corfs.Tests
         [Fact]
         public void OpenReportsInfo()
         {
-            using (var a = CorfsArchive.Open(TestArchives.Main))
+            using (var a = CorfsArchive.OpenMapped(TestArchives.Main))
             {
                 Assert.Equal(5 + TestArchives.Big, a.FileCount);
                 Assert.Equal(new FileInfo(TestArchives.Main).Length, a.Length);
                 Assert.False(a.IsCaseInsensitive);
             }
-            using (var e = CorfsArchive.Open(TestArchives.Empty))
+            using (var e = CorfsArchive.OpenMapped(TestArchives.Empty))
             {
                 Assert.Equal(0, e.FileCount);
                 Assert.Empty(e.EnumerateEntries());
@@ -41,7 +41,7 @@ namespace Corfs.Tests
         [Fact]
         public void GetEntryAndExists()
         {
-            using var a = CorfsArchive.Open(TestArchives.Main);
+            using var a = CorfsArchive.OpenMapped(TestArchives.Main);
             CorfsEntry? f = a.GetEntry("dir/sub/c.txt");
             Assert.NotNull(f);
             Assert.Equal(CorfsEntryKind.File, f!.Kind);
@@ -67,7 +67,7 @@ namespace Corfs.Tests
         [Fact]
         public void ReadAllBytes()
         {
-            using var a = CorfsArchive.Open(TestArchives.Main);
+            using var a = CorfsArchive.OpenMapped(TestArchives.Main);
             Assert.Equal("hello", Encoding.UTF8.GetString(a.ReadAllBytes("a.txt")));
             Assert.Equal(TestArchives.CTxt, a.ReadAllBytes("dir/sub/c.txt"));
             Assert.Empty(a.ReadAllBytes("empty.bin"));
@@ -77,7 +77,7 @@ namespace Corfs.Tests
         [Fact]
         public void OpenReadOfMissingFileOrDirectoryThrowsFileNotFound()
         {
-            using var a = CorfsArchive.Open(TestArchives.Main);
+            using var a = CorfsArchive.OpenMapped(TestArchives.Main);
             var e = Assert.Throws<FileNotFoundException>(() => a.OpenRead("dir/nope.txt"));
             Assert.Equal("dir/nope.txt", e.FileName);
             Assert.Throws<FileNotFoundException>(() => a.OpenRead("dir"));
@@ -86,7 +86,7 @@ namespace Corfs.Tests
         [Fact]
         public void JapanesePaths()
         {
-            using var a = CorfsArchive.Open(TestArchives.Japanese);
+            using var a = CorfsArchive.OpenMapped(TestArchives.Japanese);
             Assert.Equal("こんにちは", Encoding.UTF8.GetString(a.ReadAllBytes("日本語/ファイル.txt")));
             Assert.Equal(CorfsEntryKind.Directory, a.GetEntry("日本語")!.Kind);
         }
@@ -95,7 +95,7 @@ namespace Corfs.Tests
         public void MissingArchiveThrowsFileNotFound()
         {
             string path = Path.Combine(TestArchives.Root, "missing.corfs");
-            var e = Assert.Throws<FileNotFoundException>(() => CorfsArchive.Open(path));
+            var e = Assert.Throws<FileNotFoundException>(() => CorfsArchive.OpenMapped(path));
             Assert.Equal(path, e.FileName);
             Assert.NotEmpty(e.Message);
         }
@@ -103,15 +103,15 @@ namespace Corfs.Tests
         [Fact]
         public void CorruptArchiveThrowsInvalidData()
         {
-            var e = Assert.Throws<InvalidDataException>(() => CorfsArchive.Open(TestArchives.Corrupt));
+            var e = Assert.Throws<InvalidDataException>(() => CorfsArchive.OpenMapped(TestArchives.Corrupt));
             Assert.NotEmpty(e.Message);
         }
 
         [Fact]
         public void BadArguments()
         {
-            using var a = CorfsArchive.Open(TestArchives.Main);
-            Assert.Throws<ArgumentNullException>(() => CorfsArchive.Open(null!));
+            using var a = CorfsArchive.OpenMapped(TestArchives.Main);
+            Assert.Throws<ArgumentNullException>(() => CorfsArchive.OpenMapped(null!));
             Assert.Throws<ArgumentNullException>(() => a.GetEntry(null!));
             Assert.Throws<ArgumentNullException>(() => a.OpenRead(null!));
             Assert.Throws<ArgumentNullException>(() => a.EnumerateEntries(null!));
@@ -124,7 +124,7 @@ namespace Corfs.Tests
         [Fact]
         public void UseAfterDisposeThrowsObjectDisposed()
         {
-            var a = CorfsArchive.Open(TestArchives.Main);
+            var a = CorfsArchive.OpenMapped(TestArchives.Main);
             a.Dispose();
             a.Dispose(); // twice is fine
             Assert.Throws<ObjectDisposedException>(() => a.GetEntry("a.txt"));
@@ -139,7 +139,7 @@ namespace Corfs.Tests
         {
             CorfsFileStream s;
             System.Collections.Generic.IEnumerator<CorfsEntry> it;
-            using (var a = CorfsArchive.Open(TestArchives.Main))
+            using (var a = CorfsArchive.OpenMapped(TestArchives.Main))
             {
                 s = a.OpenRead("dir/sub/c.txt");
                 it = a.EnumerateEntries("big").GetEnumerator();

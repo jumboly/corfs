@@ -759,7 +759,7 @@ enum Shared {
 impl Shared {
     fn open(kind: Kind, path: &Path) -> Shared {
         match kind {
-            Kind::Corfs => Shared::Corfs(Archive::open(path).unwrap()),
+            Kind::Corfs => Shared::Corfs(Archive::open_mapped(path).unwrap()),
             Kind::PmFile => Shared::PmFile(PmTilesReader::new_with_path(path).unwrap()),
             Kind::PmMmap => Shared::PmMmap(pm_mmap(path)),
             _ => Shared::None,
@@ -1163,7 +1163,7 @@ fn size(tree: &Path, args: &[&str]) {
 }
 
 fn corfs_size(file: &Path) -> (u64, String) {
-    let a = Archive::open(file).unwrap();
+    let a = Archive::open_mapped(file).unwrap();
     let mut seen = HashSet::new();
     let mut stored = 0;
     let mut it = a.entries().unwrap();
@@ -1264,7 +1264,7 @@ fn open_bench(kind: Kind, file: &Path) {
     // Each open reads what the method needs before its first lookup. SQLite reads its
     // schema lazily, so its open includes preparing the lookup statement.
     let open = || match kind {
-        Kind::Corfs => drop(std::hint::black_box(Archive::open(file).unwrap())),
+        Kind::Corfs => drop(std::hint::black_box(Archive::open_mapped(file).unwrap())),
         Kind::Zip => drop(std::hint::black_box(
             zip::ZipArchive::new(fs::File::open(file).unwrap()).unwrap(),
         )),

@@ -280,7 +280,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             dir,
             progress,
         } => {
-            let a = Archive::open(&archive)?;
+            let a = Archive::open_mapped(&archive)?;
             let dir = dir.as_deref().unwrap_or("").trim_end_matches('/');
             let n = if progress {
                 let mut m = Meter::default();
@@ -293,7 +293,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             writeln!(out, "extracted {n} files")?;
         }
         Cmd::Verify { archive, progress } => {
-            let a = Archive::open(&archive)?;
+            let a = Archive::open_mapped(&archive)?;
             if progress {
                 let mut m = Meter::default();
                 let r = a.verify_with_progress(|p| m.update(p));
@@ -306,8 +306,8 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         }
         Cmd::Diff { old, new, exact } => {
             let n = diff(
-                &Archive::open(&old)?,
-                &Archive::open(&new)?,
+                &Archive::open_mapped(&old)?,
+                &Archive::open_mapped(&new)?,
                 exact,
                 &mut out,
             )?;
@@ -447,7 +447,7 @@ fn open(archive: &Path) -> Result<Archive> {
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
             Archive::open_remote(HttpSource::new(url)?, RemoteOptions::default())
         }
-        _ => Archive::open(archive),
+        _ => Archive::open_mapped(archive),
     }
 }
 

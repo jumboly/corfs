@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
     CHECK(corfs_abi_version() == CORFS_ABI_VERSION);
     CHECK(corfs_last_error() != NULL);
 
-    CHECK(corfs_archive_open(argv[1], strlen(argv[1]), &a) == CORFS_OK);
+    CHECK(corfs_archive_open_mapped(argv[1], strlen(argv[1]), &a) == CORFS_OK);
     if (a == NULL) {
         return 1;
     }
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
     CHECK(corfs_file_read_at(f, 0, buf, 5, &n) == CORFS_OK && n == 5);
     corfs_file_close(f);
 
-    CHECK(corfs_archive_open(S("missing.corfs"), &missing) == CORFS_NOT_FOUND);
+    CHECK(corfs_archive_open_mapped(S("missing.corfs"), &missing) == CORFS_NOT_FOUND);
     CHECK(missing == NULL);
     CHECK(strlen(corfs_last_error()) > 0);
 

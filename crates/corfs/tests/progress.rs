@@ -121,7 +121,7 @@ fn reports_count_everything_and_show_large_files() {
         pack_dir(&src, &plain, opts).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), fs::read(&plain).unwrap());
 
-        let a = Archive::open(&dst).unwrap();
+        let a = Archive::open_mapped(&dst).unwrap();
         let mut ev = Vec::new();
         a.verify_with_progress(|p| {
             ev.push(Event::of(p));
@@ -233,7 +233,7 @@ fn cancel_at_first_middle_and_last_entry() {
         );
     }
     pack_dir(&src, &dst, opts).unwrap();
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     let bytes = fs::read(&dst).unwrap();
 
     // verify: the archive is untouched and still verifies.
@@ -304,7 +304,7 @@ fn cancel_within_a_large_file() {
     assert_eq!(names(&work), Vec::<String>::new());
 
     pack_dir(&src, &dst, opts).unwrap();
-    let a = Archive::open(&dst).unwrap();
+    let a = Archive::open_mapped(&dst).unwrap();
     let mut ev = Vec::new();
     let err = a
         .verify_with_progress(|p| {

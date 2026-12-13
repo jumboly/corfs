@@ -60,7 +60,7 @@ fn pack_source_checks_names() {
         none,
     )
     .unwrap();
-    let ar = corfs::Archive::open(&dst).unwrap();
+    let ar = corfs::Archive::open_mapped(&dst).unwrap();
     ar.verify().unwrap();
     assert_eq!(ar.file_count(), 2);
 }

@@ -63,7 +63,7 @@ namespace Corfs
         internal static extern byte* corfs_last_error();
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int corfs_archive_open(byte* path, UIntPtr pathLen, out ArchiveHandle archive);
+        internal static extern int corfs_archive_open_mapped(byte* path, UIntPtr pathLen, out ArchiveHandle archive);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int corfs_archive_open_unmapped(byte* path, UIntPtr pathLen, out ArchiveHandle archive);

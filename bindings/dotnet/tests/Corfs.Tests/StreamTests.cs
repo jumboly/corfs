@@ -8,7 +8,7 @@ namespace Corfs.Tests
 {
     public class StreamTests : IDisposable
     {
-        private readonly CorfsArchive _archive = CorfsArchive.Open(TestArchives.Main);
+        private readonly CorfsArchive _archive = CorfsArchive.OpenMapped(TestArchives.Main);
 
         public void Dispose() => _archive.Dispose();
 
@@ -214,7 +214,7 @@ namespace Corfs.Tests
         public void ZeroCopyDataSurvivesDisposeDuringTheCall()
         {
             CorfsFileStream s;
-            using (var a = CorfsArchive.Open(TestArchives.Main))
+            using (var a = CorfsArchive.OpenMapped(TestArchives.Main))
             {
                 s = a.OpenRead("dir/sub/c.txt");
             }

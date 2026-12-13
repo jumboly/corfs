@@ -12,7 +12,7 @@ namespace Corfs.Tests
         {
             // Nothing here is disposed: the finalizers must release the native handles,
             // in whatever order the GC runs them.
-            var a = CorfsArchive.Open(TestArchives.Main);
+            var a = CorfsArchive.OpenMapped(TestArchives.Main);
             CorfsFileStream s = a.OpenRead("dir/sub/c.txt");
             IEnumerator<CorfsEntry> it = a.EnumerateEntries("big").GetEnumerator();
             it.MoveNext();
@@ -37,7 +37,7 @@ namespace Corfs.Tests
                 GC.Collect();
             }
             // Still alive and working after the native closes ran on the finalizer thread.
-            using var a = CorfsArchive.Open(TestArchives.Main);
+            using var a = CorfsArchive.OpenMapped(TestArchives.Main);
             Assert.Equal(5, a.ReadAllBytes("a.txt").Length);
         }
     }

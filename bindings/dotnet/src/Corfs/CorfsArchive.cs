@@ -15,7 +15,7 @@ namespace Corfs
     /// what they need alive); dispose them separately.
     /// </para>
     /// <para>
-    /// An archive opened by <see cref="Open"/> is memory-mapped: do not modify or truncate the file while it is open, including from other
+    /// An archive opened by <see cref="OpenMapped"/> is memory-mapped: do not modify or truncate the file while it is open, including from other
     /// processes (truncation can kill the process). Replace an archive by writing a new file and switching.
     /// </para>
     /// <para>
@@ -40,17 +40,20 @@ namespace Corfs
             IsCaseInsensitive = caseInsensitive != 0;
         }
 
-        /// <summary>Opens a local archive file.</summary>
+        /// <summary>
+        /// Opens a local archive file by memory-mapping it: the fastest way on a local disk, with zero-copy access
+        /// (<c>UseData</c>). On a network file system use <see cref="OpenUnmapped"/>; the library does not choose for you.
+        /// </summary>
         /// <param name="path">The archive's path in the file system (any Unicode path on every OS).</param>
         /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>.</exception>
         /// <exception cref="InvalidDataException">The file is not a CORFS archive or is damaged.</exception>
         /// <exception cref="CorfsException">The OS refused, or the archive's format version is not supported.</exception>
-        public static CorfsArchive Open(string path) => OpenPath(path, unmapped: false);
+        public static CorfsArchive OpenMapped(string path) => OpenPath(path, unmapped: false);
 
         /// <summary>
         /// Opens an archive file with positioned reads instead of a memory mapping. Use it for archives on network file
         /// systems (NFS, SMB, EFS, ...): there a failed read of a mapping kills the process, while a positioned read
-        /// throws. On a local disk prefer <see cref="Open"/>, which is faster; the library does not choose for you.
+        /// throws. On a local disk prefer <see cref="OpenMapped"/>, which is faster; the library does not choose for you.
         /// </summary>
         /// <remarks>
         /// The archive is read like one opened by <see cref="OpenUrl"/>: index blocks are cached (64 MiB) and checked on
@@ -73,7 +76,7 @@ namespace Corfs
             {
                 status = unmapped
                     ? Native.corfs_archive_open_unmapped(p, (UIntPtr)utf8.Length, out handle)
-                    : Native.corfs_archive_open(p, (UIntPtr)utf8.Length, out handle);
+                    : Native.corfs_archive_open_mapped(p, (UIntPtr)utf8.Length, out handle);
             }
             if (status == Native.NotFound)
             {

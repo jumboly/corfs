@@ -160,7 +160,7 @@ fn fixture_with(root_reserve: u64) -> Fixture {
     }
     assert!(blocks.len() >= 10, "want many small blocks");
     Fixture {
-        local: Archive::open(&path).unwrap(),
+        local: Archive::open_mapped(&path).unwrap(),
         _tmp: tmp,
         bytes,
         model,
@@ -811,7 +811,7 @@ fn open_rejects_a_length_mismatch_with_the_source() {
 fn layout(path: &std::path::Path) -> (Vec<u8>, Header, u64) {
     let bytes = std::fs::read(path).unwrap();
     let header = Header::parse(&bytes).unwrap();
-    let local = Archive::open(path).unwrap();
+    let local = Archive::open_mapped(path).unwrap();
     local.verify().unwrap();
     let mut e = local.entries().unwrap();
     let mut data_start = u64::MAX;
@@ -961,7 +961,7 @@ fn open_gap(src: &Src, merge_gap_bytes: u64) -> Archive {
 
 /// Every file's extent, by path as spelled in the archive.
 fn extents_of(path: &std::path::Path) -> BTreeMap<String, corfs::Extent> {
-    let local = Archive::open(path).unwrap();
+    let local = Archive::open_mapped(path).unwrap();
     let mut out = BTreeMap::new();
     let mut e = local.entries().unwrap();
     while let Some(entry) = e.next().unwrap() {

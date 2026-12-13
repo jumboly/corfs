@@ -369,7 +369,7 @@ mod tests {
         let f: Vec<&str> = files.iter().map(String::as_str).collect();
         let d: Vec<&str> = dirs.iter().map(String::as_str).collect();
         let p = write_entries(dir.path(), "big.corfs", &f, &d, ci, 256);
-        let raw = Archive::open(&p).unwrap();
+        let raw = Archive::open_mapped(&p).unwrap();
         assert!(
             raw.block_count() > 20,
             "test needs many blocks, got {}",
@@ -572,7 +572,7 @@ mod tests {
     fn empty_missing_and_file() {
         let dir = tempfile::tempdir().unwrap();
         let p = pack_with(dir.path(), "a.corfs", &[("f.txt", b"x")], &["empty"], false);
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         let p = list_dir(&a, "empty", None, 10, false).unwrap();
         assert_eq!(
             p,
@@ -613,7 +613,7 @@ mod tests {
         let names: Vec<String> = (0..1100).map(|i| format!("{i:05}")).collect();
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
         let p = pack(dir.path(), "a.corfs", &files, false);
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         let p = list_dir(&a, "", None, usize::MAX, false).unwrap();
         assert_eq!(p.entries.len(), MAX_LIMIT);
         assert!(p.next.is_some());
@@ -630,7 +630,7 @@ mod tests {
             &[("Map/ROADS.SHP", b"roads"), ("Map/a.txt", b"a")],
             true,
         );
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         let s = stat(&a, "map/roads.shp").unwrap();
         assert_eq!(s.kind, Kind::File);
         assert_eq!(s.path, "Map/ROADS.SHP");
@@ -692,7 +692,7 @@ mod tests {
             bytes[i] ^= 0x5A;
             std::fs::write(&bad, &bytes).unwrap();
             let r = crate::error::guard(|| {
-                let a = match Archive::open(&bad) {
+                let a = match Archive::open_mapped(&bad) {
                     Ok(a) => a,
                     Err(e) => {
                         let e: AppError = e.into();
@@ -729,7 +729,7 @@ mod tests {
             &[("地図/東京.txt", "とうきょう".as_bytes())],
             false,
         );
-        let a = Archive::open(&p).unwrap();
+        let a = Archive::open_mapped(&p).unwrap();
         let l = list_dir(&a, "地図", None, 10, false).unwrap();
         assert_eq!(l.entries[0].name, "東京.txt");
         assert_eq!(stat(&a, "地図/東京.txt").unwrap().len, Some(15));

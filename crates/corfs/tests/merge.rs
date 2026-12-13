@@ -217,7 +217,7 @@ fn overlaps_are_errors() {
     let n2 = pack_tree(d, "n2", &[("Map/b", Some("2"))], true);
     fs::remove_file(&dst).unwrap();
     merge(&[m, n2], &dst, WriteOptions::default(), none).unwrap();
-    let ar = corfs::Archive::open(&dst).unwrap();
+    let ar = corfs::Archive::open_mapped(&dst).unwrap();
     assert!(ar.header().case_insensitive);
     assert_eq!(ar.get("MAP/B").unwrap().as_deref(), Some(&b"2"[..]));
 }
