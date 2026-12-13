@@ -142,29 +142,38 @@ fn file_extent(a: &Archive, path: &str) -> corfs::Extent {
 #[test]
 fn damage_after_open_is_an_error() {
     let p = pack(&random_tree(3), false, 256);
-    let bytes = fs::read(&p.path).unwrap();
+    // Windows refuses to shorten or rewrite a file that is mapped, which is not what
+    // this test is about: only the unmapped archives may stay open.
+    let common::Packed {
+        tmp: _tmp,
+        path: file,
+        archive,
+        ..
+    } = p;
+    drop(archive);
+    let bytes = fs::read(&file).unwrap();
 
     // Index blocks, before anything has fetched them: every one is damaged, so the
     // first lookup that needs one fails.
-    let a = open_unmapped(&p.path).unwrap();
+    let a = open_unmapped(&file).unwrap();
     for (_, block) in blocks(&bytes) {
-        overwrite(&p.path, block.offset + block.length / 2, |b| b ^ 1);
+        overwrite(&file, block.offset + block.length / 2, |b| b ^ 1);
     }
     match a.stat("Deep/d0") {
         Err(Error::Corrupt { cause, .. }) => assert_eq!(cause, FormatError::ChecksumMismatch),
         r => panic!("{r:?}"),
     }
-    fs::write(&p.path, &bytes).unwrap();
+    fs::write(&file, &bytes).unwrap();
 
     // File data: `get` checks the CRC; a partial read does not (as for any remote
     // archive).
-    let a = open_unmapped(&p.path).unwrap();
+    let a = open_unmapped(&file).unwrap();
     let (path, data) = random_tree(3)
         .into_iter()
         .find_map(|(k, v)| v.filter(|d| d.len() > 4).map(|d| (k, d)))
         .unwrap();
     let e = file_extent(&a, &path);
-    overwrite(&p.path, e.offset + 2, |b| b ^ 0x40);
+    overwrite(&file, e.offset + 2, |b| b ^ 0x40);
     match a.get(&path) {
         Err(Error::Corrupt { at, cause }) => {
             assert_eq!(at, path);
@@ -178,9 +187,9 @@ fn damage_after_open_is_an_error() {
     assert_eq!(buf, data[..2]);
 
     // Truncated after open: reads past the new end fail with an I/O error.
-    let file = fs::OpenOptions::new().write(true).open(&p.path).unwrap();
-    file.set_len(e.offset).unwrap();
-    drop(file);
+    let cut = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    cut.set_len(e.offset).unwrap();
+    drop(cut);
     match a.get(&path) {
         Err(Error::Io(err)) => assert_eq!(err.kind(), ErrorKind::UnexpectedEof, "{err}"),
         r => panic!("{:?}", r.map(|d| d.map(|d| d.len()))),
