@@ -1,7 +1,7 @@
 use super::RangeSource;
 use crate::{Error, Result};
 use std::io::Read;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use ureq::http::Uri;
 use ureq::tls::{TlsConfig, TlsProvider};
@@ -28,10 +28,49 @@ const BACKOFF: Duration = Duration::from_millis(200);
 ///
 /// Transport errors, 5xx and 429 are retried at most twice with a short backoff;
 /// anything else, including a validation failure, fails at once.
+///
+/// All sources in the process share one connection pool, so connections are kept open
+/// and reused across requests, across the archives of a collection and across sources
+/// made and dropped (an idle connection is closed after 15 s).
 pub struct HttpSource {
-    agent: ureq::Agent,
     url: Uri,
+    connect: Duration,
+    request: Duration,
     seen: Mutex<Option<Version>>,
+}
+
+/// Idle connections kept per host and in all. A connection beyond these is closed after
+/// its request, so the next request opens a new one: with more requests in flight than
+/// kept (ureq keeps 3 per host by default), every round of them would open new
+/// connections, and each closed one holds a local port for minutes (TIME_WAIT), which
+/// can run out (Windows has about 16,000). 16 covers a map view asking for its tiles at
+/// once; 32 in all keeps the idle sockets few next to a process's descriptor limit.
+const IDLE_PER_HOST: usize = 16;
+const IDLE_TOTAL: usize = 32;
+
+/// The agent every source uses. One per source would give each its own pool: a
+/// collection would open a connection (and a TLS handshake) per archive, again whenever
+/// a closed archive is reopened, and keep idle ones per archive.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        // ring keeps the build small (ureq's default, aws-lc-rs, is a large C/cmake
+        // build). rustls deprecated it only because it lacks post-quantum key exchange.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(Arc::new(provider))
+            .build();
+        ureq::Agent::config_builder()
+            // Statuses are classified below (retry or not), so they must not become errors.
+            .http_status_as_error(false)
+            .max_idle_connections_per_host(IDLE_PER_HOST)
+            .max_idle_connections(IDLE_TOTAL)
+            .tls_config(tls)
+            .build()
+            .new_agent()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,25 +97,10 @@ impl HttpSource {
         if !matches!(uri.scheme_str(), Some("http" | "https")) {
             return Err(bad("only http:// and https:// URLs are supported"));
         }
-        // ring keeps the build small (ureq's default, aws-lc-rs, is a large C/cmake
-        // build). rustls deprecated it only because it lacks post-quantum key exchange.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(Arc::new(provider))
-            .build();
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(connect))
-            .timeout_global(Some(request))
-            // Statuses are classified below (retry or not), so they must not become errors.
-            .http_status_as_error(false)
-            .tls_config(tls)
-            .build()
-            .new_agent();
         Ok(HttpSource {
-            agent,
             url: uri,
+            connect,
+            request,
             seen: Mutex::new(None),
         })
     }
@@ -95,10 +119,14 @@ impl HttpSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let mut req = self
-            .agent
+        // The timeouts are this source's, set per request on the shared agent.
+        let mut req = agent()
             .get(self.url.clone())
-            .header("Range", format!("bytes={offset}-{last}"));
+            .header("Range", format!("bytes={offset}-{last}"))
+            .config()
+            .timeout_connect(Some(self.connect))
+            .timeout_global(Some(self.request))
+            .build();
         // If-Match uses strong comparison, so a weak tag would always fail with 412;
         // weak tags are still compared on the response below.
         if let Some(tag) = known

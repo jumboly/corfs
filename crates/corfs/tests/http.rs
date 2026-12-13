@@ -5,7 +5,9 @@ use corfs::remote::{HttpSource, RangeSource, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Error, WriteOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -461,4 +463,179 @@ fn transient_prefix_errors_are_retried() {
         let expected = if ok { times as usize + 1 } else { 3 };
         assert_eq!(srv.take_log().len(), expected, "{status} x{times}");
     }
+}
+
+// ---- Connections ------------------------------------------------------------------------
+//
+// The server above closes every connection, so it cannot show whether one is reused.
+// This one keeps them open (HTTP/1.1 persistent connections, as object stores and CDNs
+// do) and counts the connections it accepts.
+
+struct KeepAlive {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+}
+
+impl KeepAlive {
+    /// Serves the files directly below `root` (ranged GET only).
+    fn start(root: PathBuf) -> KeepAlive {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        let root = Arc::new(root);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let root = root.clone();
+                std::thread::spawn(move || serve_persistent(stream, &root));
+            }
+        });
+        KeepAlive { addr, connections }
+    }
+
+    fn url(&self, name: &str) -> String {
+        format!("http://{}/{name}", self.addr)
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+/// Answers requests on one connection until the client closes it.
+fn serve_persistent(stream: TcpStream, root: &Path) {
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let mut w = stream;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        let mut range = None;
+        loop {
+            line.clear();
+            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let l = line.trim_end();
+            if l.is_empty() {
+                break;
+            }
+            match l.split_once(':') {
+                Some((k, v)) if k.eq_ignore_ascii_case("range") => {
+                    range = Some(v.trim().to_owned())
+                }
+                _ => {}
+            }
+        }
+        let name = target.trim_start_matches('/');
+        let data = std::fs::read(root.join(name)).unwrap_or_default();
+        let parsed = range.as_deref().and_then(|r| {
+            let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
+            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+        });
+        let (head, body) = match parsed.filter(|&(a, b)| a <= b && a < data.len()) {
+            Some((a, b)) => {
+                let b = b.min(data.len() - 1);
+                let head = format!(
+                    "HTTP/1.1 206 X\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\n\r\n",
+                    data.len(),
+                    b - a + 1
+                );
+                (head, &data[a..=b])
+            }
+            None => (
+                "HTTP/1.1 404 X\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                &[][..],
+            ),
+        };
+        if w.write_all(head.as_bytes()).is_err() || w.write_all(body).is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn sources_reuse_connections() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("x.bin"), data(10_000)).unwrap();
+    let srv = KeepAlive::start(tmp.path().to_owned());
+    let s = HttpSource::new(&srv.url("x.bin")).unwrap();
+    for i in 0..20 {
+        assert_eq!(
+            s.read_range(i * 100, 100).unwrap(),
+            data(10_000)[i as usize * 100..][..100]
+        );
+    }
+    let one = srv.connections();
+    // Another source for an object on the same server, and one made after both are gone.
+    let t = HttpSource::new(&srv.url("x.bin")).unwrap();
+    t.read_range(0, 10).unwrap();
+    drop((s, t));
+    HttpSource::new(&srv.url("x.bin"))
+        .unwrap()
+        .read_range(0, 10)
+        .unwrap();
+    assert_eq!((one, srv.connections()), (1, 1));
+}
+
+#[test]
+fn concurrent_reads_keep_their_connections() {
+    const THREADS: usize = 8;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("x.bin"), data(10_000)).unwrap();
+    let srv = KeepAlive::start(tmp.path().to_owned());
+    let s = Arc::new(HttpSource::new(&srv.url("x.bin")).unwrap());
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let (s, barrier) = (s.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                // All threads ask at once, round after round, as a map view asking for
+                // the tiles it shows does.
+                for i in 0..20 {
+                    barrier.wait();
+                    s.read_range(i * 100, 100).unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    assert!(srv.connections() <= THREADS, "{}", srv.connections());
+}
+
+#[test]
+fn a_collection_by_url_shares_connections() {
+    const ARCHIVES: usize = 6;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for i in 0..ARCHIVES {
+        let path = tmp.path().join(format!("a{i}.corfs"));
+        let mut w = ArchiveWriter::create(&path, WriteOptions::default()).unwrap();
+        w.add(&format!("a{i}/f"), &mut format!("{i}").as_bytes())
+            .unwrap();
+        w.finish().unwrap();
+        let h = *Archive::open_mapped(&path).unwrap().header().unwrap();
+        rows.push(format!(
+            r#"{{"path": "a{i}", "archive": "a{i}.corfs", "size": {}, "root_crc32c": {}}}"#,
+            h.archive_length, h.root.crc32c
+        ));
+    }
+    let manifest = format!(
+        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [{}]}}"#,
+        rows.join(", ")
+    );
+    std::fs::write(tmp.path().join("m.corfs.json"), manifest).unwrap();
+    let srv = KeepAlive::start(tmp.path().to_owned());
+    let a = Archive::open_collection_url(&srv.url("m.corfs.json")).unwrap();
+    for i in 0..ARCHIVES {
+        let got = a.get(&format!("a{i}/f")).unwrap().map(|c| c.into_owned());
+        assert_eq!(got, Some(format!("{i}").into_bytes()));
+    }
+    assert_eq!(srv.connections(), 1);
 }
