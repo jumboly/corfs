@@ -6,10 +6,15 @@
 //! fetch (spec §7), and [`Archive::get`](crate::Archive::get) checks file data too:
 //! bytes cross a network and possibly caches, so corruption is more likely than on a
 //! local disk.
+//!
+//! Sources: `HttpSource` (feature `http`) for URLs, and [`FileSource`] for a file
+//! read with positioned reads instead of a mapping (archives on network file systems).
 
+mod file;
 #[cfg(feature = "http")]
 mod http;
 
+pub use file::FileSource;
 #[cfg(feature = "http")]
 pub use http::HttpSource;
 

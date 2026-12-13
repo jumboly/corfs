@@ -33,6 +33,12 @@ use std::sync::Arc;
 /// and kept in a bounded LRU cache, so a lookup costs at most two range requests.
 /// [`get`](Self::get) checks file data too: bytes cross a network and possibly
 /// caches, so corruption is more likely than on a local disk.
+///
+/// **Archives on network file systems** (NFS, SMB, ...): open them through
+/// [`remote::FileSource`](crate::remote::FileSource) with
+/// [`open_remote`](Self::open_remote), not with [`open`](Self::open). A mapping that
+/// cannot be read there kills the process; positioned reads return an error. The
+/// caller chooses; nothing is guessed from the path.
 #[derive(Clone)]
 pub struct Archive {
     backend: Backend,
