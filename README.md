@@ -40,7 +40,7 @@ corfs info https://example.com/dataset.corfs       # info / list / cat は URL �
 ```shell
 corfs collection create world.corfs.json =base-v1.corfs map/kinki/osaka=regions/osaka-v2.corfs
 corfs collection create world.corfs.json --rows-from rows.tsv   # 行が多いとき: 1 行に「パス<TAB>アーカイブ」（- で標準入力）
-corfs collection check world.corfs.json            # 全アーカイブが揃い、行と合う（大きさ・ルートの CRC・大小文字）か。--full で各アーカイブを verify
+corfs collection check world.corfs.json            # 全アーカイブが揃い、行と合う（大きさ・ルートの CRC・大小文字）か。--full で各アーカイブを verify（各アーカイブの自己整合性の検査で、発行物との一致の検査ではない。一致は sha256sum などで確かめる）
 corfs info world.corfs.json                        # 行数と各行（パス -> アーカイブ）
 corfs list world.corfs.json map/kinki              # 一覧はディレクトリを指定する（全件の一覧・verify・extract・diff・merge はアーカイブごとに）
 corfs cat  world.corfs.json map/kinki/osaka/roads.shp

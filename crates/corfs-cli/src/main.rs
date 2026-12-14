@@ -158,7 +158,9 @@ enum CollectionCmd {
     /// below their path are warned about.
     Check {
         manifest: PathBuf,
-        /// Also verify every archive as `corfs verify` does (local manifests only)
+        /// Also verify every archive as `corfs verify` does (local manifests only). This
+        /// checks each archive's own consistency, not that it is the archive that was
+        /// published: compare a hash of the whole file (sha256sum) for that
         #[arg(long)]
         full: bool,
     },
