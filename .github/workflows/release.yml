@@ -239,7 +239,8 @@ jobs:
           *) tar -C "$w/x" -xzf pkg/corfs-cli-*.tar.gz ;;
           esac
           corfs=$(echo "$w"/x/corfs-cli-*/corfs*)
-          "$corfs" --version | tee /dev/stderr | grep -q "${{ needs.versions.outputs.version }}"
+          "$corfs" --version > "$w/version" && cat "$w/version"
+          grep -q "${{ needs.versions.outputs.version }}" "$w/version"
           printf 'hello\n' > "$w/in/data/readme.txt"
           "$corfs" pack "$w/in" "$w/a.corfs"
           "$corfs" list "$w/a.corfs"
@@ -294,8 +295,10 @@ jobs:
             runner: windows-2022
             bundles: nsis
     runs-on: ${{ matrix.runner }}
+    # A job's `defaults.run` replaces the workflow's, so the shell is repeated here.
     defaults:
       run:
+        shell: bash
         working-directory: apps/viewer
     steps:
       - uses: actions/checkout@v4
