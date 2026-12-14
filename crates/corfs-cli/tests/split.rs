@@ -210,14 +210,20 @@ fn refusals_write_nothing() {
     assert!(e.contains("would both be written to"), "{e}");
     assert!(!out_r.exists());
 
-    // Rows whose spellings a case-insensitive manifest cannot hold.
+    // Rows whose spellings a case-insensitive manifest cannot hold. A
+    // case-insensitive filesystem (the usual macOS and Windows volumes) cannot
+    // hold the two spellings side by side in the first place — they merge into
+    // one directory, and the rows it yields are valid — so this refusal can
+    // only be exercised where the filesystem keeps them apart.
     let src_ci = tmp.path().join("src-ci");
     write(&src_ci, "Tiles/a/x.txt", "x");
-    write(&src_ci, "tiles/b/y.txt", "y");
-    let out_ci = tmp.path().join("out-ci");
-    let e = fail(split(&src_ci, &out_ci, "2", &["--ignore-case"]));
-    assert!(e.contains("do not make a valid manifest"), "{e}");
-    assert!(!out_ci.exists());
+    if !src_ci.join("tiles").exists() {
+        write(&src_ci, "tiles/b/y.txt", "y");
+        let out_ci = tmp.path().join("out-ci");
+        let e = fail(split(&src_ci, &out_ci, "2", &["--ignore-case"]));
+        assert!(e.contains("do not make a valid manifest"), "{e}");
+        assert!(!out_ci.exists());
+    }
 
     // An empty source has nothing to split.
     let src_e = tmp.path().join("src-e");
