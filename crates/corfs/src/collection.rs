@@ -523,14 +523,14 @@ impl Collection {
 
     pub(crate) fn open_mapped(manifest: &Path, max_open: usize) -> Result<Collection> {
         let m = Manifest::parse(&read_manifest(manifest)?)?;
-        Self::new(&m, Opener::Mapped(base_dir(manifest)), max_open)
+        Self::new(&m, Opener::Mapped(base_dir(manifest)?), max_open)
     }
 
     pub(crate) fn open_unmapped(manifest: &Path, opts: RemoteOptions) -> Result<Collection> {
         let m = Manifest::parse(&read_manifest(manifest)?)?;
         let cache = Arc::new(BlockCache::new(opts.block_cache_bytes));
         let max = opts.max_open_archives;
-        Self::new(&m, Opener::Unmapped(base_dir(manifest), opts, cache), max)
+        Self::new(&m, Opener::Unmapped(base_dir(manifest)?, opts, cache), max)
     }
 
     pub(crate) fn open_remote(
@@ -963,9 +963,15 @@ enum Route<'a> {
     Nothing,
 }
 
-/// The directory a manifest's references are relative to.
-fn base_dir(manifest: &Path) -> PathBuf {
-    manifest.parent().map(Path::to_path_buf).unwrap_or_default()
+/// The directory a manifest's references are relative to, made absolute now: archives
+/// are opened later (on first use, and again after the LRU closed them), and a relative
+/// path would then be resolved against whatever the working directory has become.
+/// `absolute`, not `canonicalize`: it keeps the path as given (symbolic links and `..`
+/// left to the OS, as they were when the manifest was read) without touching the file
+/// system again.
+fn base_dir(manifest: &Path) -> Result<PathBuf> {
+    let full = std::path::absolute(manifest).map_err(|e| crate::io_at(manifest, e))?;
+    Ok(full.parent().map(Path::to_path_buf).unwrap_or_default())
 }
 
 #[cfg(test)]
