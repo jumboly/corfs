@@ -186,8 +186,10 @@ impl Archive {
         )?))
     }
 
-    /// Opens the collection whose manifest is at `url` (HTTP(S) Range requests, one
-    /// for the manifest), with each archive at the URL its reference resolves to
+    /// Opens the collection whose manifest is at `url` (one plain GET for the manifest,
+    /// so a server that answers it with 200 serves it; HTTP(S) Range requests for each
+    /// archive, as for [`open_remote`](Self::open_remote)), with each archive at the URL
+    /// its reference resolves to
     /// ([`collection::resolve_url`](crate::collection::resolve_url)) and
     /// [`RemoteOptions::for_collection`].
     #[cfg(feature = "http")]
@@ -197,7 +199,7 @@ impl Archive {
         // A fragment is never sent (and not accepted by the HTTP client).
         let fetched = url.split('#').next().unwrap_or_default();
         // One more byte than the largest valid manifest, so a larger one is refused.
-        let text = HttpSource::new(fetched)?.read_prefix(MAX_MANIFEST_LEN + 1)?;
+        let text = HttpSource::new(fetched)?.get_all(MAX_MANIFEST_LEN + 1)?;
         let base = url.to_owned();
         Self::open_collection_remote(
             &text,

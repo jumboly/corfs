@@ -2,7 +2,7 @@
 //! from archives (spec/collection.md), and checking one against its archives.
 
 use corfs::collection::{MAX_MANIFEST_LEN, Manifest, Row, resolve_url};
-use corfs::remote::{HttpSource, RangeSource, RemoteOptions};
+use corfs::remote::{HttpSource, RemoteOptions};
 use corfs::{Archive, Error, Result, Stat};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -52,7 +52,7 @@ fn read_manifest(manifest: &Path) -> Result<Manifest> {
         Some(url) => {
             // A fragment is never sent.
             let fetched = url.split('#').next().unwrap_or_default();
-            HttpSource::new(fetched)?.read_prefix(MAX_MANIFEST_LEN + 1)?
+            HttpSource::new(fetched)?.get_all(MAX_MANIFEST_LEN + 1)?
         }
         None => {
             let f = fs::File::open(manifest).map_err(|e| io_at(manifest, e))?;

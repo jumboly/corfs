@@ -76,9 +76,9 @@ pub fn normalize(input: &str) -> AppResult<String> {
 }
 
 /// Requests made and bytes received by one remote archive, as counted around the
-/// library's source: a request is one `read_range` / `read_prefix` call. Retries inside
-/// `HttpSource` (at most two, after a 5xx or a transport error) are not visible from
-/// here, nor are the library's block-cache hits.
+/// library's source: a request is one `read_range` / `read_prefix` call (or the
+/// manifest's `get_all`). Retries inside `HttpSource` (at most two, after a 5xx or a
+/// transport error) are not visible from here, nor are the library's block-cache hits.
 #[derive(Debug, Default)]
 pub struct Stats {
     requests: AtomicU64,
@@ -167,11 +167,12 @@ fn http(url: &str) -> AppResult<HttpSource> {
 /// manifest's fingerprint, `collection:<length>:<CRC-32C>` (no extra request).
 pub fn open_collection(url: &str) -> AppResult<(Archive, Arc<Stats>, String)> {
     let stats = Arc::new(Stats::default());
-    let manifest = Counted {
-        inner: http(url)?,
-        stats: stats.clone(),
-    };
-    let text = manifest.read_prefix(corfs::collection::MAX_MANIFEST_LEN + 1)?;
+    // A plain GET, as the library's `open_collection_url` does, so a server that answers
+    // it with 200 (ignoring Range, or compressing) serves the manifest; one more byte
+    // than the largest valid manifest, so a larger one is refused.
+    let text = http(url)?.get_all(corfs::collection::MAX_MANIFEST_LEN + 1);
+    stats.record(&text);
+    let text = text?;
     let fingerprint = format!(
         "collection:{}:{:08x}",
         text.len(),
@@ -343,6 +344,8 @@ mod tests {
             crate::source::local(&o.archive).err().unwrap().kind,
             ErrorKind::NotForRemote
         );
+        // A manifest answered with 200 (Range ignored) opens too: it is read whole.
+        reg.open_url(&s.url("norange/m.corfs.json"), None).unwrap();
         // The same manifest reopens; another does not.
         reg.open_url(&url, Some(&info.fingerprint)).unwrap();
         assert_eq!(

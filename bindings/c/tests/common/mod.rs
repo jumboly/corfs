@@ -98,8 +98,8 @@ pub fn last_error() -> String {
         .to_owned()
 }
 
-/// A minimal HTTP/1.1 server for one object with `Range` support, one request per
-/// connection. Counts requests.
+/// A minimal HTTP/1.1 server for one object with `Range` support (200 with all of it
+/// without `Range`), one request per connection. Counts requests.
 pub fn serve(data: Vec<u8>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/t.corfs", listener.local_addr().unwrap());
@@ -137,6 +137,14 @@ fn respond(stream: TcpStream, data: &[u8]) {
     }
     let total = data.len() as u64;
     let mut w = stream;
+    // A plain GET (a collection manifest's) is answered whole, as any server does.
+    if range.is_none() {
+        let head =
+            format!("HTTP/1.1 200 X\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+        let _ = w.write_all(head.as_bytes());
+        let _ = w.write_all(data);
+        return;
+    }
     let parsed = range.as_deref().and_then(|r| {
         let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
         Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))

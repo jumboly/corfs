@@ -1564,20 +1564,31 @@ mod http {
                         let _ = out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     };
-                    let range = range.unwrap();
-                    let (a, b) = range
-                        .strip_prefix("bytes=")
-                        .unwrap()
-                        .split_once('-')
-                        .unwrap();
-                    let a: usize = a.parse().unwrap();
-                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
-                    let body = &data[a..=b];
-                    let head = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        data.len(),
-                        body.len()
-                    );
+                    // A plain GET (the manifest's) is answered whole, as any server does.
+                    let (head, body) = match range {
+                        Some(range) => {
+                            let (a, b) = range
+                                .strip_prefix("bytes=")
+                                .unwrap()
+                                .split_once('-')
+                                .unwrap();
+                            let a: usize = a.parse().unwrap();
+                            let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                            let head = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len(),
+                                b - a + 1
+                            );
+                            (head, &data[a..=b])
+                        }
+                        None => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            ),
+                            &data[..],
+                        ),
+                    };
                     let _ = out.write_all(head.as_bytes());
                     let _ = out.write_all(body);
                 });

@@ -711,9 +711,10 @@ fn merge_joins_archives_with_paths_kept() {
 
 // ---- Collections ------------------------------------------------------------------------
 
-/// Serves the files under `root` with `Range` support on 127.0.0.1 (404 for others),
-/// one request per connection; returns the base URL, ending in `/`. Queries are ignored,
-/// so tests can check that a manifest's query reaches its archives' URLs harmlessly.
+/// Serves the files under `root` with `Range` support on 127.0.0.1 (200 with the whole
+/// file without `Range`, 404 for others), one request per connection; returns the base
+/// URL, ending in `/`. Queries are ignored, so tests can check that a manifest's query
+/// reaches its archives' URLs harmlessly.
 fn serve_dir(root: std::path::PathBuf) -> String {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -741,7 +742,17 @@ fn serve_dir(root: std::path::PathBuf) -> String {
                 );
                 continue;
             };
-            let (a, b) = range.unwrap();
+            // A plain GET (a manifest's) is answered whole with 200, as by a static
+            // host that does not serve ranges of a compressed response.
+            let Some((a, b)) = range else {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    data.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&data);
+                continue;
+            };
             let b = b.min(data.len() - 1);
             let body = &data[a..=b];
             let head = format!(

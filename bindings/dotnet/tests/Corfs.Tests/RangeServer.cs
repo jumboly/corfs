@@ -10,10 +10,10 @@ using System.Threading.Tasks;
 namespace Corfs.Tests
 {
     /// <summary>
-    /// A minimal HTTP/1.1 server for one object at <c>/t.corfs</c>, or for named objects, with Range support,
-    /// one request per connection, counting requests. Query strings are ignored (as by a store that takes a
-    /// token there). Raw sockets rather than HttpListener: no URL reservation on
-    /// Windows and the same behaviour on every runtime.
+    /// A minimal HTTP/1.1 server for one object at <c>/t.corfs</c>, or for named objects, with Range support
+    /// (200 with the whole object without Range), one request per connection, counting requests. Query
+    /// strings are ignored (as by a store that takes a token there). Raw sockets rather than HttpListener:
+    /// no URL reservation on Windows and the same behaviour on every runtime.
     /// </summary>
     internal sealed class RangeServer : IDisposable
     {
@@ -94,6 +94,12 @@ namespace Corfs.Tests
                         return;
                     }
                     long total = data.Length;
+                    if (range == null)
+                    {
+                        // A plain GET (a collection manifest's) is answered whole, as any server does.
+                        Send(stream, "200 OK", $"Content-Length: {total}", data, 0, data.Length);
+                        return;
+                    }
                     long start = -1, end = -1;
                     if (range != null && range.StartsWith("bytes=", StringComparison.Ordinal))
                     {

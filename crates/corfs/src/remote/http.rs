@@ -105,6 +105,45 @@ impl HttpSource {
         })
     }
 
+    fn get(&self) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        // The timeouts are this source's, set per request on the shared agent.
+        agent()
+            .get(self.url.clone())
+            .config()
+            .timeout_connect(Some(self.connect))
+            .timeout_global(Some(self.request))
+            .build()
+    }
+
+    /// The whole object by a plain GET (no `Range`), cut at `max_len` bytes: for a
+    /// collection manifest, which is always read whole, so that it is served also where
+    /// an archive could not be, by a server that answers 200 to every GET (one that
+    /// ignores `Range`, or compresses its responses). Pass one more byte than the largest
+    /// valid length, so that a longer object is refused by its parser without being read
+    /// to its end. Retried as range reads are; no version is remembered, as one response
+    /// is all there is to compare.
+    pub fn get_all(&self, max_len: u64) -> Result<Vec<u8>> {
+        Self::retrying("whole object", || self.attempt_all(max_len))
+    }
+
+    fn attempt_all(&self, max_len: u64) -> std::result::Result<Vec<u8>, Failure> {
+        use Failure::{Fatal, Transient};
+        let resp = self.get().call().map_err(|e| Transient(e.to_string()))?;
+        match resp.status().as_u16() {
+            200..=299 => {}
+            s @ (429 | 500..=599) => return Err(Transient(format!("HTTP {s}"))),
+            s => return Err(Fatal(format!("HTTP {s}"))),
+        }
+        // `take` bounds what is buffered whatever the server sends or claims.
+        let mut body = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .take(max_len)
+            .read_to_end(&mut body)
+            .map_err(|e| Transient(e.to_string()))?;
+        Ok(body)
+    }
+
     /// One request for `bytes=offset-last`. With `prefix` (only at offset 0) the server
     /// may answer a shorter range ending at the object's end, as RFC 9110 prescribes.
     fn attempt(
@@ -119,14 +158,7 @@ impl HttpSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        // The timeouts are this source's, set per request on the shared agent.
-        let mut req = agent()
-            .get(self.url.clone())
-            .header("Range", format!("bytes={offset}-{last}"))
-            .config()
-            .timeout_connect(Some(self.connect))
-            .timeout_global(Some(self.request))
-            .build();
+        let mut req = self.get().header("Range", format!("bytes={offset}-{last}"));
         // If-Match uses strong comparison, so a weak tag would always fail with 412;
         // weak tags are still compared on the response below.
         if let Some(tag) = known
@@ -243,9 +275,18 @@ impl RangeSource for HttpSource {
 
 impl HttpSource {
     fn fetch(&self, offset: u64, last: u64, prefix: bool) -> Result<Vec<u8>> {
+        Self::retrying(&format!("bytes {offset}-{last}"), || {
+            self.attempt(offset, last, prefix)
+        })
+    }
+
+    fn retrying(
+        what: &str,
+        attempt: impl Fn() -> std::result::Result<Vec<u8>, Failure>,
+    ) -> Result<Vec<u8>> {
         let mut retries = 0;
         loop {
-            match self.attempt(offset, last, prefix) {
+            match attempt() {
                 Ok(body) => return Ok(body),
                 Err(Failure::Transient(_)) if retries < RETRIES => {
                     retries += 1;
@@ -253,7 +294,7 @@ impl HttpSource {
                 }
                 // The URL is left out on purpose: presigned URLs carry credentials.
                 Err(Failure::Transient(why) | Failure::Fatal(why)) => {
-                    return Err(Error::Remote(format!("bytes {offset}-{last}: {why}")));
+                    return Err(Error::Remote(format!("{what}: {why}")));
                 }
             }
         }
