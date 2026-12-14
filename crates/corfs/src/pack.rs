@@ -250,8 +250,10 @@ struct Held {
     ends: Vec<(usize, Option<usize>)>,
 }
 
-/// What one entry costs in [`Held::ends`].
-const ENTRY_BYTES: usize = size_of::<(usize, Option<usize>)>();
+/// What one entry costs in [`Held::ends`]: its size on a 64-bit target. Fixed rather
+/// than `size_of`, because where holding stops decides the root reservation and so the
+/// output's bytes, which must be the same for the same tree on every target.
+const ENTRY_BYTES: usize = 24;
 
 impl Held {
     /// Paths, contents and the table of entries: what the limit bounds.
