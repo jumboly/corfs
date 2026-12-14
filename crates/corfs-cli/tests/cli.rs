@@ -593,7 +593,8 @@ fn extract_subtree_progress_and_index_bytes() {
     let err = stderr_of(&out);
     let s = ok(out);
     assert!(s.contains("files:         5"), "{s}");
-    assert_eq!(final_progress(&err), "5/5 files, 13 bytes");
+    // Packing does not count the tree ahead, so there is no total.
+    assert_eq!(final_progress(&err), "5 files, 13 bytes");
     let plain = tmp.path().join("plain.corfs");
     let out = corfs(&[&"pack", &src, &plain]);
     assert_eq!(stderr_of(&out), "", "no progress without the flag");

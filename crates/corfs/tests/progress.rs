@@ -109,7 +109,7 @@ fn reports_count_everything_and_show_large_files() {
         })
         .unwrap();
         assert_eq!(stats.files, file_count(&t));
-        check_events(&ev, Some(stats.files), stats.files, data_bytes(&t));
+        check_events(&ev, None, stats.files, data_bytes(&t));
         assert!(ev.len() as u64 >= stats.files + stats.dirs);
         // Every entry is reported by its archive path.
         for p in t.keys() {

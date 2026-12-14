@@ -31,9 +31,8 @@ pub trait PackSource {
     /// be one path component (spec §6.1); a name the walk rejects, or two children that
     /// would be the same path in the archive, fail the packing.
     ///
-    /// The walk lists every directory twice, once to count the tree (which sizes the
-    /// root reservation and the progress total) and once to pack it, and expects the
-    /// same answer both times.
+    /// The walk lists every directory once, and reads the files of a directory before
+    /// it lists the next one.
     fn list(&mut self, dir: &Self::Node, out: &mut Vec<PackEntry<Self::Node>>) -> Result<()>;
 
     /// Calls `f` with the contents of file `file` and returns what it returns. Errors
@@ -143,15 +142,18 @@ impl PackSource for DirSource {
 /// kept. Symlinks, special files and non-UTF-8 names are errors rather than silent
 /// omissions, as are two names that become the same path under `case_insensitive`.
 ///
-/// `opts.root_reserve` is replaced by an estimate from a count of the tree (an extra
-/// pass over the directory listings only), so that the root usually lands at the front.
+/// `opts.root_reserve` is replaced, so that the root usually lands at the front: by an
+/// estimate from the number of entries when the tree's paths and contents come to at
+/// most 16 MiB (which is held in memory until the walk ends), by the largest reservation
+/// a one-request open can use (64 KiB with the header) otherwise. The tree is walked
+/// once; there is no counting pass.
 pub fn pack_dir(src: &Path, dst: &Path, opts: WriteOptions) -> Result<Stats> {
     pack_dir_with_progress(src, dst, opts, |_| ControlFlow::Continue(()))
 }
 
 /// [`pack_dir`] with progress reports and cancellation (see [`Progress`] for when
 /// `progress` is called; `bytes` counts bytes read from source files, `total_files` is
-/// the number of files found by the counting pass, and paths are archive paths).
+/// `None` since the tree is not counted ahead, and paths are archive paths).
 ///
 /// Cancelling fails with an error for which [`Error::is_cancelled`] is true, as any
 /// other failure does: nothing appears at `dst`, and the temporary files are removed.
@@ -166,8 +168,8 @@ pub fn pack_dir_with_progress(
 
 /// Packs the tree of `source` into a new archive at `dst`, as [`pack_dir_with_progress`]
 /// packs a directory (which is this function over a [`DirSource`]): the same walk, the
-/// same counting pass for `opts.root_reserve` and the progress total, the same errors
-/// for names that collide. A tree that lists the same names and contents as a
+/// same `opts.root_reserve`, no progress total, the same errors for names that
+/// collide. A tree that lists the same names and contents as a
 /// directory gives the same bytes as packing that directory.
 pub fn pack_source<S: PackSource>(
     source: &mut S,
@@ -175,30 +177,168 @@ pub fn pack_source<S: PackSource>(
     opts: WriteOptions,
     progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
 ) -> Result<Stats> {
-    pack_checked(source, dst, opts, progress, |_| Ok(()))
+    pack_checked(source, dst, opts, progress, None, |_| Ok(()))
 }
 
-/// [`pack_source`], with `check` given the number of files the counting pass found
-/// before anything is written.
+/// [`pack_source`], with `total_files` for the progress and `check` given the number of
+/// files the walk found, after the walk and before the archive is finished.
 pub(crate) fn pack_checked<S: PackSource>(
     source: &mut S,
     dst: &Path,
     opts: WriteOptions,
     progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
+    total_files: Option<u64>,
     check: impl FnOnce(u64) -> Result<()>,
 ) -> Result<Stats> {
-    let root = source.root();
-    let (entries, dirs) = count_entries(source, &root)?;
-    check(entries - dirs)?;
-    let opts = WriteOptions {
-        root_reserve: root_reserve(entries, opts.block_size),
-        ..opts
+    pack_held(source, dst, opts, progress, total_files, check, HOLD_LIMIT)
+}
+
+/// [`pack_checked`] holding back at most `limit` bytes (a parameter so that tests can
+/// cross it with small trees).
+fn pack_held<S: PackSource>(
+    source: &mut S,
+    dst: &Path,
+    opts: WriteOptions,
+    progress: impl FnMut(&Progress<'_>) -> ControlFlow<()>,
+    total_files: Option<u64>,
+    check: impl FnOnce(u64) -> Result<()>,
+    limit: u64,
+) -> Result<Stats> {
+    let mut out = Out {
+        dst,
+        opts,
+        limit,
+        w: None,
+        held: Held::default(),
+        files: 0,
+        dirs: 0,
     };
-    let mut rep = Reporter::new(progress, Some(entries - dirs));
-    let mut w = ArchiveWriter::create(dst, opts)?;
-    let mut prefix = String::new();
-    walk(&mut w, source, &root, &mut prefix, &mut rep)?;
+    let mut rep = Reporter::new(progress, total_files);
+    let root = source.root();
+    walk(&mut out, source, &root, &mut String::new(), &mut rep)?;
+    check(out.files)?;
+    let w = match out.w {
+        Some(w) => w,
+        // The whole tree was held, so its size is known and sizes the reservation.
+        None => create(
+            dst,
+            opts,
+            root_reserve(out.files + out.dirs, opts.block_size),
+            &out.held,
+        )?,
+    };
     w.finish()
+}
+
+/// Path and content bytes held in memory before the writer is created. A tree that
+/// fits is packed with a reservation sized from its exact entry count, as a count of
+/// the tree would size it. A larger one gets [`MAX_ROOT_RESERVE`] without knowing its
+/// count: at most 64 KiB of zeros in an archive of more than 16 MiB, and the estimate
+/// would only reach that size anyway from some two million entries (64 KiB blocks).
+/// Paths count as well as contents, so that millions of empty files still reach it.
+const HOLD_LIMIT: u64 = 16 << 20;
+
+/// Entries walked but not yet written, in the writer's order.
+#[derive(Default)]
+struct Held {
+    paths: String,
+    data: Vec<u8>,
+    /// For each entry, where its path ends in `paths` and, for a file, where its
+    /// contents end in `data` (`None` for a directory). One allocation per buffer
+    /// rather than per entry keeps the overhead of many small entries down.
+    ends: Vec<(usize, Option<usize>)>,
+}
+
+impl Held {
+    fn bytes(&self) -> u64 {
+        (self.paths.len() + self.data.len()) as u64
+    }
+}
+
+/// The walk's output: entries held in memory until the tree turns out larger than
+/// `limit`, then an [`ArchiveWriter`]. Holding back is what lets a single walk (every
+/// directory listed once, files read as soon as they are found) still size the root
+/// reservation of a small archive from its entry count.
+struct Out<'a> {
+    dst: &'a Path,
+    opts: WriteOptions,
+    limit: u64,
+    w: Option<ArchiveWriter>,
+    held: Held,
+    files: u64,
+    dirs: u64,
+}
+
+impl Out<'_> {
+    fn add_dir(&mut self, path: &str) -> Result<()> {
+        self.dirs += 1;
+        if let Some(w) = &mut self.w {
+            return w.add_dir(path);
+        }
+        self.held.paths.push_str(path);
+        self.held.ends.push((self.held.paths.len(), None));
+        self.start_if_over()
+    }
+
+    fn add(&mut self, path: &str, r: &mut dyn Read) -> Result<()> {
+        self.files += 1;
+        if let Some(w) = &mut self.w {
+            return w.add(path, r);
+        }
+        let room = self
+            .limit
+            .saturating_sub(self.held.bytes() + path.len() as u64);
+        let start = self.held.data.len();
+        // One byte past the room tells a file that does not fit without reading it
+        // all: a multi-gigabyte file is never held whole.
+        Read::take(&mut *r, room.saturating_add(1)).read_to_end(&mut self.held.data)?;
+        if (self.held.data.len() - start) as u64 > room {
+            let mut w = create(self.dst, self.opts, MAX_ROOT_RESERVE, &self.held)?;
+            let head = self.held.data.get(start..).unwrap_or_default();
+            w.add(path, &mut head.chain(r))?;
+            self.held = Held::default();
+            self.w = Some(w);
+            return Ok(());
+        }
+        self.held.paths.push_str(path);
+        self.held
+            .ends
+            .push((self.held.paths.len(), Some(self.held.data.len())));
+        self.start_if_over()
+    }
+
+    /// Past the limit by paths alone (or a long last path), writing starts.
+    fn start_if_over(&mut self) -> Result<()> {
+        if self.held.bytes() > self.limit {
+            self.w = Some(create(self.dst, self.opts, MAX_ROOT_RESERVE, &self.held)?);
+            self.held = Held::default();
+        }
+        Ok(())
+    }
+}
+
+/// A writer for `dst` with `root_reserve`, given the held entries.
+fn create(dst: &Path, opts: WriteOptions, root_reserve: u64, held: &Held) -> Result<ArchiveWriter> {
+    let mut w = ArchiveWriter::create(
+        dst,
+        WriteOptions {
+            root_reserve,
+            ..opts
+        },
+    )?;
+    let (mut path_at, mut data_at) = (0, 0);
+    for &(path_end, data_end) in &held.ends {
+        let path = held.paths.get(path_at..path_end).unwrap_or_default();
+        path_at = path_end;
+        match data_end {
+            None => w.add_dir(path)?,
+            Some(end) => {
+                w.add(path, &mut held.data.get(data_at..end).unwrap_or_default())?;
+                data_at = end;
+            }
+        }
+    }
+    Ok(w)
 }
 
 /// A source file read for packing, counted into the progress, with a report after
@@ -213,7 +353,10 @@ struct Counted<'r, F> {
 
 impl<F: FnMut(&Progress<'_>) -> ControlFlow<()>> Read for Counted<'_, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
+        // Never past the next report: a caller with a large buffer (`read_to_end` grows
+        // its own) would otherwise get several MiB per call and a report only after each.
+        let len = buf.len().min(CHUNK - self.since);
+        let n = self.file.read(&mut buf[..len])?;
         self.rep.add_bytes(n);
         self.since += n;
         if self.since >= CHUNK {
@@ -222,25 +365,6 @@ impl<F: FnMut(&Progress<'_>) -> ControlFlow<()>> Read for Counted<'_, F> {
         }
         Ok(n)
     }
-}
-
-/// Files and directories below `dir` (each is one index entry), and how many of them
-/// are directories, from the listings alone, without opening files (for the file system;
-/// an expanding source opens its containers), so that sizing the reservation costs
-/// little next to packing. Names are not checked: the real walk rejects them. A tree
-/// that changes in between only makes the estimate (and the progress total) off.
-fn count_entries<S: PackSource>(source: &mut S, dir: &S::Node) -> Result<(u64, u64)> {
-    let mut list = Vec::new();
-    source.list(dir, &mut list)?;
-    let (mut n, mut dirs) = (list.len() as u64, 0);
-    for e in list {
-        if e.is_dir {
-            let (a, b) = count_entries(source, &e.node)?;
-            n += a;
-            dirs += 1 + b;
-        }
-    }
-    Ok((n, dirs))
 }
 
 /// Encoded bytes per index entry: 20 (extent) + 2 (varints) + 0.25 (restart slot) +
@@ -291,13 +415,13 @@ struct Named<N> {
 }
 
 fn walk<S: PackSource, F: FnMut(&Progress<'_>) -> ControlFlow<()>>(
-    w: &mut ArchiveWriter,
+    w: &mut Out<'_>,
     source: &mut S,
     dir: &S::Node,
     prefix: &mut String,
     rep: &mut Reporter<F>,
 ) -> Result<()> {
-    let ci = w.case_insensitive();
+    let ci = w.opts.case_insensitive;
     let mut list = Vec::new();
     source.list(dir, &mut list)?;
     let mut named = Vec::with_capacity(list.len());
@@ -384,6 +508,170 @@ fn collision<N>(named: &mut [Named<N>]) -> Option<(&Named<N>, &Named<N>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Archive, Stat};
+    use std::collections::BTreeMap;
+
+    /// An in-memory tree (`None` for a directory) that counts how it is walked.
+    #[derive(Default)]
+    struct Mem {
+        tree: BTreeMap<String, Option<Vec<u8>>>,
+        lists: BTreeMap<String, u32>,
+        /// Directories listed when the first file was read.
+        listed_at_first_read: Option<usize>,
+    }
+
+    impl Mem {
+        fn new(entries: &[(&str, Option<&[u8]>)]) -> Mem {
+            Mem {
+                tree: entries
+                    .iter()
+                    .map(|(p, d)| (p.to_string(), d.map(<[u8]>::to_vec)))
+                    .collect(),
+                ..Mem::default()
+            }
+        }
+
+        /// What the walk holds of the whole tree: path and content bytes.
+        fn held_bytes(&self) -> u64 {
+            self.tree
+                .iter()
+                .map(|(p, d)| (p.len() + d.as_ref().map_or(0, Vec::len)) as u64)
+                .sum()
+        }
+    }
+
+    impl PackSource for Mem {
+        type Node = String;
+        fn root(&self) -> String {
+            String::new()
+        }
+        fn list(&mut self, dir: &String, out: &mut Vec<PackEntry<String>>) -> Result<()> {
+            *self.lists.entry(dir.clone()).or_default() += 1;
+            let prefix = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            for (p, d) in &self.tree {
+                if let Some(name) = p.strip_prefix(&prefix).filter(|n| !n.contains('/')) {
+                    out.push(PackEntry {
+                        name: name.to_string(),
+                        is_dir: d.is_none(),
+                        node: p.clone(),
+                    });
+                }
+            }
+            Ok(())
+        }
+        fn read(
+            &mut self,
+            file: &String,
+            f: &mut dyn FnMut(&mut dyn Read) -> Result<()>,
+        ) -> Result<()> {
+            self.listed_at_first_read.get_or_insert(self.lists.len());
+            let data = self.tree.get(file).cloned().flatten().unwrap_or_default();
+            f(&mut &data[..])
+        }
+    }
+
+    fn pack(src: &mut Mem, dst: &Path, limit: u64) -> Archive {
+        let opts = WriteOptions::default();
+        let none = |_: &Progress<'_>| ControlFlow::Continue(());
+        pack_held(src, dst, opts, none, None, |_| Ok(()), limit).unwrap();
+        let a = Archive::open_mapped(dst).unwrap();
+        a.verify().unwrap();
+        for (p, d) in &src.tree {
+            match d {
+                Some(d) => assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]), "{p}"),
+                None => assert_eq!(a.stat(p).unwrap(), Some(Stat::Dir), "{p}"),
+            }
+        }
+        a
+    }
+
+    /// Where file data starts: the lowest offset of a non-empty file.
+    fn data_start(a: &Archive, src: &Mem) -> u64 {
+        src.tree
+            .iter()
+            .filter(|(_, d)| d.as_ref().is_some_and(|d| !d.is_empty()))
+            .map(|(p, _)| match a.stat(p).unwrap() {
+                Some(Stat::File(e)) => e.offset,
+                other => panic!("{p}: {other:?}"),
+            })
+            .min()
+            .unwrap()
+    }
+
+    fn tiles() -> Mem {
+        let mut t = Vec::new();
+        for z in 0..3 {
+            t.push((format!("{z}"), None));
+            for x in 0..4 {
+                t.push((format!("{z}/{x}"), None));
+                for y in 0..4 {
+                    t.push((format!("{z}/{x}/{y}.png"), Some(vec![z as u8; 10 + y])));
+                }
+            }
+        }
+        t.push(("empty".into(), None));
+        let t: Vec<(&str, Option<&[u8]>)> =
+            t.iter().map(|(p, d)| (p.as_str(), d.as_deref())).collect();
+        Mem::new(&t)
+    }
+
+    #[test]
+    fn lists_each_directory_once_and_reads_files_as_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut src = tiles();
+        let none = |_: &Progress<'_>| ControlFlow::Continue(());
+        let opts = WriteOptions::default();
+        pack_source(&mut src, &tmp.path().join("t.corfs"), opts, none).unwrap();
+        let dirs = 1 + src.tree.values().filter(|d| d.is_none()).count();
+        assert_eq!(src.lists.len(), dirs);
+        assert!(src.lists.values().all(|&n| n == 1), "{:?}", src.lists);
+        // Depth first: the root, `0` and `0/0`, not the whole tree.
+        assert_eq!(src.listed_at_first_read, Some(3));
+    }
+
+    #[test]
+    fn held_tree_gets_the_estimated_reservation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut src = tiles();
+        let entries = src.tree.len() as u64;
+        let bytes = src.held_bytes();
+        // Exactly at the limit is still held.
+        let a = pack(&mut src, &tmp.path().join("t.corfs"), bytes);
+        let reserve = root_reserve(entries, WriteOptions::default().block_size);
+        assert_eq!(data_start(&a, &src), HEADER_LEN as u64 + reserve);
+        assert_eq!(a.header().unwrap().root.offset, HEADER_LEN as u64);
+    }
+
+    #[test]
+    fn larger_tree_gets_the_largest_reservation() {
+        let front = HEADER_LEN as u64 + MAX_ROOT_RESERVE;
+        let tmp = tempfile::tempdir().unwrap();
+        // One byte over: the last file crosses the limit.
+        let mut src = tiles();
+        let bytes = src.held_bytes();
+        let a = pack(&mut src, &tmp.path().join("a.corfs"), bytes - 1);
+        assert_eq!(data_start(&a, &src), front);
+        assert_eq!(a.header().unwrap().root.offset, HEADER_LEN as u64);
+        // A file far larger than the limit, read past it once writing has started.
+        let big: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        for limit in [0, 1, 20, 1_000] {
+            let mut src = Mem::new(&[("a", Some(b"abc")), ("b/big", Some(&big)), ("b", None)]);
+            let a = pack(&mut src, &tmp.path().join(format!("b{limit}.corfs")), limit);
+            assert_eq!(data_start(&a, &src), front, "limit {limit}");
+        }
+        // Empty files: the limit is reached by their paths alone.
+        let names: Vec<String> = (0..100).map(|i| format!("d/{i:03}")).collect();
+        let mut t: Vec<(&str, Option<&[u8]>)> =
+            names.iter().map(|n| (n.as_str(), Some(&b""[..]))).collect();
+        t.extend([("d", None), ("z", Some(&b"x"[..]))]);
+        let mut src = Mem::new(&t);
+        let a = pack(&mut src, &tmp.path().join("c.corfs"), 200);
+        assert_eq!(data_start(&a, &src), front);
+    }
 
     #[test]
     fn collisions_name_both_originals() {

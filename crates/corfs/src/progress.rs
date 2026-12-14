@@ -25,9 +25,10 @@ pub struct Progress<'a> {
     /// current file.
     pub bytes: u64,
     /// Files the operation expects in all, where that is known without extra work:
-    /// the count of the source tree for packing (taken before packing starts, so a tree
-    /// that changes meanwhile makes it inexact), the header's file count for verifying
-    /// or extracting a whole archive, `None` for a subtree.
+    /// the header's file count for verifying or extracting a whole archive, the sum of
+    /// the inputs' headers for merging, `None` for a subtree and for packing a tree
+    /// (which is not counted ahead, since listing a large tree twice costs as much as
+    /// the listing itself).
     pub total_files: Option<u64>,
     /// The archive path of the entry being processed or just finished.
     pub path: &'a str,

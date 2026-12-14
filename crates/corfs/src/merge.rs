@@ -22,7 +22,8 @@ use std::path::Path;
 /// byte. Memory is the listings of the directories on the current path, as for
 /// `pack_dir`, not the number of entries. Each file's CRC-32C is checked as it is
 /// copied, and the number of files found is checked against the inputs' headers
-/// before anything is written; run `verify` on an input for a full check.
+/// before the output is finished (a mismatch leaves nothing at `dst`); run `verify` on
+/// an input for a full check. The progress total is that sum of the headers.
 pub fn merge(
     inputs: &[impl AsRef<Path>],
     dst: &Path,
@@ -65,7 +66,7 @@ pub fn merge(
         case_insensitive: ci,
         ..opts
     };
-    pack_checked(&mut source, dst, opts, progress, |found| {
+    pack_checked(&mut source, dst, opts, progress, Some(expected), |found| {
         // Listing only follows directory entries; a damaged input could hide files
         // from it, which would otherwise vanish from the output without a word.
         if found == expected {

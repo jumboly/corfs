@@ -283,7 +283,7 @@ fn without_expand_containers_stay_files() {
 }
 
 #[test]
-fn progress_knows_the_expanded_total() {
+fn progress_counts_the_expanded_files() {
     let s = Scratch::new();
     let src = s.path("src");
     put_containers(
@@ -303,7 +303,11 @@ fn progress_knows_the_expanded_total() {
     ]);
     assert!(o.status.success());
     let err = String::from_utf8(o.stderr).unwrap();
-    assert!(err.contains("3/3 files"), "{err}");
+    // The expanded files, without a total: the tree is not counted ahead.
+    assert!(
+        err.contains("3 files, 3 bytes") && !err.contains("/3 files"),
+        "{err}"
+    );
 }
 
 // A ZIP written byte by byte, for what a ZIP writer will not produce: raw names in

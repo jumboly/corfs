@@ -233,4 +233,18 @@ fn damaged_inputs_are_errors() {
     bytes[at] = b'P';
     fs::write(&a, &bytes).unwrap();
     merge_fails(&[a], &out, &["a.corfs: x", "CRC-32C mismatch"]);
+
+    // A header that counts a file the listing does not find (checked after the walk,
+    // before anything appears at the destination).
+    let b = pack_tree(tmp.path(), "b", &[("y", Some("1"))], false);
+    let mut bytes = fs::read(&b).unwrap();
+    bytes[24..32].copy_from_slice(&2u64.to_le_bytes());
+    let crc = corfs_core::crc32c(&bytes[..60]);
+    bytes[60..64].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&b, &bytes).unwrap();
+    merge_fails(
+        &[b],
+        &out,
+        &["hold 2 files by their headers, but 1 were found"],
+    );
 }

@@ -774,7 +774,8 @@ export const backend: Api = {
     return simulate({
       kind: 'pack',
       archive: null,
-      total: n,
+      // As the real one: packing does not count the tree ahead.
+      total: null,
       files: (step) => Math.round((n * step) / sim.steps),
       path: (step) => `tiles/14/${14_550 + step}/${6_451 + ((step * 37) % 300)}.png`,
       fail: sim.failPack

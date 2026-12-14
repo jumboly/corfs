@@ -34,7 +34,7 @@ pub struct WriteOptions {
     /// fits when the archive is finished it is written there, so a remote reader gets
     /// header and root with one request for the start of the object; otherwise it goes
     /// at the end and the reservation stays unreferenced zeros. File data starts at
-    /// `64 + root_reserve`. [`pack_dir`](crate::pack_dir) sets this itself from a count of the source tree.
+    /// `64 + root_reserve`. [`pack_dir`](crate::pack_dir) sets this itself from the size of the source tree.
     pub root_reserve: u64,
 }
 
@@ -270,11 +270,6 @@ impl ArchiveWriter {
         self.emit_closed()?;
         self.done(key, path);
         Ok(())
-    }
-
-    /// Whether the archive is being written case-insensitively (for the walk's order).
-    pub(crate) fn case_insensitive(&self) -> bool {
-        self.opts.case_insensitive
     }
 
     fn check_usable(&self) -> Result<()> {
