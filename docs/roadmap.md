@@ -39,7 +39,7 @@
   第 2 段階（PMTiles・MBTiles）も実装した（2026-12-13）。`--expand pmtiles,mbtiles`（`--tile-compression keep|decompress`）で
   `header.json`・`metadata.json`・`{z}/{x}/{y}.{拡張子}`（XYZ）に展開する。残りは tar（第 3 段階）。
 - リリースの仕組み（2026-12-14）: `.github/workflows/release.yml`。タグ `v<版>` 1 本で全部品の配布物（CLI、C / C++、GDAL プラグイン、.NET、Python、ビューアー）を作り、
-  下書きの GitHub Release に添付する。`dev` ではリリースの手前（配布物・`SHA256SUMS`・Release のコマンドの表示）まで動く。手順は `docs/release.md`。
+  下書きの GitHub Release に添付する。`dev` ではリリースの手前（配布物・`SHA256SUMS`・Release のコマンドの表示）まで動く。手順は `docs/release.md`。 `v0.1.0` を 2026-12-15 に公開した。
   タグからの起動と Release の作成は、まだ一度も実行していない。
 - フォーマットのレビュー（issue #1）: 2〜9・11〜14 は `dev` で対応した（2026-12-14。仕様の文、Python の ETag 固定、CRC の検査の表、CLI の順序、マニフェストの基準と 200 応答、
   展開先の制限の文書、先読みの再利用、一覧の末尾、ルートテーブルの警告）。10 は制限として文書に書いただけ（NUL 区切りなどの出力は無い）。
@@ -52,7 +52,6 @@
 - Docker を起動しての Linux 検証（musl + mimalloc の計測を含む）— 保留。
 - 実際の S3 / Azure / GCS での検証 — 保留。
 - 実際の GIS データでの検証 — データの用意待ち。ここまでの検証はすべて合成データ。
-- 下書きの Release `v0.1.0` の公開 — 指示があってから（`main` への反映とタグの push は 2026-12-15 に済み。手順は `docs/release.md`）。
 - Tile Collection（`docs/tile-collection.md`）— 構想段階。タイルも順位 10 の CORFS コレクションで扱う方針に決まった（2026-12-13）。実行環境・タイルの大きさ・浅いズームの作り方・対象範囲は実装時に相談する。
 - マウント（順位 11）の検証環境と Windows の要否、rclone バックエンド案との比較（`docs/mount-plan.md`）。
 
