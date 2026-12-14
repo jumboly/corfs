@@ -27,6 +27,7 @@ from test_compare import check_archive
 
 import corfs
 from corfs import Entry, Kind, ListKinds, Stat
+from corfs import _format as F
 from corfs._collection import parse_manifest, resolve_url
 
 COLLECTION_MODES = ["mapped", "unmapped", "http", "remote"]
@@ -737,3 +738,27 @@ def test_missing_manifest(tmp_path: Path) -> None:
     for opener in (corfs.Archive.open_collection_mapped, corfs.Archive.open_collection_unmapped):
         with pytest.raises(corfs.NotFoundError):
             opener(tmp_path / "nope.corfs.json")
+
+
+def test_max_root_bytes(
+    tmp_path: Path, open_collection: OpenCollection, request: pytest.FixtureRequest
+) -> None:
+    """``max_root_bytes`` bounds the root table of each archive, checked when the
+    archive is first used; a mapped collection has no such limit (nor the argument)."""
+    t = Tree()
+    t.add_file("a/f", b"a")
+    m = make_collection(tmp_path / "c", {"a.corfs": t.subtree("a")}, [("a", "a.corfs")])
+    data = (tmp_path / "c" / "a.corfs").read_bytes()
+    n = F.parse_header(data[: F.HEADER_LEN], len(data)).root.length
+    if request.node.callspec.params["open_collection"] == "mapped":
+        with pytest.raises(TypeError):
+            open_collection(m, max_root_bytes=n)
+        assert open_collection(m).get("a/f") == b"a"
+        return
+    a = open_collection(m, max_root_bytes=n - 1)
+    with pytest.raises(corfs.CollectionError) as e:
+        a.get("a/f")
+    assert isinstance(e.value.__cause__, corfs.CorruptError)
+    assert f"root table is {n} bytes" in str(e.value.__cause__)
+    assert "max_root_bytes" in str(e.value.__cause__)
+    assert open_collection(m, max_root_bytes=n).get("a/f") == b"a"

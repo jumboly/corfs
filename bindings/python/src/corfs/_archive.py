@@ -347,15 +347,22 @@ class Archive:
         *,
         verify_files: bool = True,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
+        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open a local archive with positioned reads instead of a memory mapping.
 
         For archives on network file systems (NFS, SMB, EFS, ...), where a read error
         becomes an exception instead of a crash. Read like a remote archive: one read
         to open, at most one index block per lookup (CRC-checked, cached up to
-        ``cache_bytes``), one read per file read.
+        ``cache_bytes``), one read per file read. An archive whose root table is
+        larger than ``max_root_bytes`` is refused (the root stays in memory while open).
         """
-        return cls.open_remote(FileSource(path), verify_files=verify_files, cache_bytes=cache_bytes)
+        return cls.open_remote(
+            FileSource(path),
+            verify_files=verify_files,
+            cache_bytes=cache_bytes,
+            max_root_bytes=max_root_bytes,
+        )
 
     @classmethod
     def open_url(
@@ -367,6 +374,7 @@ class Archive:
         verify_files: bool = True,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
         prefix_bytes: int = C.DEFAULT_PREFIX_BYTES,
+        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open an archive over HTTP(S) Range requests (standard library only).
 
@@ -374,10 +382,15 @@ class Archive:
         ``prefix_bytes``); a lookup fetches at most one index block (CRC-checked,
         cached); ``get`` is one more request. An archive no longer than
         ``prefix_bytes`` arrives whole with the first request and needs no more.
+        ``max_root_bytes`` as for :meth:`open_unmapped`.
         """
         source = HttpSource(url, timeout=timeout, headers=headers)
         return cls.open_remote(
-            source, verify_files=verify_files, cache_bytes=cache_bytes, prefix_bytes=prefix_bytes
+            source,
+            verify_files=verify_files,
+            cache_bytes=cache_bytes,
+            prefix_bytes=prefix_bytes,
+            max_root_bytes=max_root_bytes,
         )
 
     @classmethod
@@ -388,12 +401,14 @@ class Archive:
         verify_files: bool = True,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
         prefix_bytes: int = C.DEFAULT_PREFIX_BYTES,
+        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open an archive from any :class:`RangeSource` (the archive closes it when done)."""
         cache = C.BlockCache(cache_bytes)
         core = C.open_source(
             source,
             prefix_bytes=prefix_bytes,
+            max_root_bytes=max_root_bytes,
             cache=cache,
             cache_id=cache.new_id(),
             verify_files=verify_files,
@@ -447,9 +462,11 @@ class Archive:
         max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
         prefix_bytes: int = C.COLLECTION_PREFIX_BYTES,
+        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """As :meth:`open_collection_mapped`, reading each archive as :meth:`open_unmapped`
-        does. All archives share one index-block cache of ``cache_bytes``."""
+        does. All archives share one index-block cache of ``cache_bytes``;
+        ``max_root_bytes`` bounds the root table of each."""
         from . import _collection
 
         base = os.path.dirname(os.path.abspath(os.fspath(path)))
@@ -459,7 +476,13 @@ class Archive:
             return FileSource(os.path.join(base, *ref.split("/")))
 
         return cls._remote_collection(
-            manifest, source_for, verify_files, max_open_archives, cache_bytes, prefix_bytes
+            manifest,
+            source_for,
+            verify_files,
+            max_open_archives,
+            cache_bytes,
+            prefix_bytes,
+            max_root_bytes,
         )
 
     @classmethod
@@ -473,6 +496,7 @@ class Archive:
         max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
         prefix_bytes: int = C.COLLECTION_PREFIX_BYTES,
+        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open the manifest at ``url`` (one request) and read each archive over HTTP(S)
         at the URL its reference resolves to, with the manifest's query string
@@ -485,7 +509,13 @@ class Archive:
             return HttpSource(_collection.resolve_url(url, ref), timeout=timeout, headers=headers)
 
         return cls._remote_collection(
-            manifest, source_for, verify_files, max_open_archives, cache_bytes, prefix_bytes
+            manifest,
+            source_for,
+            verify_files,
+            max_open_archives,
+            cache_bytes,
+            prefix_bytes,
+            max_root_bytes,
         )
 
     @classmethod
@@ -498,12 +528,19 @@ class Archive:
         max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
         prefix_bytes: int = C.COLLECTION_PREFIX_BYTES,
+        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open a collection from the manifest's bytes; ``source_for(reference)`` gives
         the :class:`RangeSource` of the archive a row refers to (resolving the
         reference against the manifest's location is up to the caller)."""
         return cls._remote_collection(
-            bytes(manifest), source_for, verify_files, max_open_archives, cache_bytes, prefix_bytes
+            bytes(manifest),
+            source_for,
+            verify_files,
+            max_open_archives,
+            cache_bytes,
+            prefix_bytes,
+            max_root_bytes,
         )
 
     @classmethod
@@ -515,11 +552,13 @@ class Archive:
         max_open_archives: int,
         cache_bytes: int,
         prefix_bytes: int,
+        max_root_bytes: int,
     ) -> Archive:
         def opener(ref: str, cache_id: int, cache: C.BlockCache) -> C.Core:
             return C.open_source(
                 source_for(ref),
                 prefix_bytes=prefix_bytes,
+                max_root_bytes=max_root_bytes,
                 cache=cache,
                 cache_id=cache_id,
                 verify_files=verify_files,

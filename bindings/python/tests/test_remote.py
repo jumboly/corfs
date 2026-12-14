@@ -3,8 +3,10 @@ and the CRC implementations."""
 
 from __future__ import annotations
 
+import inspect
 import os
 import random
+import shutil
 import threading
 from pathlib import Path
 
@@ -13,7 +15,8 @@ from helpers import CountingSource, RangeServer, Tree, pack, range_server
 from test_fixtures import FIXTURES
 
 import corfs
-from corfs import _crc
+from corfs import _core, _crc
+from corfs import _format as F
 
 
 def tile_tree(n: int = 16) -> Tree:
@@ -280,6 +283,48 @@ def test_http_does_not_mix_versions(tmp_path: Path) -> None:
                 assert f.read_at(0, 4) + f.read_at(4, 4) == b"AAAAAAAA"
             assert a.get("f") == b"AAAAAAAA"
         assert len(s.if_match) >= 3 and set(s.if_match) == {None}
+
+
+def root_length(path: Path) -> int:
+    data = path.read_bytes()
+    return F.parse_header(data[: F.HEADER_LEN], len(data)).root.length
+
+
+def test_max_root_bytes_default() -> None:
+    # The same as `RemoteOptions::default().max_root_bytes` in
+    # crates/corfs/src/remote.rs (256 << 20), which `corfs pack` warns about.
+    assert _core.DEFAULT_MAX_ROOT_BYTES == 256 * 2**20
+    A = corfs.Archive
+    for f in (A.open_unmapped, A.open_url, A.open_remote, A.open_collection_unmapped,
+              A.open_collection_url, A.open_collection_remote):  # fmt: skip
+        assert inspect.signature(f).parameters["max_root_bytes"].default == 256 * 2**20
+    # A mapping holds no copy of the root, so it has no limit to set.
+    for m in (A.open_mapped, A.open_collection_mapped):
+        assert "max_root_bytes" not in inspect.signature(m).parameters
+
+
+@pytest.mark.parametrize("mode", ["unmapped", "http", "remote"])
+def test_max_root_bytes(tmp_path: Path, http: RangeServer, mode: str) -> None:
+    """A root larger than ``max_root_bytes`` is refused with a message that names the
+    argument; one of exactly that size opens. A mapping opens regardless."""
+    path = tmp_path / "v1.corfs"
+    shutil.copyfile(FIXTURES / "v1.corfs", path)
+    n = root_length(path)
+
+    def open_(limit: int) -> corfs.Archive:
+        if mode == "unmapped":
+            return corfs.Archive.open_unmapped(path, max_root_bytes=limit)
+        if mode == "http":
+            return corfs.Archive.open_url(http.url(path), max_root_bytes=limit)
+        return corfs.Archive.open_remote(corfs.FileSource(path), max_root_bytes=limit)
+
+    with pytest.raises(corfs.CorruptError, match=f"root table is {n} bytes.*max_root_bytes"):
+        open_(n - 1)
+    for limit in (n, n + 1):
+        with open_(limit) as a:
+            assert a.get("a.txt") == b"a\n"
+    with corfs.Archive.open_mapped(path) as a:
+        assert a.get("a.txt") == b"a\n"
 
 
 def test_missing_and_not_corfs_files(tmp_path: Path) -> None:

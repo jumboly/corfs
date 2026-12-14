@@ -98,6 +98,8 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # URL なら Archive.ope
   ```
 
 `open_unmapped`・`open_url`・`open_remote` は `cache_bytes`（インデックスブロックのキャッシュ、既定 64 MiB）と `prefix_bytes`（開くときに先頭を読む量、既定 64 KiB）を受け取る。
+また、開いている間ルートテーブルをメモリに持つので、ルートテーブルが `max_root_bytes`（既定 256 MiB。Rust の `RemoteOptions::max_root_bytes` と同じ）より大きいアーカイブは
+`CorruptError` で拒否する（`corfs pack`・`merge` はこれを超えると警告する）。`open_mapped` には上限が無い。
 
 ### ゼロコピー
 
@@ -126,6 +128,7 @@ a = corfs.Archive.open_collection_remote(manifest_bytes, lambda ref: MySource(re
 - 開いたままにするアーカイブは `max_open_archives`（既定 128）まで。マニフェストの異なるアーカイブがそれ以下なら、使ったものは閉じるまで開いたまま。
   それより多ければ、最近使っていないものから手放し、次に使うときに開き直して照合する（使用中の操作や開いているファイルは、自分のアーカイブを保つ）。
 - `_unmapped`・`_url`・`_remote` では、全アーカイブがインデックスブロックのキャッシュ（`cache_bytes`、既定 64 MiB）を共有し、開くときに先頭 16 KiB を読む（`prefix_bytes`）。
+  `max_root_bytes`（既定 256 MiB）は各アーカイブのルートテーブルに効き、超えるアーカイブはそれを使う操作が `CollectionError` になる。
 - 不正なマニフェストは開くときに `CollectionError`、未知の版は `UnsupportedVersionError`。マニフェストの JSON は仕様 3 節の規則（BOM、重複したメンバー名、孤立サロゲート、
   整数の書き方、16 MiB）どおりに検査する。
 

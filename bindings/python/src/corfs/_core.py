@@ -23,10 +23,12 @@ from ._source import RangeSource
 DEFAULT_CACHE_BYTES = 64 * 2**20
 DEFAULT_PREFIX_BYTES = 64 * 1024
 COLLECTION_PREFIX_BYTES = 16 * 1024
-# The spec sets no limit on the root table, but lets readers set one (section 4.5).
-# 1 GiB is about 70 billion files at the default block size, and stops a damaged
-# header of an archive of unknown length from asking for an absurd allocation.
-MAX_ROOT_LEN = 2**30
+# The spec sets no limit on the root table, but lets readers set one (section 4.5);
+# a reader that is not mapped holds the root in memory while open, and the limit stops
+# a damaged header from asking for an absurd allocation. The same default as the Rust
+# reader (`RemoteOptions::max_root_bytes`), so that the warning of `corfs pack` and
+# `corfs merge` about a root over it holds for both.
+DEFAULT_MAX_ROOT_BYTES = 256 * 2**20
 
 
 class BlockCache:
@@ -273,6 +275,7 @@ def open_source(
     source: RangeSource,
     *,
     prefix_bytes: int,
+    max_root_bytes: int,
     cache: BlockCache,
     cache_id: int,
     verify_files: bool,
@@ -288,8 +291,13 @@ def open_source(
         if size is None and len(head) < min(prefix_bytes, header.archive_length):
             raise CorruptError("archive is shorter than its header says")
         r = header.root
-        if r.length > MAX_ROOT_LEN:
-            raise CorruptError(f"root table of {r.length} bytes is larger than this reader allows")
+        # Checked before fetching it, so that a damaged or hostile header cannot make
+        # us download and hold an arbitrarily large root.
+        if r.length > max_root_bytes:
+            raise CorruptError(
+                f"root table is {r.length} bytes, over the limit of {max_root_bytes}"
+                " (raise it with max_root_bytes)"
+            )
         if r.offset + r.length <= len(head):
             data = head[r.offset : r.offset + r.length]
         else:
