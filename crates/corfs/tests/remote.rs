@@ -791,6 +791,68 @@ fn read_dir_fetches_only_the_listing() {
     assert_eq!(n, subdirs);
 }
 
+/// A listing whose first entry lies in the block before the first root key with the
+/// prefix (spec §5): in the golden fixture, `n/00`..`n/09` end the block whose root key
+/// is `\0a.txt`, and the first root key under `n/` + `0x00` is `n/10`. Starting at that
+/// root key, as the unique-match search of §6.4 may, would drop ten files.
+#[test]
+fn listing_starts_in_the_block_before_the_matching_root_key() {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.corfs"),
+    )
+    .unwrap();
+    let header = Header::parse(&bytes).unwrap();
+    let r = &header.root;
+    let root = Table::parse(&bytes[r.offset as usize..(r.offset + r.length) as usize]).unwrap();
+    let mut blocks = Vec::new();
+    let mut c = root.cursor(0).unwrap();
+    while let Some((k, e)) = c.next().unwrap() {
+        blocks.push((k.to_vec(), (e.offset, e.length)));
+    }
+    let prefix = b"n/\0";
+    let j = blocks
+        .iter()
+        .position(|(k, _)| k.starts_with(prefix))
+        .unwrap();
+    // The situation this test is about: the root key is past `n/00`, and the block
+    // before it holds `n/00`.
+    assert_eq!(blocks[j].0, b"n/\x0010");
+    assert!(j > 0 && blocks[j - 1].0.as_slice() < b"n/\x0000".as_slice());
+
+    let want: Vec<String> = (0..40).map(|i| format!("{i:02}")).collect();
+    let local = tempfile::tempdir().unwrap();
+    let path = local.path().join("v1.corfs");
+    std::fs::write(&path, &bytes).unwrap();
+    let mapped = Archive::open_mapped(&path).unwrap();
+    let names: Vec<String> = mapped
+        .read_dir("n")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, want);
+
+    // Remotely, with the first request reaching only the header, so that the blocks
+    // the listing reads are visible as requests.
+    let src = Src::new(bytes);
+    let opts = RemoteOptions {
+        open_prefix_bytes: 64,
+        ..RemoteOptions::default()
+    };
+    let a = Archive::open_remote(src.clone(), opts).unwrap();
+    src.take_log();
+    let mut names = Vec::new();
+    let flow = a.list("n", Some(Kind::File), None, |n, _| {
+        names.push(n.to_owned());
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    assert!(flow.unwrap().is_continue());
+    assert_eq!(names, want);
+    let log = src.take_log();
+    assert!(log.contains(&blocks[j - 1].1), "{log:?}");
+    assert!(log.contains(&blocks[j].1), "{log:?}");
+}
+
 #[test]
 fn open_rejects_a_length_mismatch_with_the_source() {
     let f = fixture();
