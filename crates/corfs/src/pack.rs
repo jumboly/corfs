@@ -143,10 +143,10 @@ impl PackSource for DirSource {
 /// omissions, as are two names that become the same path under `case_insensitive`.
 ///
 /// `opts.root_reserve` is replaced, so that the root usually lands at the front: by an
-/// estimate from the number of entries when the tree's paths and contents come to at
-/// most 16 MiB (which is held in memory until the walk ends), by the largest reservation
-/// a one-request open can use (64 KiB with the header) otherwise. The tree is walked
-/// once; there is no counting pass.
+/// estimate from the number of entries when the tree's paths and contents (with a few
+/// bytes per entry) come to at most 16 MiB, which is held in memory until the walk
+/// ends; by the largest reservation a one-request open can use (64 KiB with the header)
+/// otherwise. The tree is walked once; there is no counting pass.
 pub fn pack_dir(src: &Path, dst: &Path, opts: WriteOptions) -> Result<Stats> {
     pack_dir_with_progress(src, dst, opts, |_| ControlFlow::Continue(()))
 }
@@ -230,12 +230,13 @@ fn pack_held<S: PackSource>(
     w.finish()
 }
 
-/// Path and content bytes held in memory before the writer is created. A tree that
+/// Bytes held in memory before the writer is created (see [`Held::bytes`]). A tree that
 /// fits is packed with a reservation sized from its exact entry count, as a count of
 /// the tree would size it. A larger one gets [`MAX_ROOT_RESERVE`] without knowing its
 /// count: at most 64 KiB of zeros in an archive of more than 16 MiB, and the estimate
 /// would only reach that size anyway from some two million entries (64 KiB blocks).
-/// Paths count as well as contents, so that millions of empty files still reach it.
+/// Paths and the per-entry table count as well as contents, so that millions of empty
+/// files still reach it and the memory stays bounded by it.
 const HOLD_LIMIT: u64 = 16 << 20;
 
 /// Entries walked but not yet written, in the writer's order.
@@ -249,9 +250,13 @@ struct Held {
     ends: Vec<(usize, Option<usize>)>,
 }
 
+/// What one entry costs in [`Held::ends`].
+const ENTRY_BYTES: usize = size_of::<(usize, Option<usize>)>();
+
 impl Held {
+    /// Paths, contents and the table of entries: what the limit bounds.
     fn bytes(&self) -> u64 {
-        (self.paths.len() + self.data.len()) as u64
+        (self.paths.len() + self.data.len() + self.ends.len() * ENTRY_BYTES) as u64
     }
 }
 
@@ -287,7 +292,7 @@ impl Out<'_> {
         }
         let room = self
             .limit
-            .saturating_sub(self.held.bytes() + path.len() as u64);
+            .saturating_sub(self.held.bytes() + (path.len() + ENTRY_BYTES) as u64);
         let start = self.held.data.len();
         // One byte past the room tells a file that does not fit without reading it
         // all: a multi-gigabyte file is never held whole.
@@ -307,7 +312,8 @@ impl Out<'_> {
         self.start_if_over()
     }
 
-    /// Past the limit by paths alone (or a long last path), writing starts.
+    /// Past the limit without contents (paths and entries, or a long last path), writing
+    /// starts.
     fn start_if_over(&mut self) -> Result<()> {
         if self.held.bytes() > self.limit {
             self.w = Some(create(self.dst, self.opts, MAX_ROOT_RESERVE, &self.held)?);
@@ -531,11 +537,11 @@ mod tests {
             }
         }
 
-        /// What the walk holds of the whole tree: path and content bytes.
+        /// What the walk holds of the whole tree, as `Held::bytes` counts it.
         fn held_bytes(&self) -> u64 {
             self.tree
                 .iter()
-                .map(|(p, d)| (p.len() + d.as_ref().map_or(0, Vec::len)) as u64)
+                .map(|(p, d)| (p.len() + d.as_ref().map_or(0, Vec::len) + ENTRY_BYTES) as u64)
                 .sum()
         }
     }
@@ -663,7 +669,7 @@ mod tests {
             let a = pack(&mut src, &tmp.path().join(format!("b{limit}.corfs")), limit);
             assert_eq!(data_start(&a, &src), front, "limit {limit}");
         }
-        // Empty files: the limit is reached by their paths alone.
+        // Empty files: the limit is reached without contents, by paths and entries.
         let names: Vec<String> = (0..100).map(|i| format!("d/{i:03}")).collect();
         let mut t: Vec<(&str, Option<&[u8]>)> =
             names.iter().map(|n| (n.as_str(), Some(&b""[..]))).collect();
