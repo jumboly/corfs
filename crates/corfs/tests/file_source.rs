@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Tree, blocks, dirs, pack, random_tree, swap_case};
+use common::{Src, Tree, blocks, dirs, pack, random_tree, swap_case};
 use corfs::remote::{FileSource, RangeSource, RemoteOptions};
 use corfs::{Archive, Error, FormatError, Kind, Result, Stat};
 use std::fs;
@@ -211,6 +211,62 @@ fn damage_after_open_is_an_error() {
         r => panic!("{:?}", r.map(|d| d.map(|d| d.len()))),
     }
     assert!(matches!(f.read_at(0, &mut buf), Err(Error::Io(_))));
+}
+
+/// One flipped bit in a 1-byte file, read every way: which reads check the file's
+/// CRC-32C and which do not (the table in docs/design.md 5). The reads that do not are
+/// the contract, not gaps: see the comments at each.
+#[test]
+fn file_crc_check_by_way_of_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let good = tmp.path().join("good.corfs");
+    let mut w = corfs::ArchiveWriter::create(&good, corfs::WriteOptions::default()).unwrap();
+    w.add("f", &mut &b"0"[..]).unwrap();
+    w.finish().unwrap();
+    let mut bytes = fs::read(&good).unwrap();
+    let e = file_extent(&Archive::open_mapped(&good).unwrap(), "f");
+    bytes[e.offset as usize] ^= 1; // b'0' -> b'1'
+    let bad = tmp.path().join("bad.corfs");
+    fs::write(&bad, &bytes).unwrap();
+    let is_crc_error = |r: Result<_>| {
+        matches!(
+            r,
+            Err(Error::Corrupt {
+                cause: FormatError::ChecksumMismatch,
+                ..
+            })
+        )
+    };
+    let whole_read = |a: &Archive| {
+        let f = a.open_file("f").unwrap().unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 1);
+        buf
+    };
+
+    // Mapped: `get` is a slice of the mapping, and hashing every read would undo the
+    // zero copy; whole-archive checks are `verify`'s job.
+    let mapped = Archive::open_mapped(&bad).unwrap();
+    assert_eq!(mapped.get("f").unwrap().as_deref(), Some(&b"1"[..]));
+    assert!(is_crc_error(mapped.verify()));
+
+    // Positioned reads, held whole from the open or fetched, and an in-memory range
+    // source: `get` and `get_many` check, as the bytes are copied anyway.
+    for a in [
+        open_unmapped(&bad).unwrap(),
+        open_fetching(&bad),
+        Src::new(bytes.clone()).open(),
+    ] {
+        assert!(is_crc_error(a.get("f").map(drop)));
+        assert!(is_crc_error(a.get_many(&["f"]).map(drop)));
+    }
+
+    // `File::read_at` never checks, even when one call reads the whole file: it is the
+    // API for reading parts, where there is nothing to check a part against, and
+    // whether a call happens to cover the whole file is left to `get`.
+    for a in [&mapped, &open_unmapped(&bad).unwrap(), &open_fetching(&bad)] {
+        assert_eq!(whole_read(a), *b"1");
+    }
 }
 
 #[test]

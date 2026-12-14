@@ -10,7 +10,7 @@ import tracemalloc
 from pathlib import Path
 
 import pytest
-from helpers import BytesSource, Tree, pack
+from helpers import BytesSource, RangeServer, Tree, pack
 from test_fixtures import FIXTURES
 
 import corfs
@@ -255,7 +255,8 @@ def test_restart_offset_out_of_range() -> None:
         a.stat("a")
 
 
-def test_file_crc_is_checked_unless_disabled(tmp_path: Path) -> None:
+def test_file_crc_is_checked_unless_disabled(tmp_path: Path, http: RangeServer) -> None:
+    """One flipped bit in a file's data, read every way (the table in docs/design.md 5)."""
     t = Tree()
     t.add_file("f", b"hello world")
     data = bytearray(pack(t, tmp_path / "f.corfs").read_bytes())
@@ -263,7 +264,11 @@ def test_file_crc_is_checked_unless_disabled(tmp_path: Path) -> None:
     data[i] ^= 0x20
     path = tmp_path / "bad.corfs"
     path.write_bytes(data)
-    for opener in (corfs.Archive.open_mapped, corfs.Archive.open_unmapped):
+
+    def over_http(p: Path, *, verify_files: bool = True) -> corfs.Archive:
+        return corfs.Archive.open_url(http.url(p), verify_files=verify_files)
+
+    for opener in (corfs.Archive.open_mapped, corfs.Archive.open_unmapped, over_http):
         with opener(path) as a:
             with pytest.raises(corfs.CorruptError):
                 a.get("f")
@@ -272,6 +277,14 @@ def test_file_crc_is_checked_unless_disabled(tmp_path: Path) -> None:
             with f:
                 with pytest.raises(corfs.CorruptError):
                     f.read()
-                assert f.read_at(1, 4) == b"ello"  # partial reads cannot be checked
+                # Not detected, by contract: the CRC covers the whole file, so a read of
+                # part of it has nothing to be checked against.
+                assert f.read_at(1, 4) == b"ello"
+        # Not detected, by contract: the caller turned file checks off, for instance
+        # to skip the CRC's cost on data it trusts.
         with opener(path, verify_files=False) as a:
             assert a.get("f") == b"Hello world"
+            f = a.open_file("f")
+            assert f is not None
+            with f:
+                assert f.read() == b"Hello world"
