@@ -1,0 +1,23 @@
+[package]
+name = "corfs"
+version = "0.1.0"
+description = "Write, read (mmap) and extract CORFS archives"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+corfs-core = { path = "../corfs-core" }
+memmap2 = "0.9"
+blake3 = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+# Named only to pick the `ring` crypto provider: ureq's `rustls` feature pulls in aws-lc-rs (large C build, cmake).
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+proptest = "1"
+
+[features]
+# HTTP Range driver (`remote::HttpSource`); off by default so local-only users get no TLS stack.
+http = ["dep:ureq", "dep:rustls"]

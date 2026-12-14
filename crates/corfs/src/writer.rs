@@ -1,0 +1,642 @@
+use crate::tree::{Closed, DirTracker, split_parent};
+use crate::{Error, Result, io_at};
+use corfs_core::{
+    Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, MAX_KEY_LEN, TableBuilder, crc32c,
+    crc32c_append, entry_key_into, fold_ascii, listing_prefix, validate_path,
+};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+const BUF_LEN: usize = 256 << 10;
+/// Largest growth of a table by one entry: extent + restart slot + two 2-byte varints + key.
+const MAX_ENTRY_LEN: usize = 20 + 4 + 4 + MAX_KEY_LEN;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dedup {
+    None,
+    /// Only among consecutive files with the same parent directory.
+    Directory,
+    /// Across the whole archive.
+    Archive,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WriteOptions {
+    pub dedup: Dedup,
+    /// Target encoded size of an index block in bytes.
+    pub block_size: usize,
+    /// Make paths look up ignoring ASCII case while keeping their spelling (spec §6.4;
+    /// `A`-`Z` only, nothing Unicode). Two paths equal ignoring case cannot coexist.
+    pub case_insensitive: bool,
+    /// Bytes reserved right after the header for the root table (spec §2). If the root
+    /// fits when the archive is finished it is written there, so a remote reader gets
+    /// header and root with one request for the start of the object; otherwise it goes
+    /// at the end and the reservation stays unreferenced zeros. File data starts at
+    /// `64 + root_reserve`. [`pack_dir`](crate::pack_dir) sets this itself from the size of the source tree.
+    pub root_reserve: u64,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        WriteOptions {
+            dedup: Dedup::None,
+            block_size: 64 << 10,
+            case_insensitive: false,
+            // No reservation: a raw writer's output stays as before unless asked.
+            root_reserve: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub files: u64,
+    /// Directory entries (every non-root directory).
+    pub dirs: u64,
+    /// File data actually stored (after dedup).
+    pub data_bytes: u64,
+    pub deduped_files: u64,
+    pub deduped_bytes: u64,
+    /// Index blocks plus the root table.
+    pub index_bytes: u64,
+    /// The root table alone (part of `index_bytes`). A remote or positioned reader
+    /// holds it in memory while open and refuses one over
+    /// [`RemoteOptions::max_root_bytes`](crate::remote::RemoteOptions::max_root_bytes),
+    /// so a tool can tell its user when the archive outgrew a reader's default.
+    pub root_bytes: u64,
+    pub archive_bytes: u64,
+}
+
+/// The name of a file in the destination directory, deleted on drop.
+struct Temp {
+    path: PathBuf,
+}
+
+impl Temp {
+    fn create(dir: &Path, stem: &str) -> io::Result<(Temp, fs::File)> {
+        let pid = std::process::id();
+        // A counter rather than randomness keeps the crate dependency-free; `create_new`
+        // turns a clash with a leftover file into trying the next name, not a hazard.
+        for i in 0..1000 {
+            let path = dir.join(format!(".{stem}.{pid}.{i}.corfs-tmp"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => return Ok((Temp { path }, f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{}: too many leftover temporary files", dir.display()),
+        ))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Builds an archive from files (and, for empty directories, directories) supplied in
+/// key order.
+///
+/// **Call order:** every call has an order key, and the keys must strictly increase
+/// bytewise: for [`add`](Self::add) it is the file's entry key (parent `/` + `0x00` +
+/// name), for [`add_dir`](Self::add_dir) it is the path + `/`. In other words, add a
+/// directory's files first (by name), then its subdirectories one whole subtree at a
+/// time (ordered by name + `/`, so `a.b` comes before `a`). A depth-first walk that does
+/// this is what [`pack_dir`](crate::pack_dir) does. With [`WriteOptions::case_insensitive`] the keys
+/// are those of spec §6.4: files go by `fold(name) + 0xFE [+ name]`, so a name comes
+/// after longer names it begins (`ab` before `a`), and directories by `fold(path) + "/"`.
+///
+/// Directory entries are derived: every ancestor of an added path gets one, emitted
+/// when the walk leaves its parent (they sort after the parent's subtrees), so
+/// `add_dir` is only needed for empty directories. Memory beyond the dedup table is
+/// the direct names of the directories on the current path, i.e. one listing per level.
+///
+/// In that mode two paths equal ignoring case are rejected (file/file, dir/dir,
+/// file/dir), and so is a second spelling of an open directory (`Map/a` then `map/b`);
+/// the errors name both spellings. So is a path whose key would exceed 4096 bytes.
+///
+/// Nothing appears at `dst` until [`finish`](Self::finish) succeeds; dropping the
+/// writer (or any error) removes the temporary files.
+pub struct ArchiveWriter {
+    dst: PathBuf,
+    opts: WriteOptions,
+    // Fields drop in declaration order: the handles must close before the `Temp`s
+    // delete their names, because Windows cannot delete an open file.
+    out: BufWriter<fs::File>,
+    idx: BufWriter<fs::File>,
+    out_tmp: Temp,
+    /// Held only so that the index spool is deleted on drop.
+    _idx_tmp: Temp,
+    idx_len: u64,
+    /// Where the next file's data starts.
+    pos: u64,
+    block: TableBuilder,
+    /// One `(first key, offset within the index spool, length, crc)` per closed block.
+    roots: Vec<(Vec<u8>, u64, u64, u32)>,
+    /// Order key of the last call, and its path as given (for messages).
+    last: Vec<u8>,
+    /// A buffer for the next file's key.
+    spare_key: Vec<u8>,
+    last_path: String,
+    tree: DirTracker,
+    closed: Vec<Closed>,
+    dedup: HashMap<(u64, [u8; 16]), Extent>,
+    /// Parent directory of the last path, for `Dedup::Directory`.
+    parent: Vec<u8>,
+    buf: Vec<u8>,
+    /// Set after an I/O error left the output inconsistent.
+    poisoned: bool,
+    stats: Stats,
+    #[cfg(test)]
+    force_hash: bool,
+}
+
+impl ArchiveWriter {
+    pub fn create(dst: &Path, opts: WriteOptions) -> Result<Self> {
+        // Written as a subtraction so a huge `block_size` cannot overflow.
+        if opts.block_size > MAX_BLOCK_LEN as usize - MAX_ENTRY_LEN {
+            return Err(Error::InvalidInput(format!(
+                "block size must be at most {} bytes",
+                MAX_BLOCK_LEN as usize - MAX_ENTRY_LEN
+            )));
+        }
+        // Early, friendly check only; `finish` publishes without clobbering regardless.
+        if dst.symlink_metadata().is_ok() {
+            return Err(exists(dst));
+        }
+        let dir = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let stem = dst
+            .file_name()
+            .ok_or_else(|| Error::InvalidInput(format!("{}: not a file path", dst.display())))?
+            .to_string_lossy()
+            .into_owned();
+        let (out_tmp, out) = Temp::create(dir, &stem)?;
+        let (idx_tmp, idx) = match Temp::create(dir, &format!("{stem}.index")) {
+            Ok(t) => t,
+            Err(e) => {
+                // Close before deleting (Windows cannot delete an open file).
+                drop(out);
+                drop(out_tmp);
+                return Err(e.into());
+            }
+        };
+        let data_start = (HEADER_LEN as u64)
+            .checked_add(opts.root_reserve)
+            .ok_or_else(|| Error::InvalidInput("root reservation too large".into()))?;
+        let mut out = BufWriter::with_capacity(BUF_LEN, out);
+        // Zeros until `finish`: an interrupted build never carries a valid header. The
+        // reservation is written as zeros too, so that unused bytes are deterministic.
+        io::copy(&mut io::repeat(0).take(data_start), &mut out)?;
+        let idx = BufWriter::with_capacity(BUF_LEN, idx);
+        Ok(ArchiveWriter {
+            dst: dst.to_path_buf(),
+            opts,
+            out,
+            idx,
+            out_tmp,
+            _idx_tmp: idx_tmp,
+            idx_len: 0,
+            pos: data_start,
+            block: TableBuilder::new(),
+            roots: Vec::new(),
+            last: Vec::new(),
+            spare_key: Vec::new(),
+            last_path: String::new(),
+            tree: DirTracker::new(opts.case_insensitive),
+            closed: Vec::new(),
+            dedup: HashMap::new(),
+            parent: Vec::new(),
+            buf: vec![0; BUF_LEN],
+            poisoned: false,
+            stats: Stats::default(),
+            #[cfg(test)]
+            force_hash: false,
+        })
+    }
+
+    /// Adds one file (see the type's documentation for the required order).
+    /// A rejected path leaves the writer usable; an I/O error does not.
+    pub fn add(&mut self, path: &str, data: &mut dyn Read) -> Result<()> {
+        self.check_usable()?;
+        self.check_path(path)?;
+        let ci = self.opts.case_insensitive;
+        // The buffer of the key before last (see `done`): adding a file allocates nothing.
+        let mut key = std::mem::take(&mut self.spare_key);
+        entry_key_into(Kind::File, path.as_bytes(), ci, &mut key);
+        let (parent, name) = split_parent(path.as_bytes());
+        // Key = parent as searched + '/' + kind byte + key name (no '/' at the root);
+        // the id (key up to 0xFE) is the same for every spelling of the path.
+        let name_at = if parent.is_empty() {
+            1
+        } else {
+            parent.len() + 2
+        };
+        let id_len = name_at + name.len() + usize::from(ci);
+        self.check_order(path, &key, &key[..id_len])?;
+        self.enter(path, &key[..parent.len()], parent)?;
+        self.poisoned = true;
+        self.emit_closed()?;
+        let extent = self.write_data(&key[..parent.len()], data)?;
+        self.tree.add_file(&key[name_at..]);
+        self.push(&key, extent)?;
+        self.stats.files += 1;
+        self.done(key, path);
+        Ok(())
+    }
+
+    /// Declares a directory, which makes an empty one part of the archive. Redundant
+    /// (but allowed) for a directory that gets entries: its order key `path + "/"`
+    /// (folded in a case-insensitive archive) puts the call before its contents.
+    pub fn add_dir(&mut self, path: &str) -> Result<()> {
+        self.check_usable()?;
+        self.check_path(path)?;
+        let mut key = path.as_bytes().to_vec();
+        if self.opts.case_insensitive {
+            fold_ascii(&mut key);
+        }
+        key.push(b'/');
+        self.check_order(path, &key, &key)?;
+        self.enter(path, &key[..path.len()], path.as_bytes())?;
+        self.poisoned = true;
+        self.emit_closed()?;
+        self.done(key, path);
+        Ok(())
+    }
+
+    fn check_usable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::InvalidInput(
+                "writer failed earlier; start over".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks that `path` and the keys of it and its ancestors are valid.
+    fn check_path(&self, path: &str) -> Result<()> {
+        validate_path(path.as_bytes())?;
+        if self.opts.case_insensitive {
+            // The spelling makes a key longer than its path (spec §6.4); check the keys
+            // of the path and of each ancestor, which the writer will store too.
+            let mut start = 0;
+            for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
+                let len = start + 1 + ci_key_name_len(&path.as_bytes()[start..end]);
+                if len > MAX_KEY_LEN {
+                    return Err(Error::InvalidInput(format!(
+                        "{}: too long for a case-insensitive archive (its key would be {len} \
+                         bytes, over {MAX_KEY_LEN}, because a mixed-case name is stored twice)",
+                        &path[..end]
+                    )));
+                }
+                start = end + 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// `key` must follow the last call's order key; `id` is the part that names the
+    /// path regardless of spelling, so equal ids are the same path twice.
+    fn check_order(&self, path: &str, key: &[u8], id: &[u8]) -> Result<()> {
+        let prev = &self.last_path;
+        if !self.last.is_empty() && self.last.starts_with(id) {
+            return Err(Error::InvalidInput(if self.opts.case_insensitive {
+                format!("{path}: the same path as {prev} ignoring case")
+            } else {
+                format!("{path}: added twice")
+            }));
+        }
+        if self.last.is_empty() || key > self.last.as_slice() {
+            return Ok(());
+        }
+        Err(Error::InvalidInput(format!(
+            "{path}: out of order (after {prev}); add a directory's files first, in key \
+             order, then its subdirectories one whole subtree at a time, by name + '/' \
+             (bytewise; add_dir(P) sorts as P + '/'; see ArchiveWriter)"
+        )))
+    }
+
+    /// Moves the directory walk to `dir` (as searched; `spelled` as given), rejecting a
+    /// path that would be both a file and a directory, or that spells an open
+    /// directory differently, before anything changes.
+    fn enter(&mut self, path: &str, dir: &[u8], spelled: &[u8]) -> Result<()> {
+        let Err(c) = self.tree.enter(dir, spelled, &mut self.closed) else {
+            return Ok(());
+        };
+        let (new, old) = (
+            String::from_utf8_lossy(&c.path),
+            String::from_utf8_lossy(&c.existing),
+        );
+        Err(Error::InvalidInput(if c.spelling {
+            format!(
+                "{path}: directory {new} was spelled {old} before; a case-insensitive \
+                 archive keeps one spelling per directory"
+            )
+        } else if self.opts.case_insensitive {
+            format!(
+                "{path}: directory {new} and file {old} are the same path ignoring case; \
+                 a path cannot be both a file and a directory"
+            )
+        } else {
+            format!("{path}: {new} is already a file; a path cannot be both a file and a directory")
+        }))
+    }
+
+    /// Writes the directory entries of the directories just left, in name order.
+    fn emit_closed(&mut self) -> Result<()> {
+        let mut closed = std::mem::take(&mut self.closed);
+        for c in closed.drain(..) {
+            let prefix = listing_prefix(Kind::Dir, &c.path, false);
+            for name in &c.subdirs {
+                self.push(&[&prefix[..], name].concat(), Extent::default())?;
+                self.stats.dirs += 1;
+            }
+        }
+        self.closed = closed;
+        Ok(())
+    }
+
+    fn push(&mut self, key: &[u8], extent: Extent) -> Result<()> {
+        self.block.push(key, extent)?;
+        if self.block.encoded_len() >= self.opts.block_size {
+            self.close_block()?;
+        }
+        Ok(())
+    }
+
+    fn done(&mut self, key: Vec<u8>, path: &str) {
+        // The replaced key's buffer is reused by the next `add`.
+        self.spare_key = std::mem::replace(&mut self.last, key);
+        self.last_path.clear();
+        self.last_path.push_str(path);
+        self.poisoned = false;
+    }
+
+    /// `parent` is the file's parent directory as searched, for `Dedup::Directory`.
+    fn write_data(&mut self, parent: &[u8], data: &mut dyn Read) -> Result<Extent> {
+        let start = self.pos;
+        let mut crc = 0;
+        let mut hasher = (self.opts.dedup != Dedup::None).then(blake3::Hasher::new);
+        loop {
+            let n = match data.read(&mut self.buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let chunk = &self.buf[..n];
+            self.out.write_all(chunk)?;
+            crc = crc32c_append(crc, chunk);
+            if let Some(h) = &mut hasher {
+                h.update(chunk);
+            }
+            self.pos += n as u64;
+        }
+        let extent = Extent {
+            offset: start,
+            length: self.pos - start,
+            crc32c: crc,
+        };
+        let Some(hasher) = hasher else {
+            return Ok(self.stored(extent));
+        };
+        if extent.length == 0 {
+            return Ok(extent);
+        }
+        if self.opts.dedup == Dedup::Directory && parent != self.parent.as_slice() {
+            self.dedup.clear();
+            self.parent.clear();
+            self.parent.extend_from_slice(parent);
+        }
+        let mut hash = [0u8; 16];
+        hash.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        #[cfg(test)]
+        if self.force_hash {
+            hash = [0; 16];
+        }
+        let slot = (extent.length, hash);
+        let Some(&earlier) = self.dedup.get(&slot) else {
+            self.dedup.insert(slot, extent);
+            return Ok(self.stored(extent));
+        };
+        // A hash match is only a hint: aliasing different contents would silently
+        // corrupt the archive, so compare the bytes themselves.
+        self.out.flush()?;
+        let f = self.out.get_mut();
+        let same = same_bytes(f, earlier.offset, start, extent.length, &mut self.buf)?;
+        f.seek(SeekFrom::Start(if same { start } else { self.pos }))?;
+        if !same {
+            return Ok(self.stored(extent));
+        }
+        self.pos = start;
+        self.stats.deduped_files += 1;
+        self.stats.deduped_bytes += extent.length;
+        Ok(earlier)
+    }
+
+    fn stored(&mut self, e: Extent) -> Extent {
+        self.stats.data_bytes += e.length;
+        e
+    }
+
+    fn close_block(&mut self) -> Result<()> {
+        let block = std::mem::take(&mut self.block);
+        let Some(first) = block.first_key().map(<[u8]>::to_vec) else {
+            return Ok(());
+        };
+        let bytes = block.finish();
+        if bytes.len() as u64 > MAX_BLOCK_LEN {
+            return Err(Error::InvalidInput("index block exceeds 16 MiB".into()));
+        }
+        self.idx.write_all(&bytes)?;
+        let len = bytes.len() as u64;
+        self.roots.push((first, self.idx_len, len, crc32c(&bytes)));
+        self.idx_len += len;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Stats> {
+        self.check_usable()?;
+        self.tree.finish(&mut self.closed);
+        self.emit_closed()?;
+        self.close_block()?;
+        let data_end = self.pos;
+        // Index blocks were spooled because they can be far larger than memory.
+        let mut idx = self.idx.into_inner().map_err(|e| e.into_error())?;
+        idx.seek(SeekFrom::Start(0))?;
+        let copied = io::copy(&mut idx, &mut self.out)?;
+        if copied != self.idx_len {
+            return Err(Error::Io(io::Error::other("index spool length changed")));
+        }
+        drop(idx);
+        let mut root = TableBuilder::new();
+        for (key, off, len, crc) in &self.roots {
+            root.push(
+                key,
+                Extent {
+                    offset: data_end + off,
+                    length: *len,
+                    crc32c: *crc,
+                },
+            )?;
+        }
+        let root = root.finish();
+        // The root's length does not depend on where it goes (extents are fixed-size),
+        // so the choice can be made now.
+        let front = root.len() as u64 <= self.opts.root_reserve;
+        let index_end = data_end + self.idx_len;
+        let (root_offset, archive_length) = if front {
+            // Written after the spool is closed: the buffered stream is past it.
+            (HEADER_LEN as u64, index_end)
+        } else {
+            self.out.write_all(&root)?;
+            (index_end, index_end + root.len() as u64)
+        };
+        let root_extent = Extent {
+            offset: root_offset,
+            length: root.len() as u64,
+            crc32c: crc32c(&root),
+        };
+        let mut out = self.out.into_inner().map_err(|e| e.into_error())?;
+        // A deduplicated file at the very end was written and then given back; drop its bytes.
+        out.set_len(archive_length)?;
+        if front {
+            out.seek(SeekFrom::Start(root_offset))?;
+            out.write_all(&root)?;
+        }
+        out.seek(SeekFrom::Start(0))?;
+        out.write_all(
+            &Header {
+                archive_length,
+                file_count: self.stats.files,
+                root: root_extent,
+                case_insensitive: self.opts.case_insensitive,
+            }
+            .encode(),
+        )?;
+        out.sync_all()?;
+        drop(out);
+        // A hard link is an atomic "create if absent" on Linux, macOS and Windows alike,
+        // so a concurrently created `dst` is never clobbered; `rename` would replace it.
+        // Filesystems without hard links (exFAT/FAT, some network mounts) are common for
+        // moving datasets around, so there we fall back to check-then-rename and accept
+        // its small race.
+        match fs::hard_link(&self.out_tmp.path, &self.dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(exists(&self.dst)),
+            Err(_) => {
+                if self.dst.symlink_metadata().is_ok() {
+                    return Err(exists(&self.dst));
+                }
+                fs::rename(&self.out_tmp.path, &self.dst).map_err(|e| io_at(&self.dst, e))?;
+            }
+        }
+        // Make the new directory entry durable too (Unix only; Windows has no dir fsync).
+        #[cfg(unix)]
+        if let Some(dir) = self.dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::File::open(dir)?.sync_all()?;
+        }
+        self.stats.index_bytes = self.idx_len + root_extent.length;
+        self.stats.root_bytes = root_extent.length;
+        self.stats.archive_bytes = archive_length;
+        // `out_tmp`/`idx_tmp` drop here and remove the temporary names.
+        Ok(self.stats)
+    }
+}
+
+fn exists(dst: &Path) -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{}: already exists", dst.display()),
+    ))
+}
+
+/// Length of `corfs_core::key_name` for a name (as spelled) in a case-insensitive archive.
+fn ci_key_name_len(name: &[u8]) -> usize {
+    if name.iter().any(u8::is_ascii_uppercase) {
+        2 * name.len() + 1
+    } else {
+        name.len() + 1
+    }
+}
+
+/// Compares two equal-length ranges of `f` (leaves the file position anywhere).
+fn same_bytes(f: &mut fs::File, a: u64, b: u64, len: u64, buf: &mut [u8]) -> io::Result<bool> {
+    let (x, y) = buf.split_at_mut(buf.len() / 2);
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(x.len() as u64) as usize;
+        f.seek(SeekFrom::Start(a + done))?;
+        f.read_exact(&mut x[..n])?;
+        f.seek(SeekFrom::Start(b + done))?;
+        f.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        done += n as u64;
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Archive;
+
+    #[test]
+    fn hash_collision_does_not_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("x.corfs");
+        let opts = WriteOptions {
+            dedup: Dedup::Archive,
+            ..Default::default()
+        };
+        let mut w = ArchiveWriter::create(&dst, opts).unwrap();
+        w.force_hash = true;
+        w.add("a", &mut &b"same-len-1"[..]).unwrap();
+        w.add("b", &mut &b"same-len-2"[..]).unwrap();
+        w.add("c", &mut &b"same-len-1"[..]).unwrap();
+        // With every hash forced equal, only the byte compare tells "a" and "b" apart.
+        let stats = w.finish().unwrap();
+        assert_eq!(stats.deduped_files, 1);
+        assert_eq!(stats.data_bytes, 20);
+        let a = Archive::open_mapped(&dst).unwrap();
+        a.verify().unwrap();
+        assert_eq!(a.get("a").unwrap().as_deref(), Some(&b"same-len-1"[..]));
+        assert_eq!(a.get("b").unwrap().as_deref(), Some(&b"same-len-2"[..]));
+        assert_eq!(a.get("c").unwrap().as_deref(), Some(&b"same-len-1"[..]));
+    }
+
+    #[test]
+    fn same_bytes_compares_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("f"))
+            .unwrap();
+        // Larger than half the buffer so the comparison loops.
+        let mut data = vec![7u8; 300];
+        data.extend_from_slice(&[7u8; 300]);
+        f.write_all(&data).unwrap();
+        let mut buf = vec![0; 64];
+        assert!(same_bytes(&mut f, 0, 300, 300, &mut buf).unwrap());
+        f.seek(SeekFrom::Start(599)).unwrap();
+        f.write_all(&[8]).unwrap();
+        assert!(!same_bytes(&mut f, 0, 300, 300, &mut buf).unwrap());
+    }
+}

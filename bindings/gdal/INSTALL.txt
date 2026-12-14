@@ -1,0 +1,29 @@
+corfs-gdal: GDAL プラグイン /vsicorfs/（CORFS アーカイブを展開せずに GDAL で開く）
+
+必要なもの: GDAL 3.0 以上（gdalinfo / ogrinfo などのコマンド、QGIS、Python の osgeo など）。
+プラグインは GDAL を同梱せず、読み込んだ側のプロセスにある GDAL を使う。
+
+1. gdal_corfs.<so|dylib|dll> を任意のディレクトリに置く（ファイル名は変えない）。
+   例: ~/gdal-plugins/gdal_corfs.dylib、C:\gdal-plugins\gdal_corfs.dll
+
+2. 環境変数 GDAL_DRIVER_PATH にそのディレクトリを設定する。
+   区切りは Linux / macOS が ":"、Windows が ";"。既存の値があれば末尾に足す。
+     export GDAL_DRIVER_PATH=~/gdal-plugins                 (Linux / macOS)
+     set GDAL_DRIVER_PATH=C:\gdal-plugins                   (Windows cmd)
+
+3. 読み込まれたか確かめる:
+     CPL_DEBUG=ON gdalinfo --version
+   の出力に "Auto register ...gdal_corfs... using GDALRegister_corfs" があればよい。
+
+4. 使う:
+     ogrinfo  /vsicorfs/data.corfs/dir/roads.shp
+     gdalinfo /vsicorfs//vsis3/bucket/data.corfs/dem/tile.tif
+     gdalinfo /vsicorfs/C:/data/data.corfs/dem/tile.tif     (Windows: "/" で区切る)
+
+未署名のバイナリである:
+  macOS:   ダウンロードしたファイルには隔離属性が付き、読み込みが拒否されることがある。
+           xattr -d com.apple.quarantine gdal_corfs.dylib
+  Windows: ファイルのプロパティで「ブロックの解除」、または PowerShell で
+           Unblock-File gdal_corfs.dll
+
+詳しい説明・対応状況・既知の制約: corfs のソースの bindings/gdal/README.md

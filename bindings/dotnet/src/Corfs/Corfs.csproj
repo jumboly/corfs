@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- netstandard2.0 for .NET Framework 4.6.2+; net8.0 adds Span overloads and zero-copy access. -->
+    <TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks>
+    <RootNamespace>Corfs</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+
+    <PackageId>Corfs</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>CORFS contributors</Authors>
+    <Description>Reads CORFS (Cloud Optimized Read-Only File Store) archives, local or over HTTP Range requests, through the corfs_c native library.</Description>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+    <PackageTags>corfs;archive;read-only;http-range</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
+  <!-- The native library goes to runtimes/<RID>/native/, where NuGet makes .NET (Core) apps
+       find it. By default only the library built on this machine is packed (its RID is the
+       SDK's). The release workflow builds one per platform on separate runners and passes
+       -p:CorfsRuntimesDir=<dir> with the layout <dir>/<RID>/native/<file>, packed as is. -->
+  <PropertyGroup>
+    <CorfsNativeRid Condition="'$(CorfsNativeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</CorfsNativeRid>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(CorfsRuntimesDir)' == ''">
+    <None Include="$(CorfsNativeLib)" Condition="Exists('$(CorfsNativeLib)')" Pack="true"
+          PackagePath="runtimes/$(CorfsNativeRid)/native/" Visible="false" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(CorfsRuntimesDir)' != ''">
+    <None Include="$(CorfsRuntimesDir)/**/*" Pack="true"
+          PackagePath="runtimes/" Visible="false" />
+  </ItemGroup>
+  <Target Name="CorfsRequireNativeForPack" BeforeTargets="GenerateNuspec">
+    <!-- A package without the native library would fail only at run time. -->
+    <Error Condition="'$(CorfsRuntimesDir)' == '' And !Exists('$(CorfsNativeLib)')"
+           Text="$(CorfsNativeLib) is missing: run `cargo build -p corfs-c` (add --release with -p:CorfsProfile=release)." />
+    <Error Condition="'$(CorfsRuntimesDir)' != '' And !Exists('$(CorfsRuntimesDir)')"
+           Text="$(CorfsRuntimesDir) (CorfsRuntimesDir) does not exist." />
+  </Target>
+
+</Project>

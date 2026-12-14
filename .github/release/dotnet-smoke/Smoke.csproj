@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Release smoke test: the packed Corfs nupkg, restored from a local folder (the
+       release workflow passes it with -p:RestoreSources=<dir>), must find its native
+       library under runtimes/<RID>/native/ on each platform. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Corfs" Version="$(CorfsVersion)" />
+  </ItemGroup>
+</Project>

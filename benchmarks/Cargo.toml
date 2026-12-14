@@ -1,0 +1,14 @@
+[package]
+name = "corfs-benchmarks"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+corfs = { path = "../crates/corfs" }
+# Only for `lookup-anatomy`, which times the pieces of a lookup separately.
+corfs-core = { path = "../crates/corfs-core" }
+# Stored-only ZIP64 baseline; compression back ends are not needed.
+zip = { version = "8", default-features = false }

@@ -1,0 +1,200 @@
+# Builds, tests and packages the GDAL plugin (bindings/gdal) on Linux, macOS and
+# Windows against real GDAL installations. Separate from ci.yml because the crate is
+# outside the workspace (it needs GDAL to test) and the jobs are slow (GDAL installs).
+#
+# Every job sets CORFS_GDAL_REQUIRE=1: a test that cannot find GDAL (or curl, or the
+# S3 mock where it is installed) fails instead of printing SKIPPED.
+# `cargo test --no-fail-fast`: one run shows the failures of every test file, not
+# only of the first one that fails (a GDAL-version difference rarely stays in one).
+# Packages are uploaded as workflow artifacts only. release.yml calls this workflow
+# (workflow_call) and attaches the same packages to the release.
+name: GDAL plugin
+
+on:
+  push:
+    paths:
+      - "bindings/gdal/**"
+      - "crates/**"
+      - ".github/workflows/gdal-plugin.yml"
+  pull_request:
+    paths:
+      - "bindings/gdal/**"
+      - "crates/**"
+      - ".github/workflows/gdal-plugin.yml"
+  workflow_dispatch:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+  CORFS_GDAL_REQUIRE: "1"
+
+defaults:
+  run:
+    working-directory: bindings/gdal
+    # A login shell, so that the micromamba environment (where used) is active.
+    shell: bash -el {0}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/gdal
+      - run: cargo fmt --check
+      # Needs no GDAL: the plugin and the tests look GDAL up at run time.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  linux:
+    name: linux (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest GDAL in reach: below 3.10 (no error/clear_err callback fields) and
+          # without the `gdal` command (3.11). Also the release build: built on 22.04,
+          # the plugin needs glibc >= 2.35.
+          - name: GDAL 3.4, Ubuntu 22.04 apt
+            os: ubuntu-22.04
+            gdal: apt
+            package: true
+          - name: GDAL latest, conda-forge
+            os: ubuntu-24.04
+            gdal: conda
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/gdal
+          key: ${{ matrix.gdal }}
+      - if: matrix.gdal == 'apt'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libgdal-dev
+      - if: matrix.gdal == 'conda'
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdal
+          create-args: gdal
+          init-shell: bash
+      # The S3 mock for tests/s3.rs, in its own venv (Ubuntu's Python refuses global
+      # pip installs).
+      - name: Install the S3 mock (moto)
+        run: |
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/moto"
+          "$RUNNER_TEMP/moto/bin/pip" install --quiet "moto[server]"
+          echo "CORFS_MOTO_SERVER=$RUNNER_TEMP/moto/bin/moto_server" >> "$GITHUB_ENV"
+      - run: gdalinfo --version && gdalinfo --build | grep -E "CURL|GEOS|PROJ" || true
+      # tests/api.rs loads libgdal itself; name conda's explicitly (apt's is found by
+      # the dynamic loader).
+      - if: matrix.gdal == 'conda'
+        run: echo "CORFS_GDAL_LIB=$CONDA_PREFIX/lib/libgdal.so" >> "$GITHUB_ENV"
+      - run: cargo test --locked --no-fail-fast
+      - if: matrix.package
+        name: Package
+        run: |
+          ./package.sh
+          lib=target/x86_64-unknown-linux-gnu/release/libcorfs_gdal.so
+          echo "Shared libraries needed:"; readelf -d "$lib" | grep NEEDED
+          echo "Newest glibc symbol version:"; objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1
+      - if: matrix.package
+        uses: actions/upload-artifact@v4
+        with:
+          name: corfs-gdal-linux-x86_64
+          path: bindings/gdal/dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macos (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple silicon with Homebrew's GDAL; packages the universal (arm64 + x86_64)
+          # dylib. QGIS 4 for macOS is universal, its LTR arm64 only.
+          - name: arm64, Homebrew
+            os: macos-15
+            gdal: brew
+            package: true
+          # Intel, so that the x86_64 slice is tested too. conda-forge rather than
+          # Homebrew, whose Intel support is being wound down (bottles may be missing).
+          - name: x86_64, conda-forge
+            os: macos-15-intel
+            gdal: conda
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.package && 'aarch64-apple-darwin, x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/gdal
+      - if: matrix.gdal == 'brew'
+        run: brew install gdal
+      - if: matrix.gdal == 'conda'
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdal
+          create-args: gdal
+          init-shell: bash
+      - run: gdalinfo --version
+      - if: matrix.gdal == 'conda'
+        run: echo "CORFS_GDAL_LIB=$CONDA_PREFIX/lib/libgdal.dylib" >> "$GITHUB_ENV"
+      - run: cargo test --locked --no-fail-fast
+      - if: matrix.package
+        name: Package (universal)
+        run: |
+          ./package.sh aarch64-apple-darwin x86_64-apple-darwin
+          d=$(mktemp -d) && tar -C "$d" -xzf dist/*.tar.gz
+          lipo -info "$d"/*/gdal_corfs.dylib
+          otool -L "$d"/*/gdal_corfs.dylib
+          otool -l "$d"/*/gdal_corfs.dylib | grep -A3 LC_BUILD_VERSION | grep minos
+          # The packaged file itself, loaded by GDAL from a fresh GDAL_DRIVER_PATH.
+          GDAL_DRIVER_PATH=$(echo "$d"/*) CPL_DEBUG=ON gdalinfo --version 2>&1 | grep "using GDALRegister_corfs"
+      - if: matrix.package
+        uses: actions/upload-artifact@v4
+        with:
+          name: corfs-gdal-macos-universal
+          path: bindings/gdal/dist/*
+          if-no-files-found: error
+
+  windows:
+    # conda-forge, not OSGeo4W (the GDAL inside the QGIS installer): it installs in one
+    # step from a maintained action. What differs from QGIS is the DLL's name
+    # (gdal.dll here, gdal<MAJOR><MINOR>.dll in OSGeo4W), which the plugin does not
+    # depend on: it finds GDAL among the loaded modules by an exported function.
+    name: windows (GDAL latest, conda-forge)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/gdal
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdal
+          create-args: gdal
+          init-shell: bash
+      - run: gdalinfo --version
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+      - name: Package
+        run: |
+          ./package.sh
+          d=$(cygpath -w "$(mktemp -d)")
+          powershell.exe -NoProfile -Command "Expand-Archive -Path (Get-Item dist\*.zip) -DestinationPath '$d'"
+          plugin_dir=$(cygpath -w "$(echo "$(cygpath -u "$d")"/*)")
+          GDAL_DRIVER_PATH=$plugin_dir CPL_DEBUG=ON gdalinfo --version 2>&1 | grep "using GDALRegister_corfs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corfs-gdal-windows-x86_64
+          path: bindings/gdal/dist/*
+          if-no-files-found: error

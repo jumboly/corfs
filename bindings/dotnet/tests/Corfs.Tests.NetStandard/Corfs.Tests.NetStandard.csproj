@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Runs the same tests against the library's netstandard2.0 build on a modern runtime,
+       so that build's code paths are exercised where .NET Framework is not available.
+       It does not replace running on .NET Framework (Windows, net48 in Corfs.Tests). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Corfs.Tests\**\*.cs" Exclude="..\Corfs.Tests\obj\**;..\Corfs.Tests\bin\**" />
+    <ProjectReference Include="..\..\src\Corfs\Corfs.csproj" SetTargetFramework="TargetFramework=netstandard2.0" />
+  </ItemGroup>
+
+</Project>

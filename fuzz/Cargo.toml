@@ -1,0 +1,107 @@
+[package]
+name = "corfs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = "1"
+corfs-core = { path = "../crates/corfs-core" }
+corfs = { path = "../crates/corfs" }
+# The `zip` and `pmtiles` targets compile the CLI's readers, which use these.
+flate2 = "1"
+crc32fast = "1"
+
+# Own workspace: keeps the nightly/sanitizer build out of the main workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "gen_seeds"
+path = "src/bin/gen_seeds.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "header"
+path = "fuzz_targets/header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "table"
+path = "fuzz_targets/table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "table_structured"
+path = "fuzz_targets/table_structured.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefix_scan"
+path = "fuzz_targets/prefix_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefix_scan_structured"
+path = "fuzz_targets/prefix_scan_structured.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plan_ranges"
+path = "fuzz_targets/plan_ranges.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip"
+path = "fuzz_targets/zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pmtiles"
+path = "fuzz_targets/pmtiles.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Corfs/Corfs.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Corfs.Tests.NetStandard/Corfs.Tests.NetStandard.csproj" />
+    <Project Path="tests/Corfs.Tests/Corfs.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,31 @@
+[package]
+name = "corfs-c"
+version = "0.1.0"
+description = "C ABI for reading CORFS archives (include/corfs.h)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# `corfs_c`, not `corfs`: the library files (libcorfs_c.so/.dylib/.a, corfs_c.dll/.lib)
+# must not collide with the `corfs` crate's own rlib in the same target directory.
+# The rlib is only there so that the integration tests can call the functions and
+# so that `cargo test` builds the cdylib they link the C programs against.
+name = "corfs_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+corfs = { path = "../../crates/corfs" }
+
+[dev-dependencies]
+tempfile = "3"
+# Finds the system C/C++ compiler for tests/header.rs, including MSVC's cl.exe and its
+# environment, which is not on PATH on Windows (already in Cargo.lock through ring).
+cc = "1"
+
+[features]
+default = ["http"]
+# corfs_archive_open_url. Without it the function still exists and returns
+# CORFS_UNSUPPORTED, so there is one header for both builds.
+http = ["corfs/http"]
