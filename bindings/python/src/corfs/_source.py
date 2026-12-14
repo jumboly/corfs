@@ -130,9 +130,11 @@ class HttpSource:
 
     Every request is checked: the server must answer ``206 Partial Content`` with a
     ``Content-Range`` for exactly the range asked and a body of that length, and the
-    total length must not change between requests (a sign that the object was
-    replaced). A server that ignores ``Range`` is an error rather than a download of
-    the whole object.
+    total length and the ``ETag`` must not change between requests (a sign that the
+    object was replaced, whose parts must not be mixed with the old one's). A strong
+    ``ETag`` of the first response is sent back as ``If-Match``, so that a server
+    refuses (412) rather than serves a replaced object. A server that ignores
+    ``Range`` is an error rather than a download of the whole object.
 
     Connections are kept alive and reused, one request at a time each, so that many
     small reads do not each pay for a new connection (and, on Windows, do not run out
@@ -158,6 +160,10 @@ class HttpSource:
         if not any(k.lower() == "user-agent" for k in self._headers):
             self._headers["User-Agent"] = _USER_AGENT
         self._size: int | None = None
+        # The first 206 response's ETag, once ``_etag_seen`` (``None`` if it had none:
+        # a tag appearing later is a change as well). Both guarded by ``_lock``.
+        self._etag: str | None = None
+        self._etag_seen = False
         self._lock = threading.Lock()
         # Idle connections by (scheme, host[:port]), guarded by ``_lock``.
         self._idle: dict[tuple[str, str], list[http.client.HTTPConnection]] = {}
@@ -268,10 +274,17 @@ class HttpSource:
 
     def _get(self, first: int, last: int) -> tuple[bytes, int | None]:
         """Bytes ``first..=last`` (fewer at the end of the object) and the total length."""
+        headers = {**self._headers, "Range": f"bytes={first}-{last}"}
+        with self._lock:
+            etag = self._etag
+        # If-Match uses strong comparison, so a weak tag would always fail with 412;
+        # weak tags are still compared on the response below.
+        if etag is not None and not etag.startswith("W/"):
+            headers["If-Match"] = etag
         # One byte more than asked, to tell a body longer than the range.
-        status, reason, msg, body = self._request(
-            {**self._headers, "Range": f"bytes={first}-{last}"}, last - first + 2
-        )
+        status, reason, msg, body = self._request(headers, last - first + 2)
+        if status == 412:
+            raise RemoteError(f"{self.url}: archive changed on the server (HTTP 412)", status)
         if status == 416:
             # The range starts at or past the end: what an empty object gives.
             m416 = re.fullmatch(r"bytes \*/(\d+)", (msg.get("Content-Range") or "").strip())
@@ -296,7 +309,17 @@ class HttpSource:
             )
         if len(body) != want:
             raise RemoteError(f"{self.url}: expected {want} bytes, received {len(body)}", status)
+        self._check_etag(msg.get("ETag"))
         return body, total
+
+    def _check_etag(self, etag: str | None) -> None:
+        with self._lock:
+            if not self._etag_seen:
+                self._etag, self._etag_seen = etag, True
+            elif etag != self._etag:
+                raise RemoteError(
+                    f"{self.url}: archive changed on the server (ETag {self._etag!r}, now {etag!r})"
+                )
 
     def _check_total(self, total: int | None) -> None:
         if total is None:

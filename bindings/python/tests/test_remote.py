@@ -170,6 +170,73 @@ def test_http_errors(tmp_path: Path) -> None:
         corfs.Archive.open_url("ftp://example.com/a.corfs")
 
 
+def test_http_does_not_mix_versions(tmp_path: Path) -> None:
+    """A file read in parts while the archive is replaced by one of the same length
+    fails rather than returning ``AAAABBBB``: the first response's ETag is sent back as
+    ``If-Match`` (when strong) and compared on every response, as the length is."""
+    one, two = Tree(), Tree()
+    one.add_file("f", b"AAAAAAAA")
+    two.add_file("f", b"BBBBBBBB")
+    a_bytes = pack(one, tmp_path / "a.corfs").read_bytes()
+    b_bytes = pack(two, tmp_path / "b.corfs").read_bytes()
+    assert len(a_bytes) == len(b_bytes)
+    served = tmp_path / "served.corfs"
+
+    with range_server(tmp_path) as s:
+
+        def replaced(etag: str | None, new_etag: str | None, new: bytes) -> corfs.RemoteError:
+            """Reads the first half, replaces the archive, and returns the error the
+            second half raises."""
+            served.write_bytes(a_bytes)
+            s.etag = etag
+            s.if_match.clear()
+            # A prefix of only the header, so that the reads after the first one are
+            # requests of their own (the whole archive would fit in the default one).
+            with corfs.Archive.open_url(s.url(served), prefix_bytes=64) as a:
+                f = a.open_file("f")
+                assert f is not None
+                with f:
+                    assert f.read_at(0, 4) == b"AAAA"
+                    served.write_bytes(new)
+                    s.etag = new_etag
+                    with pytest.raises(corfs.RemoteError) as e:
+                        f.read_at(4, 4)
+            return e.value
+
+        # A strong tag is sent back on every request after the first.
+        e = replaced('"A"', '"B"', b_bytes)
+        assert e.status == 412
+        assert len(s.if_match) >= 3
+        assert s.if_match[0] is None and set(s.if_match[1:]) == {'"A"'}
+
+        # A server that ignores If-Match: the response's tag tells.
+        s.check_if_match = False
+        e = replaced('"A"', '"B"', b_bytes)
+        assert e.status is None and "ETag" in str(e)
+        # A weak tag is not sent (If-Match compares strongly) but still compared.
+        e = replaced('W/"A"', 'W/"B"', b_bytes)
+        assert "ETag" in str(e)
+        assert len(s.if_match) >= 3 and set(s.if_match) == {None}
+        # A tag that disappears, or appears, is a change too.
+        assert "ETag" in str(replaced('"A"', None, b_bytes))
+        assert "ETag" in str(replaced(None, '"B"', b_bytes))
+        s.check_if_match = True
+        # The same tag but another length.
+        assert "length" in str(replaced('"A"', '"A"', a_bytes + b"x"))
+
+        # Without tags, reading works as before and sends no If-Match.
+        served.write_bytes(a_bytes)
+        s.etag = None
+        s.if_match.clear()
+        with corfs.Archive.open_url(s.url(served), prefix_bytes=64) as a:
+            f = a.open_file("f")
+            assert f is not None
+            with f:
+                assert f.read_at(0, 4) + f.read_at(4, 4) == b"AAAAAAAA"
+            assert a.get("f") == b"AAAAAAAA"
+        assert len(s.if_match) >= 3 and set(s.if_match) == {None}
+
+
 def test_missing_and_not_corfs_files(tmp_path: Path) -> None:
     for opener in (corfs.Archive.open_mapped, corfs.Archive.open_unmapped):
         with pytest.raises(corfs.NotFoundError):

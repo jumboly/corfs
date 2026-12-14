@@ -247,11 +247,19 @@ class _Server(ThreadingHTTPServer):
 class RangeServer:
     """A small HTTP server with Range support over files under ``root``, counting the
     requests per path and the connections. ``mode`` makes it misbehave for error tests.
-    A path under ``/redirect/`` is redirected to the rest of it."""
+    A path under ``/redirect/`` is redirected to the rest of it.
+
+    ``etag``, when set, is sent with every response, and a Range request whose
+    ``If-Match`` differs from it is refused with 412 (unless ``check_if_match`` is
+    off, as on a server that ignores the header). ``if_match`` records the header of
+    every request (``None`` when absent)."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self.mode = "ok"
+        self.etag: str | None = None
+        self.check_if_match = True
+        self.if_match: list[str | None] = []
         self.requests: list[str] = []
         self.connections = 0
         self.lock = threading.Lock()
@@ -277,6 +285,7 @@ class RangeServer:
             def do_GET(self) -> None:
                 with server.lock:
                     server.requests.append(self.path)
+                    server.if_match.append(self.headers.get("If-Match"))
                 path = self.path.split("?", 1)[0]
                 from urllib.parse import unquote
 
@@ -298,10 +307,20 @@ class RangeServer:
                     time.sleep(2)
                 if rng is None or server.mode == "norange":
                     self.send_response(200)
+                    self.send_etag()
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                tag = self.headers.get("If-Match")
+                if tag is not None and server.check_if_match:
+                    # Strong comparison (RFC 9110): a weak tag never matches.
+                    current = server.etag
+                    if current is None or current.startswith("W/") or tag != current:
+                        self.send_response(412)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                 a, _, b = rng.removeprefix("bytes=").partition("-")
                 start = int(a)
                 end = min(int(b) if b else len(data) - 1, len(data) - 1)
@@ -320,6 +339,7 @@ class RangeServer:
                 elif server.mode == "changed":
                     cr = f"bytes {start}-{end}/{len(data) + server.requests.__len__()}"
                 self.send_response(206)
+                self.send_etag()
                 self.send_header("Content-Range", cr)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -328,6 +348,10 @@ class RangeServer:
                     # Closes the connection without saying so, as a server does with an
                     # idle connection after its keep-alive timeout.
                     self.close_connection = True
+
+            def send_etag(self) -> None:
+                if server.etag is not None:
+                    self.send_header("ETag", server.etag)
 
         self.httpd = _Server(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
