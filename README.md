@@ -20,6 +20,7 @@ In short: the convenience PMTiles gives map tiles, for any set of files.
 - **A small index that scales.** About 28 B per file. 100 million paths (empty files) were built in 21.0 s with 11.6 MB of writer memory, and the archive opens over range reads with 2 requests (1.47 MB).
 - **Checkable.** Every file has a CRC-32C, and `verify` checks them all (for accidental damage).
 - **Many languages, a simple open format.** Rust, C/C++, .NET, Python, a GDAL plugin and a desktop viewer. The format is [specified](spec/format.md), and there are two independent readers: Rust, and pure Python written from the specification alone.
+  The design rule behind it: *don't make the algorithm more complicated, make the data easier to access* — files are laid out so that a reader needs little more than a binary search.
 
 Numbers: synthetic data, one development machine, warm cache; request counts were counted against local files (real networks and NFS/SMB not measured). Details: [`docs/benchmark.md`](docs/benchmark.md) (in Japanese).
 
