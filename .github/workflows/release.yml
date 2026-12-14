@@ -275,7 +275,9 @@ jobs:
   # Tauri (apps/viewer): one unsigned package per system, the simplest that a user can
   # download and start. macOS: the .app (ad-hoc signed by the bundler, see
   # tauri.conf.json) zipped with ditto. Windows: the NSIS installer, which also installs
-  # WebView2 where missing. Linux: a .deb, whose dependencies apt resolves.
+  # WebView2 where missing, and a portable zip of the program the same build leaves in
+  # target/release (without WebView2, which a fixed copy would grow by over 100 MB).
+  # Linux: a .deb, whose dependencies apt resolves.
   viewer:
     needs: versions
     name: viewer (${{ matrix.os }})
@@ -340,7 +342,17 @@ jobs:
             # ditto keeps the bundle's signature and attributes, which plain zip may not.
             ditto -c -k --keepParent "$app" "out/corfs-viewer-$v-macos-universal.zip" ;;
           windows)
-            cp src-tauri/target/release/bundle/nsis/*-setup.exe "out/corfs-viewer-$v-windows-x86_64-setup.exe" ;;
+            cp src-tauri/target/release/bundle/nsis/*-setup.exe "out/corfs-viewer-$v-windows-x86_64-setup.exe"
+            ls -l src-tauri/target/release/*.exe
+            p="corfs-viewer-$v-windows-x86_64-portable"
+            s=$(mktemp -d) && mkdir "$s/$p"
+            cp src-tauri/target/release/corfs-viewer.exe ../../LICENSE-APACHE ../../LICENSE-MIT "$s/$p/"
+            cp ../../.github/release/INSTALL-viewer-windows.txt "$s/$p/INSTALL.txt"
+            # Windows' own tar, as in .github/release/package.sh: entry names with "/".
+            tar=$(cygpath -u "$SYSTEMROOT")/System32/tar.exe
+            (cd "$s" && "$tar" -a -c -f "$p.zip" "$p")
+            mv "$s/$p.zip" out/
+            "$tar" -tvf "out/$p.zip" ;;
           linux)
             cp src-tauri/target/release/bundle/deb/*.deb "out/corfs-viewer-$v-linux-x86_64.deb"
             dpkg-deb --info out/*.deb
@@ -383,6 +395,7 @@ jobs:
             echo "corfs-viewer-$v-linux-x86_64.deb"
             echo "corfs-viewer-$v-macos-universal.zip"
             echo "corfs-viewer-$v-windows-x86_64-setup.exe"
+            echo "corfs-viewer-$v-windows-x86_64-portable.zip"
           )
           diff <(echo "$expected" | sort) <(ls dist | sort)
           # Entry names with "\" unpack as odd file names outside Windows.
