@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "corfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "corfs-core",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "corfs-c"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
  "corfs",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "corfs-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "corfs",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "corfs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32c",
  "proptest",

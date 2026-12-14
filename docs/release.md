@@ -32,7 +32,7 @@
 
    Release ワークフローが動き、タグの版と全部品の版の一致を確かめてから全配布物を作り直し、下書きの Release `v0.1.0` を作る。
 
-4. **下書きを確かめて公開する。** GitHub の Releases で下書きを開き、添付（配布物 17 個と `SHA256SUMS`）と本文（`docs/release-notes/v0.1.0.md`）を確かめて
+4. **下書きを確かめて公開する。** GitHub の Releases で下書きを開き、添付（配布物 16 個と `SHA256SUMS`）と本文（`docs/release-notes/v0.1.0.md`）を確かめて
    「Publish release」を押す。
 
 ## 失敗したとき

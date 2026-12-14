@@ -1,0 +1,23 @@
+CORFS Viewer: desktop app for CORFS archives (Cloud Optimized Read-Only File Store)
+Portable version for Windows (x86_64): nothing to install.
+
+1. Before unpacking, unblock the downloaded zip (the program is unsigned): "Unblock"
+   in the zip's properties, or in PowerShell:
+     Unblock-File corfs-viewer-<version>-windows-x86_64-portable.zip
+   Otherwise the unpacked files keep the mark of a download, and Windows may warn
+   about or refuse to start the program.
+
+2. Unpack the zip anywhere and start corfs-viewer.exe. If Microsoft Defender
+   SmartScreen says "Windows protected your PC", choose "More info", then "Run anyway".
+
+WebView2: the viewer needs the Microsoft Edge WebView2 Runtime, which Windows 11 has
+and most Windows 10 installations have too. If the viewer does not start, install the
+Evergreen runtime from https://developer.microsoft.com/microsoft-edge/webview2/
+(the installer version of the viewer, corfs-viewer-<version>-windows-x86_64-setup.exe,
+installs it when missing).
+
+Settings (recent archives, layout) are saved in %APPDATA%\local.corfs.viewer, and
+WebView2 keeps its data in %LOCALAPPDATA%\local.corfs.viewer. To remove the viewer,
+delete the unpacked folder and these two folders.
+
+Source and documentation: https://github.com/jumboly/corfs

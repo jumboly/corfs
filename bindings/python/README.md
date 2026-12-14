@@ -12,8 +12,8 @@ CORFS アーカイブ（とコレクション）を Python から読むための
 PyPI には公開していない。リリースの配布物（[Releases](https://github.com/jumboly/corfs/releases) の wheel `corfs-<版>-py3-none-any.whl`）を入れるか、リポジトリから入れる。
 
 ```shell
-pip install corfs-0.1.0-py3-none-any.whl                 # 配布物の wheel（純 Python なので全 OS で 1 つ）
-pip install "corfs-0.1.0-py3-none-any.whl[fsspec,fast]"  # 任意の依存も（下記）
+pip install corfs-0.1.1-py3-none-any.whl                 # 配布物の wheel（純 Python なので全 OS で 1 つ）
+pip install "corfs-0.1.1-py3-none-any.whl[fsspec,fast]"  # 任意の依存も（下記）
 ```
 
 ```shell
