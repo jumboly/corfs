@@ -3,6 +3,7 @@ mod expand;
 #[cfg(feature = "mbtiles")]
 mod mbtiles;
 mod pmtiles;
+mod split;
 mod tiles;
 mod zip;
 
@@ -59,6 +60,13 @@ enum Cmd {
         /// default; header.json says how they are compressed), or gzip decompressed
         #[arg(long, value_enum, value_name = "HOW")]
         tile_compression: Option<tiles::TileCompression>,
+        /// Pack as a collection instead of one archive: ARCHIVE is an output
+        /// directory (new or empty), every directory at this depth below SRC_DIR
+        /// becomes its own archive and row, the files above that depth go into an
+        /// archive of the root row, and the manifest (collection.corfs.json) is
+        /// written with them. Depth 0 packs the whole tree as the root row only
+        #[arg(long, value_name = "DEPTH")]
+        split_depth: Option<usize>,
     },
     /// Join archives into a new one with every path kept as it is (their union)
     ///
@@ -215,6 +223,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             expand,
             zip_encoding,
             tile_compression,
+            split_depth,
         } => {
             let opts = WriteOptions {
                 dedup: dedup.into(),
@@ -245,6 +254,30 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                      (the `mbtiles` cargo feature of corfs-cli)"
                         .into(),
                 ));
+            }
+            if let Some(depth) = split_depth {
+                if !expand.is_empty() {
+                    return Err(Error::InvalidInput(
+                        "--split-depth cannot be combined with --expand".into(),
+                    ));
+                }
+                let done =
+                    with_progress(progress, |p| split::run(&src_dir, &archive, depth, opts, p))?;
+                for (row, file, s) in &done.stats {
+                    writeln!(
+                        out,
+                        "archive: {} (row {row:?}): {} files, {} bytes",
+                        file.display(),
+                        s.files,
+                        s.archive_bytes
+                    )?;
+                    warn_root(s);
+                }
+                writeln!(out, "manifest: {}", done.manifest.display())?;
+                writeln!(out, "rows:          {}", done.rows)?;
+                writeln!(out, "archives:      {}", done.archives)?;
+                out.flush()?;
+                return Ok(ExitCode::SUCCESS);
             }
             let s = with_progress(progress, |p| {
                 if expand.is_empty() {

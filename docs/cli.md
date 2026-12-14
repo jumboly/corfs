@@ -22,6 +22,7 @@ corfs diff old.corfs new.corfs                     # 追加・削除・変更を
 corfs pack ./data all.corfs --expand zip,corfs     # 中の ZIP・CORFS を展開して格納（tokyo/roads.zip → tokyo/roads/…）
 corfs pack ./maps maps.corfs --expand pmtiles,mbtiles   # タイルセットを {z}/{x}/{y}.{拡張子} と header.json・metadata.json に展開
 corfs merge east.corfs west.corfs -o all.corfs     # パスを保ったまま 1 つに結合（同じファイルが複数の入力にあればエラー）
+corfs pack ./tiles out --split-depth 2             # 深さ 2 のフォルダごとにアーカイブ化し、コレクションのマニフェストまで作る
 
 corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
 ```
@@ -107,6 +108,22 @@ MBTiles は圧縮の有無を記録しないので最初のタイルで決め、
 展開するとタイルごとにインデックスのエントリーができるので、管理情報は元の形式より増える。目録はメモリに持つ: PMTiles はディレクトリの 1 エントリーあたり 24 バイト、
 加えて展開中のズームレベルの 1 タイルあたり 12 バイト（MBTiles は後者のみ）。MBTiles は読み取り専用・変更しないモードで開き、隣に空でない `-wal`・`-journal` があればエラーにする。
 MBTiles の読み出しは `corfs-cli` の cargo feature `mbtiles`（既定で有効。SQLite を同梱してビルドする）で、無効にしたビルドでは `--expand mbtiles` がエラーになる。
+
+## `pack --split-depth`
+
+`corfs pack --split-depth <深さ> <入力ディレクトリ> <出力ディレクトリ>` は、入力の木を指定した深さで割って、コレクション（仕様は `spec/collection.md`）として一度に作る。
+深さちょうどの各ディレクトリが 1 つのアーカイブと 1 つの行になり、その深さより上にあるファイルはルート行（パス `""`）のアーカイブに入る（上に何も無ければルート行は作らない）。
+深さ 0 は、木全体がルート行だけになる。
+
+アーカイブは出力ディレクトリに、行のパスを映した名前で置く（行 `tiles/14` なら `tiles/14.corfs`、ルート行は `root.corfs`）。
+アーカイブの中のパスは完全なパスのままである（行のパスを取り除かない。コレクションの規則どおり）。
+マニフェストは `collection.corfs.json` という名前で、`collection create` と同じ作り方で書く（各アーカイブの大きさとルートの CRC を埋め、書き終えてから `check` と同じ照合をする）。
+読み方は通常のコレクションと同じである。`--dedup`・`--block-size`・`--ignore-case`・`--progress` は全アーカイブに共通で効く。`--expand` とは併用できない。
+
+書き始める前に断るものがある: 出力ディレクトリが存在して空でないこと、出力ディレクトリが入力の中にあること、マニフェストに書けない名前のディレクトリ
+（参照に使える文字は英数字と `-._~`。`spec/collection.md` 4 節）、大文字・小文字を区別しない行どうしの表記の衝突、などである。そのため失敗の大半は何も書かずに終わる。
+ただしパックの途中で失敗した場合（分割先の中にシンボリックリンクがあるなど）は、そこまでに書いたアーカイブが出力ディレクトリに残り、マニフェストは書かれない。その旨は標準エラーに出る。
+再実行は空でないディレクトリを断るので、残ったアーカイブを消してからやり直す。
 
 ## `merge`
 
