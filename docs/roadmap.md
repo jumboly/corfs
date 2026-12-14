@@ -52,7 +52,7 @@
 - Docker を起動しての Linux 検証（musl + mimalloc の計測を含む）— 保留。
 - 実際の S3 / Azure / GCS での検証 — 保留。
 - 実際の GIS データでの検証 — データの用意待ち。ここまでの検証はすべて合成データ。
-- `main` への反映（PR #2）とタグ `v0.1.0` の push、下書きの Release の公開 — 指示があってから（手順は `docs/release.md`）。
+- 下書きの Release `v0.1.0` の公開 — 指示があってから（`main` への反映とタグの push は 2026-12-15 に済み。手順は `docs/release.md`）。
 - Tile Collection（`docs/tile-collection.md`）— 構想段階。タイルも順位 10 の CORFS コレクションで扱う方針に決まった（2026-12-13）。実行環境・タイルの大きさ・浅いズームの作り方・対象範囲は実装時に相談する。
 - マウント（順位 11）の検証環境と Windows の要否、rclone バックエンド案との比較（`docs/mount-plan.md`）。
 
