@@ -25,7 +25,7 @@ corfs cat  dataset.corfs map/osaka/roads.shp > roads.shp
 corfs verify dataset.corfs                         # 全構造と全ファイルの CRC を検査
 corfs extract dataset.corfs ./restored             # 出力先は存在しないか空であること
 corfs extract dataset.corfs ./osaka map/osaka      # そのディレクトリの配下だけ（パスはそこからの相対）
-corfs verify --progress dataset.corfs              # pack / verify / extract の --progress で標準エラーに進捗を 1 行表示
+corfs verify --progress dataset.corfs              # pack / verify / extract の --progress で標準エラーに進捗を表示（端末では 1 行を書き換え、それ以外は 10 秒ごとに 1 行）
 corfs diff old.corfs new.corfs                     # 追加・削除・変更を列挙（本体は読まない。--exact で本体も比較）
 corfs pack ./data all.corfs --expand zip,corfs     # 中の ZIP・CORFS を展開して格納（tokyo/roads.zip → tokyo/roads/…）
 corfs pack ./maps maps.corfs --expand pmtiles,mbtiles   # タイルセットを {z}/{x}/{y}.{拡張子} と header.json・metadata.json に展開

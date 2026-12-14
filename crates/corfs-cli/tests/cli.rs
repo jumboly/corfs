@@ -575,10 +575,11 @@ fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// The last state of a `--progress` line (rewritten with '\r', padded with spaces).
+/// The last line of `--progress`. Stderr is a pipe here, not a terminal, so lines are
+/// appended rather than rewritten with '\r'.
 fn final_progress(err: &str) -> &str {
-    assert!(err.starts_with('\r') && err.ends_with('\n'), "{err:?}");
-    err.rsplit('\r').next().unwrap().trim_end()
+    assert!(!err.contains('\r') && err.ends_with('\n'), "{err:?}");
+    err.lines().last().unwrap()
 }
 
 #[test]

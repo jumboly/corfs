@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use corfs::diff::Change;
 use corfs::remote::{HttpSource, RemoteOptions};
 use corfs::{Archive, Dedup, Entry, Error, Progress, Result, Stat, WriteOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -373,7 +373,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             let a = Archive::open_mapped(&archive)?;
             let dir = dir.as_deref().unwrap_or("").trim_end_matches('/');
             let n = if progress {
-                let mut m = Meter::default();
+                let mut m = Meter::new();
                 let r = corfs::extract_dir_with_progress(&a, dir, &out_dir, |p| m.update(p));
                 m.finish();
                 r?
@@ -390,7 +390,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             )?;
             let a = Archive::open_mapped(&archive)?;
             if progress {
-                let mut m = Meter::default();
+                let mut m = Meter::new();
                 let r = a.verify_with_progress(|p| m.update(p));
                 m.finish();
                 r?
@@ -469,7 +469,7 @@ fn with_progress<T>(
     if !on {
         return run(&mut |_| ControlFlow::Continue(()));
     }
-    let mut m = Meter::default();
+    let mut m = Meter::new();
     let r = run(&mut |p| m.update(p));
     m.finish();
     r
@@ -511,10 +511,13 @@ fn diff(old: &Archive, new: &Archive, exact: bool, out: &mut impl Write) -> Resu
     Ok(n)
 }
 
-/// `--progress`: one line on stderr, rewritten in place with `\r` at most a few times
-/// a second (the library calls back once per entry, far more often than that).
-#[derive(Default)]
+/// `--progress` on stderr, at most a few times a second (the library calls back once
+/// per entry, far more often than that): one line rewritten in place with `\r` on a
+/// terminal, otherwise a line appended every few seconds, since a log file or a pipe
+/// would keep every `\r` rewrite.
 struct Meter {
+    tty: bool,
+    start: Instant,
     last: Option<Instant>,
     /// Characters of the line on screen, to blank out the rest of a longer one.
     width: usize,
@@ -526,21 +529,52 @@ struct Meter {
 
 impl Meter {
     const EVERY: Duration = Duration::from_millis(200);
-    /// Characters of the path shown; its end is the informative part.
-    const PATH_CHARS: usize = 60;
+    const EVERY_LOGGED: Duration = Duration::from_secs(10);
+    /// Characters of the path shown: its start (for tiles, the zoom and x) and its end
+    /// (the file) tell where the walk is; the middle is elided.
+    const PATH_HEAD: usize = 24;
+    const PATH_TAIL: usize = 33;
+
+    fn new() -> Meter {
+        Meter {
+            tty: io::stderr().is_terminal(),
+            start: Instant::now(),
+            last: None,
+            width: 0,
+            files: 0,
+            bytes: 0,
+            total: None,
+        }
+    }
 
     fn update(&mut self, p: &Progress<'_>) -> ControlFlow<()> {
         (self.files, self.bytes, self.total) = (p.files, p.bytes, p.total_files);
         let now = Instant::now();
-        if self
-            .last
-            .is_none_or(|t| now.duration_since(t) >= Self::EVERY)
-        {
+        let every = if self.tty {
+            Self::EVERY
+        } else {
+            Self::EVERY_LOGGED
+        };
+        if self.last.is_none_or(|t| now.duration_since(t) >= every) {
             self.last = Some(now);
-            let skip = p.path.chars().count().saturating_sub(Self::PATH_CHARS);
-            let path: String = p.path.chars().skip(skip).collect();
-            let dots = if skip > 0 { "..." } else { "" };
-            self.show(&format!("{}  {dots}{path}", self.counts()));
+            // Averaged over the whole run, which a slow start or a burst of small files
+            // skews less than the last interval would.
+            let secs = now.duration_since(self.start).as_secs_f64();
+            let rate = if secs > 0.0 {
+                format!(
+                    " ({:.0} files/s, {:.0} bytes/s)",
+                    self.files as f64 / secs,
+                    self.bytes as f64 / secs
+                )
+            } else {
+                String::new()
+            };
+            let line = format!("{}{rate}  {}", self.counts(), short_path(p.path));
+            if self.tty {
+                self.show(&line);
+            } else {
+                eprintln!("{line}");
+            }
         }
         ControlFlow::Continue(())
     }
@@ -560,9 +594,24 @@ impl Meter {
     /// The final counts, ending the line.
     fn finish(mut self) {
         let line = self.counts();
-        self.show(&line);
-        eprintln!();
+        if self.tty {
+            self.show(&line);
+            eprintln!();
+        } else {
+            eprintln!("{line}");
+        }
     }
+}
+
+/// `path` with its middle replaced by `...` when it is longer than the meter shows.
+fn short_path(path: &str) -> String {
+    let n = path.chars().count();
+    if n <= Meter::PATH_HEAD + 3 + Meter::PATH_TAIL {
+        return path.to_owned();
+    }
+    let head: String = path.chars().take(Meter::PATH_HEAD).collect();
+    let tail: String = path.chars().skip(n - Meter::PATH_TAIL).collect();
+    format!("{head}...{tail}")
 }
 
 /// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL and a
@@ -614,4 +663,27 @@ fn list_remote(a: &Archive, dir: &str, out: &mut impl Write) -> Result<()> {
         list_remote(a, &join(&d), out)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_path_keeps_both_ends() {
+        assert_eq!(
+            short_path("tiles/18/232831/103222.png"),
+            "tiles/18/232831/103222.png"
+        );
+        let long = format!("tiles/18/232831/{}/103222.png", "x".repeat(100));
+        let s = short_path(&long);
+        assert_eq!(s.chars().count(), 60);
+        assert!(
+            s.starts_with("tiles/18/232831/") && s.ends_with("x/103222.png"),
+            "{s}"
+        );
+        // Counted in characters, not bytes: no split inside a multi-byte one.
+        let s = short_path(&"あ".repeat(100));
+        assert_eq!(s, format!("{}...{}", "あ".repeat(24), "あ".repeat(33)));
+    }
 }
