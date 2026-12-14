@@ -1414,6 +1414,45 @@ fn requests_of_a_remote_collection() {
     assert!(wide.1 > rows[1].1 + (40 << 10), "{wide:?} vs {:?}", rows[1]);
 }
 
+/// A part smaller than the collection's 16 KiB prefix arrives whole when it is opened:
+/// its first tile costs that one request (it was three: prefix, index block, tile),
+/// and its other tiles and listings none.
+#[test]
+fn a_small_part_is_read_with_its_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mut t = Tree::new();
+    for x in 0..4 {
+        for y in 0..4 {
+            let p = format!("tiles/14/58/25/{x}/{y}.png");
+            with_parents(&mut t, &p);
+            t.insert(p, Some(vec![x * 4 + y; 300]));
+        }
+    }
+    let small = pack_tree(d, "r-58.corfs", &t, false, 64 << 10);
+    assert!(small.size < 16 << 10, "{}", small.size);
+    let m = write_manifest(
+        d,
+        "m.corfs.json",
+        &manifest(false, &[("tiles/14/58/25", &small)]),
+    );
+    let (a, c) = open_remote(d, &m, RemoteOptions::for_collection());
+    assert_eq!(c.take(), (0, 0));
+    a.get("tiles/14/58/25/1/2.png").unwrap().unwrap();
+    let first = c.take();
+    println!(
+        "first tile of a small part: {} requests, {} bytes",
+        first.0, first.1
+    );
+    assert_eq!(first, (1, small.size));
+    assert_eq!(
+        a.get("tiles/14/58/25/3/3.png").unwrap().unwrap()[..],
+        [15; 300]
+    );
+    assert_eq!(a.read_dir("tiles/14/58/25/2").unwrap().len(), 4);
+    assert_eq!(c.take(), (0, 0));
+}
+
 /// One block cache for all archives: with room for one block, reading archives in
 /// turn refetches; with room for both, it does not.
 #[test]

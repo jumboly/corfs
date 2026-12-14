@@ -89,6 +89,33 @@ def test_small_prefix_needs_a_second_read(tmp_path: Path) -> None:
     a.close()
 
 
+def test_whole_archive_in_the_first_read_is_reused(tmp_path: Path) -> None:
+    """An archive no longer than the first read is read from it: ``open`` + ``get`` is
+    one request (it was three: head, index block, body) and nothing more is fetched.
+    One byte less in the first read and blocks and bodies are fetched as before."""
+    t = Tree()
+    t.add_file("a.txt", b"hello!\n")
+    t.add_file("d/b", b"bb")
+    path = pack(t, tmp_path / "t.corfs")
+    size = path.stat().st_size
+    a, log = counted(path)
+    assert a.get("a.txt") == b"hello!\n"
+    assert [e.name for e in a.read_dir("d")] == ["b"]
+    assert a.stat("d/b") is not None
+    f = a.open_file("d/b")
+    assert f is not None
+    assert f.read_at(0, 2) == b"bb"
+    f.close()
+    assert len(log) == 1
+    a.close()
+    for prefix, gets in ((size, 0), (size - 1, 2)):
+        a, log = counted(path, prefix_bytes=prefix)
+        log.clear()
+        assert a.get("d/b") == b"bb"
+        assert len(log) == gets, prefix
+        a.close()
+
+
 def test_listing_ends_without_the_block_past_the_range(tmp_path: Path) -> None:
     """One entry per block: listing the files of ``b`` reads the block where the range
     starts and ``b/f``'s, but not ``c/f``'s, whose root key already shows that the range
@@ -159,7 +186,9 @@ def test_http_errors(tmp_path: Path) -> None:
                 corfs.Archive.open_url(s.url(path))
 
         s.mode = "ok"
-        a = corfs.Archive.open_url(s.url(path))
+        # The header only at open: the archive would otherwise arrive whole, and the
+        # get would need no response to compare.
+        a = corfs.Archive.open_url(s.url(path), prefix_bytes=64)
         s.mode = "changed"  # the object's length differs from one response to the next
         with pytest.raises(corfs.RemoteError):
             a.get("readme.txt")

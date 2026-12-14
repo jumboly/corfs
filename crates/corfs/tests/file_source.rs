@@ -18,6 +18,17 @@ fn open_unmapped(path: &Path) -> Result<Archive> {
     Archive::open_unmapped(path)
 }
 
+/// As [`open_unmapped`], but the first read takes the header only. The test archives
+/// are smaller than the default first read and would be held whole from the open on,
+/// so that nothing after it would read the file.
+fn open_fetching(path: &Path) -> Archive {
+    let opts = RemoteOptions {
+        open_prefix_bytes: 64,
+        ..RemoteOptions::default()
+    };
+    Archive::open_remote(FileSource::open(path).unwrap(), opts).unwrap()
+}
+
 /// Every listing of `dir` through `list`, both kinds and each kind alone.
 fn listings(a: &Archive, dir: &str) -> Vec<Vec<(String, Stat)>> {
     [None, Some(Kind::File), Some(Kind::Dir)]
@@ -153,9 +164,13 @@ fn damage_after_open_is_an_error() {
     drop(archive);
     let bytes = fs::read(&file).unwrap();
 
+    // An archive that the open read whole answers from what it read: later damage to
+    // the file is not seen (this one is smaller than the default first read).
+    let whole = open_unmapped(&file).unwrap();
+
     // Index blocks, before anything has fetched them: every one is damaged, so the
     // first lookup that needs one fails.
-    let a = open_unmapped(&file).unwrap();
+    let a = open_fetching(&file);
     for (_, block) in blocks(&bytes) {
         overwrite(&file, block.offset + block.length / 2, |b| b ^ 1);
     }
@@ -163,11 +178,12 @@ fn damage_after_open_is_an_error() {
         Err(Error::Corrupt { cause, .. }) => assert_eq!(cause, FormatError::ChecksumMismatch),
         r => panic!("{r:?}"),
     }
+    assert_eq!(whole.stat("Deep/d0").unwrap(), Some(Stat::Dir));
     fs::write(&file, &bytes).unwrap();
 
     // File data: `get` checks the CRC; a partial read does not (as for any remote
     // archive).
-    let a = open_unmapped(&file).unwrap();
+    let a = open_fetching(&file);
     let (path, data) = random_tree(3)
         .into_iter()
         .find_map(|(k, v)| v.filter(|d| d.len() > 4).map(|d| (k, d)))
@@ -267,15 +283,28 @@ fn read_counts() {
     let p = pack(&t, false, 256);
     let reads = Arc::new(AtomicU64::new(0));
     let src = Counted(FileSource::open(&p.path).unwrap(), reads.clone());
-    assert_eq!(src.total_len(), Some(fs::metadata(&p.path).unwrap().len()));
-    let a = Archive::open_remote(src, RemoteOptions::default()).unwrap();
+    let len = fs::metadata(&p.path).unwrap().len();
+    assert_eq!(src.total_len(), Some(len));
     let n = || reads.swap(0, Ordering::SeqCst);
-    // The root is at the front, inside the first read.
-    assert_eq!(n(), 1, "open");
     let (path, data) = t
         .iter()
         .find_map(|(k, v)| v.as_ref().filter(|d| !d.is_empty()).map(|d| (k, d)))
         .unwrap();
+    // Smaller than the first read: one read in all, the open's.
+    assert!(len < RemoteOptions::default().open_prefix_bytes);
+    let a = Archive::open_remote(src, RemoteOptions::default()).unwrap();
+    assert_eq!(a.get(path).unwrap().as_deref(), Some(data.as_slice()));
+    assert_eq!(n(), 1, "open + get of an archive read whole");
+
+    // A first read of the header and the front root only: then blocks and data are read.
+    let root_end = a.header().unwrap().root.end().unwrap();
+    let opts = RemoteOptions {
+        open_prefix_bytes: root_end,
+        ..RemoteOptions::default()
+    };
+    let src = Counted(FileSource::open(&p.path).unwrap(), reads.clone());
+    let a = Archive::open_remote(src, opts).unwrap();
+    assert_eq!(n(), 1, "open");
     a.stat(path).unwrap().unwrap();
     assert_eq!(n(), 1, "cold lookup: one index block");
     a.stat(path).unwrap().unwrap();

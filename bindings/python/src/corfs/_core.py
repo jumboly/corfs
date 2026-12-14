@@ -82,6 +82,7 @@ class Core:
         cache: BlockCache | None,
         cache_id: int,
         verify_files: bool,
+        whole: bytes | None = None,
     ) -> None:
         self.header = header
         self.root = root
@@ -91,6 +92,10 @@ class Core:
         self.cache = cache
         self.cache_id = cache_id
         self.verify_files = verify_files
+        # The whole archive when the open's first read returned all of it (at most
+        # ``prefix_bytes``): later reads come from here instead of the source, with the
+        # same checks. Blocks read from it are still cached, within the cache's budget.
+        self.whole = whole
         self._count = 1
         self._lock = threading.Lock()
 
@@ -129,6 +134,11 @@ class Core:
         """``length`` bytes at ``offset``, which the caller has checked against the archive."""
         if self.mm is not None:
             return self.mm[offset : offset + length]
+        return self._fetch(offset, length)
+
+    def _fetch(self, offset: int, length: int) -> bytes:
+        if self.whole is not None:
+            return self.whole[offset : offset + length]
         assert self.source is not None
         return self.source.read_range(offset, length)
 
@@ -154,7 +164,7 @@ class Core:
         key = (self.cache_id, j)
         table = self.cache.get(key)
         if table is None:
-            data = self.source.read_range(ext.offset, ext.length)
+            data = self._fetch(ext.offset, ext.length)
             F.check_crc(data, ext.crc32c, "index block")
             table = F.Table(data, 0, ext.length)
             self.cache.put(key, table, ext.length)
@@ -291,6 +301,9 @@ def open_source(
         if close is not None:
             close()
         raise
+    # A small archive arrives whole with the first read: keep it rather than ask the
+    # source again for its blocks and files.
+    whole = head if len(head) == header.archive_length else None
     return Core(
         header,
         root,
@@ -299,6 +312,7 @@ def open_source(
         cache=cache,
         cache_id=cache_id,
         verify_files=verify_files,
+        whole=whole,
     )
 
 

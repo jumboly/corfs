@@ -61,6 +61,10 @@ def open_all_ways(data: bytes, tmp: Path) -> list[corfs.Archive]:
         out.append(corfs.Archive.open_mapped(path))
     with contextlib.suppress(corfs.CorfsError):
         out.append(corfs.Archive.open_remote(BytesSource(data, known_size=False)))
+    # The fixtures fit in the default first read and are then read from it; with the
+    # header only, blocks and files are fetched.
+    with contextlib.suppress(corfs.CorfsError):
+        out.append(corfs.Archive.open_remote(BytesSource(data, known_size=False), prefix_bytes=64))
     return out
 
 

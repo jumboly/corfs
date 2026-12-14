@@ -205,8 +205,15 @@ impl Src {
         std::mem::take(&mut *self.0.log.lock().unwrap())
     }
 
+    /// Opens with a first request for the header only: test archives are smaller than
+    /// the default first request and would arrive whole with it, after which nothing
+    /// is fetched, while these tests look at what is.
     pub fn open(&self) -> Archive {
-        let a = Archive::open_remote(self.clone(), RemoteOptions::default()).unwrap();
+        let opts = RemoteOptions {
+            open_prefix_bytes: 64,
+            ..RemoteOptions::default()
+        };
+        let a = Archive::open_remote(self.clone(), opts).unwrap();
         self.take_log();
         a
     }

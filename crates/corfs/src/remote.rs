@@ -75,8 +75,9 @@ pub struct RemoteOptions {
     /// Bytes fetched by the first request of an open, which yields the header and,
     /// when the root lies at the front and within them, the root table (otherwise one
     /// more request fetches the rest of the root). At least the 64-byte header is
-    /// always fetched. Default 64 KiB; [`for_collection`](Self::for_collection) uses
-    /// less.
+    /// always fetched. An archive no longer than this arrives whole and is then read
+    /// from those bytes (held while open) without further requests. Default 64 KiB;
+    /// [`for_collection`](Self::for_collection) uses less.
     pub open_prefix_bytes: u64,
     /// Collections only: how many of their archives stay open (at least 1; default
     /// [`DEFAULT_MAX_OPEN_ARCHIVES`](crate::collection::DEFAULT_MAX_OPEN_ARCHIVES)).
@@ -122,6 +123,15 @@ pub(crate) struct Remote {
     source: Box<dyn RangeSource>,
     header: Header,
     root: Vec<u8>,
+    /// The whole archive, when the open's first request returned all of it: every later
+    /// read is served from here instead of the source (and checked as a fetched one
+    /// would be). At most `open_prefix_bytes`, kept only in that case, so a large
+    /// archive holds nothing more than before; in a collection the open archives hold
+    /// at most `max_open_archives` of these (16 KiB each by default). Index blocks read
+    /// from it still go through the block cache, so they may be held twice; that copy
+    /// stays within the cache's budget like any fetched block. Not caching them would
+    /// mean checking a block's CRC on every lookup instead of once.
+    whole: Option<Vec<u8>>,
     /// Possibly shared with the other archives of a collection, which is why its
     /// keys carry `cache_id` along with the block number.
     cache: Arc<BlockCache>,
@@ -181,10 +191,14 @@ impl Remote {
             });
         }
         Table::parse(&root)?;
+        // A small archive (or collection part) arrives whole with the prefix; asking the
+        // source again for its blocks and files would only repeat round trips.
+        let whole = (got == header.archive_length).then_some(prefix);
         Ok(Remote {
             source,
             header,
             root,
+            whole,
             cache,
             cache_id,
             merge_gap: opts.merge_gap_bytes,
@@ -199,7 +213,7 @@ impl Remote {
         // The range check against `archive_length` comes first, so a corrupt length
         // fails here instead of turning into a huge allocation.
         e.check_within(self.header.archive_length)?;
-        let data = read_exact(&*self.source, e.offset, e.length)?;
+        let data = self.read(e.offset, e.length)?;
         if crc32c(&data) != e.crc32c {
             return Err(Error::Corrupt {
                 at: path.to_owned(),
@@ -241,7 +255,7 @@ impl Remote {
         }
         let extents: Vec<Extent> = found.iter().map(|(_, e)| *e).collect();
         for r in plan_ranges(&extents, self.merge_gap, MAX_MERGED_LEN)? {
-            let mut buf = read_exact(&*self.source, r.offset, r.len)?;
+            let mut buf = self.read(r.offset, r.len)?;
             let single = r.members.len() == 1;
             for &m in &r.members {
                 let &(i, e) = found.get(m).ok_or(corfs_core::Error::Truncated)?;
@@ -262,15 +276,34 @@ impl Remote {
         Ok(out)
     }
 
-    /// Fills `buf` from archive offset `offset` with one request.
+    /// Fills `buf` from archive offset `offset` with one request (none if held whole).
     pub(crate) fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let bytes = read_exact(&*self.source, offset, buf.len() as u64)?;
+        let bytes = self.read(offset, buf.len() as u64)?;
         buf.copy_from_slice(&bytes);
         Ok(())
     }
 
     fn root(&self) -> Result<Table<'_>> {
         Ok(Table::parse(&self.root)?)
+    }
+
+    /// `len` bytes at `offset`: from the whole archive if it is held, else one request.
+    /// Callers have checked the range against `archive_length`, which is the held
+    /// length, so a miss here means a bug or a corrupt extent and is an error.
+    fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let Some(whole) = &self.whole else {
+            return read_exact(&*self.source, offset, len);
+        };
+        if len == 0 {
+            return Ok(Vec::new()); // as `read_exact`, whatever the offset
+        }
+        let start = usize::try_from(offset).ok();
+        let n = usize::try_from(len).ok();
+        start
+            .zip(n)
+            .and_then(|(s, n)| whole.get(s..s.checked_add(n)?))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| corfs_core::Error::Truncated.into())
     }
 
     /// Index block `i`, from the cache or fetched and fully checked (spec §7: remote
@@ -287,7 +320,7 @@ impl Remote {
             }
             e.check_within(self.header.archive_length)
                 .map_err(corrupt)?;
-            let bytes = read_exact(&*self.source, e.offset, e.length)?;
+            let bytes = self.read(e.offset, e.length)?;
             if crc32c(&bytes) != e.crc32c {
                 return Err(corrupt(corfs_core::Error::ChecksumMismatch));
             }

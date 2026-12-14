@@ -372,7 +372,8 @@ class Archive:
 
         One request to open (two if the root table is not in the first
         ``prefix_bytes``); a lookup fetches at most one index block (CRC-checked,
-        cached); ``get`` is one more request.
+        cached); ``get`` is one more request. An archive no longer than
+        ``prefix_bytes`` arrives whole with the first request and needs no more.
         """
         source = HttpSource(url, timeout=timeout, headers=headers)
         return cls.open_remote(

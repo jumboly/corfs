@@ -194,8 +194,19 @@ impl Fixture {
     }
 }
 
+/// Opens with a first request for the header only. The archives of these tests are
+/// smaller than the default prefix, so with it they would arrive whole at open and
+/// nothing would be fetched afterwards (see `a_whole_archive_in_the_prefix_is_reused`);
+/// most tests here are about what is fetched, and how.
+fn header_only() -> RemoteOptions {
+    RemoteOptions {
+        open_prefix_bytes: 64,
+        ..RemoteOptions::default()
+    }
+}
+
 fn open(src: &Src) -> Archive {
-    Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap()
+    Archive::open_remote(src.clone(), header_only()).unwrap()
 }
 
 #[test]
@@ -319,9 +330,10 @@ fn request_counts() {
     let f = fixture();
     let src = Src::new(f.bytes.clone());
     let a = open(&src);
-    // The fixture is smaller than the first request, so the root is in it wherever it is.
-    assert!(f.bytes.len() < PREFIX as usize);
-    assert_eq!(src.take_log(), vec![(0, PREFIX)]);
+    // The header, then the root at the end (the open's own counts, with the default
+    // prefix, are in `open_requests_by_root_position`).
+    let r = f.header.root;
+    assert_eq!(src.take_log(), vec![(0, 64), (r.offset, r.length)]);
 
     // Pick a non-empty file and an empty file in different blocks.
     let (file, _) = f.model.iter().find(|(_, d)| !d.is_empty()).unwrap();
@@ -410,7 +422,7 @@ fn cache_is_bounded_lru() {
         src.clone(),
         RemoteOptions {
             block_cache_bytes: cap,
-            ..Default::default()
+            ..header_only()
         },
     )
     .unwrap();
@@ -430,7 +442,7 @@ fn cache_is_bounded_lru() {
         src.clone(),
         RemoteOptions {
             block_cache_bytes: 0,
-            ..Default::default()
+            ..header_only()
         },
     )
     .unwrap();
@@ -584,11 +596,15 @@ fn single_byte_corruption_is_never_silent() {
             .iter()
             .map(|d| (d, f.local.read_dir(d).unwrap()))
             .collect();
-        for i in 0..f.bytes.len() {
+        // The default prefix holds the whole archive, so reads are served from the
+        // bytes the open received; with the header only, they are fetched.
+        for (i, opts) in
+            (0..f.bytes.len()).flat_map(|i| [(i, RemoteOptions::default()), (i, header_only())])
+        {
             let mut bytes = f.bytes.clone();
             bytes[i] ^= 0xA5;
             let mut seen = false;
-            match Archive::open_remote(Src::new(bytes), RemoteOptions::default()) {
+            match Archive::open_remote(Src::new(bytes), opts) {
                 Err(_) => seen = true,
                 Ok(a) => {
                     for (p, d) in &f.model {
@@ -627,7 +643,7 @@ fn stress_tiny_cache_with_random_failures() {
         src.clone(),
         RemoteOptions {
             block_cache_bytes: 2 * biggest,
-            ..Default::default()
+            ..header_only()
         },
     )
     .unwrap();
@@ -884,6 +900,93 @@ fn listing_ends_without_the_block_past_the_range() {
     assert_eq!(src.take_log().len(), 2);
 }
 
+/// An archive that the open's first request returns whole is read from those bytes:
+/// `open` + `get` is one request instead of three (prefix, index block, data), and
+/// every later read needs none. The checks are those of fetched bytes, so damage in
+/// what the server sent is still found. One byte more than the prefix and the reads
+/// are fetched as before.
+#[test]
+fn a_whole_archive_in_the_prefix_is_reused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.corfs");
+    let model: Model = [("a.txt", &b"hello!\n"[..]), ("d/b", b"bb"), ("d/e/c", b"")]
+        .into_iter()
+        .map(|(p, d)| (p.to_owned(), d.to_vec()))
+        .collect();
+    write(&path, 64 << 10, &model);
+    let bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len() as u64;
+
+    let src = Src::new(bytes.clone());
+    let a = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
+    assert_eq!(a.get("a.txt").unwrap().as_deref(), Some(&b"hello!\n"[..]));
+    assert_eq!(src.take_log(), vec![(0, PREFIX)], "open + get: one request");
+    let all: Vec<&str> = model.keys().map(String::as_str).collect();
+    let got = a.get_many(&all).unwrap();
+    assert!(
+        got.iter()
+            .zip(model.values())
+            .all(|(g, d)| g.as_deref() == Some(&d[..]))
+    );
+    assert_eq!(
+        a.read_dir("d").unwrap(),
+        [("b", false), ("e", true)].map(|(n, dir)| {
+            corfs::DirEntry {
+                name: n.into(),
+                stat: if dir {
+                    Stat::Dir
+                } else {
+                    a.stat("d/b").unwrap().unwrap()
+                },
+            }
+        })
+    );
+    let f = a.open_file("d/b").unwrap().unwrap();
+    let mut buf = [0u8; 2];
+    assert_eq!(f.read_at(0, &mut buf).unwrap(), 2);
+    assert_eq!(&buf, b"bb");
+    assert_eq!(src.take_log(), vec![], "nothing more is fetched");
+
+    // The same with the prefix exactly the archive's length; one byte less and the
+    // block and the data are fetched again (block + data for a cold `get`).
+    for (prefix, gets) in [(len, 0), (len - 1, 2)] {
+        let src = Src::new(bytes.clone());
+        let opts = RemoteOptions {
+            open_prefix_bytes: prefix,
+            ..RemoteOptions::default()
+        };
+        let a = Archive::open_remote(src.clone(), opts).unwrap();
+        src.take_log();
+        assert_eq!(a.get("d/b").unwrap().as_deref(), Some(&b"bb"[..]));
+        assert_eq!(src.take_log().len(), gets, "prefix {prefix} of {len}");
+    }
+
+    // Damage in the served bytes: a file's data, then its index block.
+    let ext = extents_of(&path);
+    let block = {
+        let h = Header::parse(&bytes).unwrap();
+        let r = h.root;
+        let root = Table::parse(&bytes[r.offset as usize..(r.offset + r.length) as usize]).unwrap();
+        root.extent(0).unwrap()
+    };
+    for (at, what) in [
+        (ext["d/b"].offset, "d/b"),
+        (block.offset + 30, "index block 0"),
+    ] {
+        let mut bad = bytes.clone();
+        bad[at as usize] ^= 1;
+        let a = Archive::open_remote(Src::new(bad), RemoteOptions::default()).unwrap();
+        match a.get("d/b") {
+            Err(Error::Corrupt { at, cause }) => {
+                assert_eq!(at, what);
+                assert_eq!(cause, corfs_core::Error::ChecksumMismatch);
+            }
+            r => panic!("{what}: {r:?}"),
+        }
+        assert!(a.get_many(&["d/b"]).is_err(), "{what}");
+    }
+}
+
 #[test]
 fn open_rejects_a_length_mismatch_with_the_source() {
     let f = fixture();
@@ -923,7 +1026,7 @@ fn layout(path: &std::path::Path) -> (Vec<u8>, Header, u64) {
 /// Opens `bytes` remotely, checks every file of `model` and returns the open's requests.
 fn open_log(bytes: &[u8], model: &Model) -> Vec<(u64, u64)> {
     let src = Src::new(bytes.to_vec());
-    let a = open(&src);
+    let a = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
     let log = src.take_log();
     for (p, d) in model {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
@@ -1051,7 +1154,7 @@ fn open_requests_by_root_position() {
 fn open_gap(src: &Src, merge_gap_bytes: u64) -> Archive {
     let opts = RemoteOptions {
         merge_gap_bytes,
-        ..Default::default()
+        ..header_only()
     };
     Archive::open_remote(src.clone(), opts).unwrap()
 }

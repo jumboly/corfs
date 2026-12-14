@@ -317,6 +317,15 @@ fn extract_restores_spellings() {
 /// With `block_size` 1 every key is the first of its block: the case the exact-match
 /// procedure gets wrong (spec §5, §6.4). Every entry is looked up in several spellings,
 /// locally and remotely, with one block fetch per cold lookup.
+/// The first request of an open asks for the header only: these archives are smaller
+/// than the default prefix and would arrive whole, leaving no block to fetch.
+fn header_only() -> RemoteOptions {
+    RemoteOptions {
+        open_prefix_bytes: 64,
+        ..RemoteOptions::default()
+    }
+}
+
 #[test]
 fn block_first_keys_are_found_in_any_case() {
     let tmp = tempfile::tempdir().unwrap();
@@ -348,7 +357,7 @@ fn block_first_keys_are_found_in_any_case() {
         assert_eq!(paths.len(), items.len() + 2, "{bs}: {paths:?}"); // + dirs x, x/a.B
         for (p, is_file) in &paths {
             for q in variants(p) {
-                let fresh = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
+                let fresh = Archive::open_remote(src.clone(), header_only()).unwrap();
                 src.take();
                 if *is_file {
                     assert!(local.get(&q).unwrap().is_some(), "{bs} {q}");
@@ -367,11 +376,11 @@ fn block_first_keys_are_found_in_any_case() {
                 }
             }
         }
-        // Request counts as in a case-sensitive archive: open 1 (the archive is smaller
-        // than the first request), cold file 2, warm 1.
+        // Request counts as in a case-sensitive archive: open 2 (header, then the root
+        // at the end), cold file 2, warm 1.
         for (p, _) in paths.iter().filter(|(_, f)| *f) {
-            let fresh = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
-            assert_eq!(src.take().len(), 1, "open");
+            let fresh = Archive::open_remote(src.clone(), header_only()).unwrap();
+            assert_eq!(src.take().len(), 2, "open");
             fresh.get(&p.to_ascii_uppercase()).unwrap().unwrap();
             assert_eq!(src.take().len(), 2, "{bs} cold get {p}");
             fresh.get(&p.to_ascii_lowercase()).unwrap().unwrap();
@@ -582,7 +591,7 @@ fn remote_full_listing_fetches_blocks_not_directories() {
     let dst = tmp.path().join("l.corfs");
     write(&dst, ci(256), &items);
     let src = Mem::new(fs::read(&dst).unwrap());
-    let a = Archive::open_remote(src.clone(), RemoteOptions::default()).unwrap();
+    let a = Archive::open_remote(src.clone(), header_only()).unwrap();
     src.take();
     fn walk(a: &Archive, dir: &str, n: &mut usize) {
         for e in a.read_dir(dir).unwrap() {

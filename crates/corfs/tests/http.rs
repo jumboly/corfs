@@ -361,13 +361,25 @@ fn remote_archive_over_http() {
     w.finish().unwrap();
     let srv = Server::start(std::fs::read(&path).unwrap(), Some("\"a\""));
     let a = Archive::open_remote(srv.source(), RemoteOptions::default()).unwrap();
-    // Smaller than the first request, so that one request has the root too.
+    // Smaller than the first request, so that one request has the whole archive, and
+    // nothing else is requested.
     assert_eq!(srv.take_log(), [(Some("bytes=0-65535".into()), None)]);
     assert_eq!(a.file_count().unwrap(), 30);
     for (p, d) in &files {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
     }
     assert_eq!(a.read_dir("d1").unwrap().len(), 10);
+    assert_eq!(srv.take_log(), []);
+    // With the header only in the first request, blocks and data are fetched.
+    let opts = RemoteOptions {
+        open_prefix_bytes: 64,
+        ..RemoteOptions::default()
+    };
+    let fetching = Archive::open_remote(srv.source(), opts).unwrap();
+    for (p, d) in &files {
+        assert_eq!(fetching.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
+    }
+    assert!(srv.take_log().len() > files.len());
     // An object whose length disagrees with its header is refused at open.
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.push(0);
@@ -376,9 +388,11 @@ fn remote_archive_over_http() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("archive length"), "{err}");
-    // Replacing the object mid-session is reported, not mixed in.
+    // Replacing the object mid-session is reported, not mixed in; the archive held
+    // whole keeps answering from the version it read.
     srv.set(|st| st.etag = Some("\"b\"".into()));
-    assert!(matches!(a.get("d2/f29"), Err(Error::Remote(_))));
+    assert!(matches!(fetching.get("d2/f29"), Err(Error::Remote(_))));
+    assert!(a.get("d2/f29").unwrap().is_some());
 }
 
 const PREFIX: u64 = 64 << 10;

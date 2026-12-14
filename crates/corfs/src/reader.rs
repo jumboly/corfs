@@ -107,7 +107,8 @@ impl Archive {
     /// Opens an archive through `source`: one request for the start of the object
     /// (header and, with the standard writer's front root, the root table), plus one
     /// more only for the part of the root that it did not cover. The root is
-    /// CRC-checked against the header.
+    /// CRC-checked against the header. An archive that the first request returns whole
+    /// is read from it afterwards, with no more requests (and the same checks).
     pub fn open_remote(source: impl RangeSource + 'static, opts: RemoteOptions) -> Result<Archive> {
         Ok(Archive {
             backend: Backend::Remote(Arc::new(Remote::open(Box::new(source), opts)?)),

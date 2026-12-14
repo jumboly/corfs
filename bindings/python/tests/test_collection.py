@@ -726,7 +726,9 @@ def test_collection_url_query_and_requests(tmp_path: Path, http: RangeServer) ->
         assert len(http.requests) - before == 1  # the manifest only
         assert a.get("r/1/f2") == b"region 1 file 2"
         new = http.requests[before:]
-        assert len(new) == 4  # manifest, head of r1.corfs, its block, the file
+        # The manifest and r1.corfs, which is smaller than the first read: it arrives
+        # whole, and its block and the file are read from it.
+        assert len(new) == 2
         assert all(r.endswith("?sig=abc") for r in new)
         assert new[1].split("?")[0].endswith("/c/r1.corfs")
 
