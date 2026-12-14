@@ -641,9 +641,10 @@ fn single(path: &Path, cmd: &str, hint: &str) -> Result<()> {
 }
 
 /// Every file path in key order, as `list` prints a local archive: a directory's files,
-/// then its subtrees ordered by `name/` (spec §6.2), without an all-blocks iterator in
-/// the remote API.
+/// then its subtrees ordered by `name/`, folded in a case-insensitive archive (spec
+/// §6.2, §6.4), without an all-blocks iterator in the remote API.
 fn list_remote(a: &Archive, dir: &str, out: &mut impl Write) -> Result<()> {
+    let ci = a.is_case_insensitive();
     let join = |name: &str| {
         if dir.is_empty() {
             name.to_owned()
@@ -658,7 +659,13 @@ fn list_remote(a: &Archive, dir: &str, out: &mut impl Write) -> Result<()> {
             Stat::Dir => subdirs.push(e.name),
         }
     }
-    subdirs.sort_by_cached_key(|n| format!("{n}/"));
+    // Every key of a subtree starts with `dir/` + `name/` (the name folded when the
+    // archive ignores case), so sorting by that order puts the subtrees in key order,
+    // as a local scan reads them; the library's `listing_prefix` gives it (with a
+    // kind byte after the `/`, the same for all, which does not change the order).
+    subdirs.sort_by_cached_key(|n| {
+        corfs_core::listing_prefix(corfs_core::Kind::File, n.as_bytes(), ci)
+    });
     for d in subdirs {
         list_remote(a, &join(&d), out)?;
     }

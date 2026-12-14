@@ -228,6 +228,35 @@ fn info_list_cat_over_http() {
     assert!(fail(corfs(&[&"cat", &url, &"missing"])).contains("missing"));
 }
 
+/// The full `list` over HTTP walks directories instead of scanning the archive, and
+/// must still print the local order: subtrees by `name/`, folded when the archive
+/// ignores case (`a.b` before `a`, and `b` before `Z` only then).
+#[test]
+fn list_over_http_has_the_local_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = [
+        ("Y", "1"),
+        ("c", "2"),
+        ("Z/f", "3"),
+        ("b/f", "4"),
+        ("a.b/f", "5"),
+        ("a/x", "6"),
+        ("a/Q/f", "7"),
+        ("a/p/f", "8"),
+        ("M/n/f", "9"),
+    ];
+    for (name, extra) in [("cs", &[][..]), ("ci", &["--ignore-case"][..])] {
+        let ar = tmp.path().join(format!("{name}.corfs"));
+        let mut args = vec!["--block-size", "64"];
+        args.extend_from_slice(extra);
+        pack_tree(tmp.path(), &ar, &files, &["a/empty"], &args);
+        let local = ok(corfs(&[&"list", &ar]));
+        assert_eq!(local.lines().count(), files.len(), "{name}: {local}");
+        let url = serve(fs::read(&ar).unwrap());
+        assert_eq!(ok(corfs(&[&"list", &url])), local, "{name}");
+    }
+}
+
 /// A failure as a user sees it: non-zero exit, exactly one `corfs: ...` line on stderr,
 /// and nothing that looks like a panic or a backtrace.
 fn fails_cleanly(out: Output, what: &str) -> String {
