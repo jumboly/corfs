@@ -146,6 +146,65 @@ fn listing_by_kind_and_lookup_match_the_model() {
     }
 }
 
+/// Every listing, local and remote, equals the one derived from a full scan of the
+/// entries (which does not use prefix scans), with blocks of one to a few entries so
+/// that listings start, continue and end at every kind of block boundary.
+#[test]
+fn listings_match_a_full_scan_with_tiny_blocks() {
+    for seed in 1..=4 {
+        let t = random_tree(seed);
+        for ci in [false, true] {
+            for block_size in [1, 40, 120] {
+                let p = pack(&t, ci, block_size);
+                let entries = entries_of(&p.archive);
+                let src = Src::new(std::fs::read(&p.path).unwrap());
+                let remote = src.open();
+                let mut asked = dirs(&t);
+                // Files and missing paths list nothing.
+                asked.extend(["missing".into(), "Deep/d0/zz".into(), "Deep/d0/d1.x".into()]);
+                asked.extend(
+                    t.iter()
+                        .filter(|(_, v)| v.is_some())
+                        .map(|(k, _)| k.clone()),
+                );
+                for d in &asked {
+                    // Entries are in key order, and a directory's files and its
+                    // subdirectories each come in the order of their keys.
+                    let child = |path: &str| {
+                        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                        let same = if ci {
+                            parent.eq_ignore_ascii_case(d)
+                        } else {
+                            parent == d
+                        };
+                        same.then(|| name.to_owned())
+                    };
+                    let is_dir = t.get(d.as_str()).is_some_and(Option::is_none) || d.is_empty();
+                    let mut want: Listing = Vec::new();
+                    for files in [true, false] {
+                        for (path, extent) in &entries {
+                            if extent.is_some() != files || !is_dir {
+                                continue;
+                            }
+                            if let Some(n) = child(path) {
+                                let stat = extent.map_or(Stat::Dir, Stat::File);
+                                want.push((n, stat));
+                            }
+                        }
+                    }
+                    for r in [&p.archive, &remote] {
+                        assert_eq!(
+                            by_kind(r, d, None, None),
+                            want,
+                            "{seed} {ci} {block_size} {d:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn listing_by_kind_stops_early_and_rejects_bad_dirs() {
     let t = random_tree(3);
@@ -218,8 +277,8 @@ fn fetched(bytes: &[u8], log: &[(u64, u64)]) -> BTreeSet<usize> {
 }
 
 /// The blocks a listing of `prefix` may read: from the last block starting at or
-/// before it through the first block starting past its keys (which a scan reads to
-/// find that the range ended there).
+/// before it through the last block starting with it. The block after those starts
+/// past the range, which its root key already tells, so it is not read.
 fn range_blocks(bytes: &[u8], prefix: &[u8]) -> BTreeSet<usize> {
     let b = blocks(bytes);
     let first = b
@@ -230,7 +289,7 @@ fn range_blocks(bytes: &[u8], prefix: &[u8]) -> BTreeSet<usize> {
     while last + 1 < b.len() && b[last + 1].0.starts_with(prefix) {
         last += 1;
     }
-    (first..=(last + 1).min(b.len() - 1)).collect()
+    (first..=last).collect()
 }
 
 #[test]

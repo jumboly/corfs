@@ -89,6 +89,22 @@ def test_small_prefix_needs_a_second_read(tmp_path: Path) -> None:
     a.close()
 
 
+def test_listing_ends_without_the_block_past_the_range(tmp_path: Path) -> None:
+    """One entry per block: listing the files of ``b`` reads the block where the range
+    starts and ``b/f``'s, but not ``c/f``'s, whose root key already shows that the range
+    has ended (``A`` of the Rust test is ``0`` here: the source tree is written to a
+    file system that may fold case)."""
+    t = Tree()
+    for p in ("0", "a", "b/f", "c/f"):
+        t.add_file(p, p.encode())
+    path = pack(t, tmp_path / "t.corfs", block_size=1)
+    a, log = counted(path, prefix_bytes=64)
+    log.clear()
+    assert [e.name for e in a.list("b", kinds=corfs.ListKinds.FILES)] == ["f"]
+    assert len(log) == 2  # was 3
+    a.close()
+
+
 def test_http_counts_and_reads(tmp_path: Path, http: RangeServer) -> None:
     path = pack(tile_tree(), tmp_path / "tiles.corfs")
     before = http.count()

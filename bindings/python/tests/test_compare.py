@@ -125,6 +125,9 @@ CONFIGS = [
     ("archive", 512, False),
     ("directory", 300, True),
     ("archive", 4096, True),
+    # A few entries per block: listings start and end at many block boundaries.
+    ("none", 40, False),
+    ("none", 40, True),
 ]
 
 

@@ -7,13 +7,19 @@ use std::ops::ControlFlow;
 /// Drive it with `while let Some(b) = scan.next_block() { scan.feed(&fetch(b)?, ..)?; }`.
 /// Every feed either ends the scan or moves to the next block index, so a scan takes
 /// at most `root.len()` feeds whatever the blocks contain.
+///
+/// Blocks whose root key sorts after every key with the prefix are never asked for:
+/// a root key is its block's first key, so such a block and all after it hold no
+/// match, and a remote reader would otherwise fetch one block past the end of a
+/// listing only to find its first key out of range.
 #[derive(Debug, Clone)]
 pub struct PrefixScan {
     prefix: Vec<u8>,
     /// Lower bound for the first fed block; later blocks are read from their start.
     start: Option<Vec<u8>>,
     next: Option<usize>,
-    blocks: usize,
+    /// The first block that cannot hold a match (at most `root.len()`).
+    end: usize,
 }
 
 impl PrefixScan {
@@ -24,17 +30,24 @@ impl PrefixScan {
         if start < prefix {
             return Err(Error::InvalidPath("resume key sorts before the prefix"));
         }
+        // The root keys below `past` are the ones before the prefix or with it; the
+        // first one from `past` on starts a block with no match (on a damaged, unsorted
+        // root this is merely some index, and the scan still ends).
+        let end = match past_prefix(prefix) {
+            Some(past) => root.lower_bound(&past)?,
+            None => root.len(),
+        };
         // A start above the prefix that does not extend it sorts after every key that does.
         let next = if root.is_empty() || !start.starts_with(prefix) {
             None
         } else {
-            Some(root.floor(start)?.unwrap_or(0))
+            Some(root.floor(start)?.unwrap_or(0)).filter(|&b| b < end)
         };
         Ok(PrefixScan {
             prefix: prefix.to_vec(),
             start: Some(start.to_vec()),
             next,
-            blocks: root.len(),
+            end,
         })
     }
 
@@ -68,9 +81,20 @@ impl PrefixScan {
             }
         }
         // Block exhausted: the keys may continue in the next one.
-        self.next = current.checked_add(1).filter(|&n| n < self.blocks);
+        self.next = current.checked_add(1).filter(|&n| n < self.end);
         Ok(ControlFlow::Continue(()))
     }
+}
+
+/// The smallest byte string greater than every string that starts with `prefix`, or
+/// `None` if there is none (`prefix` empty or all `FF`).
+fn past_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != 0xFF)?;
+    let mut past = prefix.get(..=last)?.to_vec();
+    if let Some(b) = past.last_mut() {
+        *b += 1; // not FF (by `rposition`), so this cannot overflow
+    }
+    Some(past)
 }
 
 /// The index block that holds the entry searched for with `q` (from

@@ -222,7 +222,10 @@ class Core:
                     return
                 yield key, blk, idx
             bj += 1
-            if bj >= root.n:
+            # Root key `bj` is block `bj`'s first key and is past `start` here: if it
+            # does not begin with `prefix`, neither does any key from it on (section 5),
+            # so the block need not be fetched to find that out.
+            if bj >= root.n or not root.key(bj).startswith(prefix):
                 return
             blk, i = self.block(bj), 0
 

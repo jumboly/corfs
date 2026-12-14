@@ -853,6 +853,37 @@ fn listing_starts_in_the_block_before_the_matching_root_key() {
     assert!(log.contains(&blocks[j].1), "{log:?}");
 }
 
+/// The issue's case: one entry per block, `A`, `a`, `b/f`, `c/f`. Listing `b` reads the
+/// block where its range starts and the one holding `b/f`; the next block's root key
+/// (`c/f`'s) is past the range, so that block is not fetched to find it out.
+#[test]
+fn listing_ends_without_the_block_past_the_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.corfs");
+    let model: Model = ["A", "a", "b/f", "c/f"]
+        .into_iter()
+        .map(|p| (p.to_owned(), p.as_bytes().to_vec()))
+        .collect();
+    write(&path, 1, &model);
+    let src = Src::new(std::fs::read(&path).unwrap());
+    // Only the header in the first request, so that every block read is a request.
+    let opts = RemoteOptions {
+        open_prefix_bytes: 64,
+        ..RemoteOptions::default()
+    };
+    let a = Archive::open_remote(src.clone(), opts).unwrap();
+    src.take_log();
+    let mut names = Vec::new();
+    let flow = a.list("b", Some(Kind::File), None, |n, _| {
+        names.push(n.to_owned());
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    assert!(flow.unwrap().is_continue());
+    assert_eq!(names, ["f"]);
+    // Was 3 (the block before, `b/f`'s and `c/f`'s).
+    assert_eq!(src.take_log().len(), 2);
+}
+
 #[test]
 fn open_rejects_a_length_mismatch_with_the_source() {
     let f = fixture();

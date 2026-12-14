@@ -215,6 +215,12 @@ class Table:
             key, pos = self._decode(pos, key)
             yield i, key
 
+    def key(self, i: int) -> bytes:
+        """The key at position ``i`` (``0 <= i < n``)."""
+        for _, key in self.keys_from(i):
+            return key
+        raise CorruptError("entry index out of range")
+
     def keys_from(self, i: int) -> Iterator[tuple[int, bytes]]:
         """``(index, key)`` for every key from position ``i`` to the end of the table."""
         for j in range(i // RESTART_INTERVAL, self._r):

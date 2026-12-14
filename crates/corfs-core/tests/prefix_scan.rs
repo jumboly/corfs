@@ -224,6 +224,44 @@ fn empty_index_and_bad_resume() {
     assert_eq!(s.next_block(), None);
 }
 
+/// A block whose root key is past the prefix is never asked for: the scan ends with the
+/// last block that starts at or before the range's end, also when the range ends
+/// exactly at a block boundary or holds the very last key.
+#[test]
+fn scan_ends_before_a_block_past_the_prefix() {
+    let keys: Vec<Vec<u8>> = ["a", "b/e", "b/f", "c/f"]
+        .iter()
+        .map(|k| k.as_bytes().to_vec())
+        .collect();
+    let ix = build(&keys, &[1]);
+    // `a`'s block (where `b/` would be), then `b/e` and `b/f`; not `c/f`.
+    assert_eq!(
+        scan(&ix, b"b/", None, usize::MAX).unwrap(),
+        (keys[1..3].to_vec(), 3)
+    );
+    // Exactly a root key: its block only.
+    assert_eq!(
+        scan(&ix, b"b/f", None, usize::MAX).unwrap(),
+        (keys[2..3].to_vec(), 1)
+    );
+    // The last block, after the one where `c` itself would be (`b/f`'s).
+    assert_eq!(
+        scan(&ix, b"c", None, usize::MAX).unwrap(),
+        (keys[3..].to_vec(), 2)
+    );
+    // A prefix before every key: nothing to read.
+    assert_eq!(scan(&ix, b"0", None, usize::MAX).unwrap(), (vec![], 0));
+    // A prefix with nothing in it, between two blocks: only the block where it would be.
+    assert_eq!(scan(&ix, b"b/0", None, usize::MAX).unwrap(), (vec![], 1));
+    // All-FF prefixes have no successor: the scan may run to the last block.
+    let ff = vec![vec![0xFF], vec![0xFF, 0xFF, 1], vec![0xFF, 0xFF, 0xFF]];
+    let ix = build(&ff, &[1]);
+    assert_eq!(
+        scan(&ix, &[0xFF, 0xFF], None, usize::MAX).unwrap(),
+        (ff[1..].to_vec(), 3)
+    );
+}
+
 #[test]
 fn resume_and_stop_match_model() {
     let files: Vec<String> = (0..200).map(|i| format!("d/{:03}", i * 7 % 200)).collect();
