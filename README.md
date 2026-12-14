@@ -86,7 +86,10 @@ PMTiles wins on two counts: its index is about 18 times smaller, and with one th
 | GDAL plugin | `/vsicorfs/` virtual file system (single archives) | [`bindings/gdal`](bindings/gdal/README.md) |
 | Viewer | Desktop app (Tauri): browse, preview, create, verify, extract | [`apps/viewer`](apps/viewer/README.md) |
 
-Nothing is published to crates.io, PyPI or NuGet yet. Rust:
+Nothing is published to crates.io, PyPI or NuGet: use the files attached to a [release](https://github.com/jumboly/corfs/releases) (Linux x86_64, macOS universal, Windows x86_64), or build from this repository.
+The release files are not signed; to start the viewer on macOS or Windows, see [`apps/viewer`](apps/viewer/README.md#unsigned-builds).
+
+Rust:
 
 ```rust
 use corfs::{Archive, WriteOptions};

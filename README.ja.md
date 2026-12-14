@@ -86,7 +86,10 @@ PMTiles が優れている点が 2 つあります。索引が約 18 分の 1 �
 | GDAL プラグイン | 仮想ファイルシステム `/vsicorfs/`（単一のアーカイブ） | [`bindings/gdal`](bindings/gdal/README.md) |
 | ビューアー | デスクトップアプリ（Tauri）: 閲覧、プレビュー、作成、検証、展開 | [`apps/viewer`](apps/viewer/README.md) |
 
-crates.io、PyPI、NuGet にはまだ公開していません。Rust:
+crates.io、PyPI、NuGet には公開していません。[Releases](https://github.com/jumboly/corfs/releases) の配布物（Linux x86_64、macOS universal、Windows x86_64）を使うか、このリポジトリからビルドします。
+配布物は署名していません。macOS と Windows でビューアーを起動する手順は [`apps/viewer`](apps/viewer/README.md#unsigned-builds) にあります。
+
+Rust:
 
 ```rust
 use corfs::{Archive, WriteOptions};
