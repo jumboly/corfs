@@ -127,7 +127,7 @@ P/Invoke は `corfs_c` を読み込む（Windows: `corfs_c.dll`、Linux: `libcor
   各 OS でビルドしたものを集め、`-p:CorfsRuntimesDir=<dir>` で渡す。`<dir>/<RID>/native/<ファイル>` の形をそのまま入れる）。
   手元の `dotnet pack` は、この機械で cargo が作ったライブラリ 1 つだけを SDK の RID（例: `osx-arm64`）の下に入れる。
   nuget.org への公開はしていない。配布物はダウンロードしたディレクトリをパッケージのソースにして入れる:
-  `dotnet add package Corfs --version 0.1.0 --source <nupkg を置いたディレクトリ>`（または `nuget.config` にそのディレクトリを足す）。
+  `dotnet add package Corfs --version 0.1.1 --source <nupkg を置いたディレクトリ>`（または `nuget.config` にそのディレクトリを足す）。
 - **.NET Framework**: ネイティブライブラリのビット数とプロセスのビット数を合わせる。cargo の既定（x86_64-pc-windows-msvc）は 64 bit なので、
   アプリは `PlatformTarget` を `x64` にするか、AnyCPU なら「32 ビットを優先」（`Prefer32Bit`）を外す。32 bit のプロセスでは `BadImageFormatException` になる。
   SDK 形式の .NET Framework の実行プロジェクトは RID を推定して `runtimes/win-x64/native/` をコピーするはずだが、`packages.config` 形式のプロジェクトは

@@ -1,6 +1,6 @@
 [package]
 name = "corfs"
-version = "0.1.0"
+version = "0.1.1"
 description = "Write, read (mmap) and extract CORFS archives"
 edition.workspace = true
 license.workspace = true

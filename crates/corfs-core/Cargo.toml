@@ -1,6 +1,6 @@
 [package]
 name = "corfs-core"
-version = "0.1.0"
+version = "0.1.1"
 description = "Sans-I/O format primitives for CORFS archives"
 edition.workspace = true
 license.workspace = true

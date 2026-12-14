@@ -1,6 +1,6 @@
 [package]
 name = "corfs-viewer"
-version = "0.1.0"
+version = "0.1.1"
 description = "Desktop viewer for CORFS archives"
 edition = "2024"
 license = "MIT OR Apache-2.0"

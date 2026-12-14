@@ -1,6 +1,6 @@
 [package]
 name = "corfs-c"
-version = "0.1.0"
+version = "0.1.1"
 description = "C ABI for reading CORFS archives (include/corfs.h)"
 edition.workspace = true
 license.workspace = true
