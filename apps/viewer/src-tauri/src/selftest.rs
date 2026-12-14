@@ -503,7 +503,9 @@ pub fn self_test_report(app: AppHandle, report: String) -> AppResult<()> {
         ),
         (
             "remote requests counted",
-            r["remoteRequests"].as_u64().is_some_and(|n| n >= 2)
+            // One is enough: an archive that fits in the open's first request is read
+            // from those bytes, with no further request.
+            r["remoteRequests"].as_u64().is_some_and(|n| n >= 1)
                 && r["remoteBytes"].as_u64().is_some_and(|n| n > 0),
         ),
         (
