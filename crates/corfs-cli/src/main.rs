@@ -259,6 +259,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 }
             })?;
             print_stats(&mut out, &s)?;
+            warn_root(&s);
         }
         Cmd::Merge {
             inputs,
@@ -279,6 +280,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             }
             let s = with_progress(progress, |p| corfs::merge(&inputs, &output, opts, p))?;
             print_stats(&mut out, &s)?;
+            warn_root(&s);
         }
         Cmd::Info { archive } if collection::is_manifest(&archive.to_string_lossy()) => {
             collection::info(&archive, &mut out)?;
@@ -457,8 +459,33 @@ fn print_stats(out: &mut impl Write, s: &corfs::Stats) -> Result<()> {
     writeln!(out, "deduped files: {}", s.deduped_files)?;
     writeln!(out, "deduped bytes: {}", s.deduped_bytes)?;
     writeln!(out, "index bytes:   {}", s.index_bytes)?;
+    writeln!(out, "root bytes:    {}", s.root_bytes)?;
     writeln!(out, "archive bytes: {}", s.archive_bytes)?;
     Ok(())
+}
+
+/// Warns on stderr when the new archive's root table is over the remote reader's
+/// default limit: the archive is valid and maps fine, but whoever later opens it over
+/// HTTP or with positioned reads gets a refusal, long after the build, unless told now.
+fn warn_root(s: &corfs::Stats) {
+    // The reader's own default, so that the warning follows it if it changes.
+    if let Some(w) = root_warning(s.root_bytes, RemoteOptions::default().max_root_bytes) {
+        eprintln!("{w}");
+    }
+}
+
+fn root_warning(root_bytes: u64, limit: u64) -> Option<String> {
+    (root_bytes > limit).then(|| {
+        format!(
+            "corfs: warning: the root table is {root_bytes} bytes, over the {limit} bytes \
+             that readers accept by default over HTTP or with positioned reads (memory \
+             mapping has no limit); opened that way with default settings, the archive \
+             will be refused. Pack again with a larger --block-size (the root shrinks about \
+             in proportion), split the files into several archives read as one collection \
+             (`corfs collection create`), or raise the reader's limit \
+             (RemoteOptions::max_root_bytes)"
+        )
+    })
 }
 
 /// Runs `run` with a progress callback: `--progress`'s meter, or one that does nothing.
@@ -675,6 +702,17 @@ fn list_remote(a: &Archive, dir: &str, out: &mut impl Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_warning_only_over_the_limit() {
+        assert_eq!(root_warning(100, 100), None);
+        let w = root_warning(101, 100).unwrap();
+        assert!(w.contains("101 bytes") && w.contains("100 bytes"), "{w}");
+        assert!(
+            w.contains("--block-size") && w.contains("collection"),
+            "{w}"
+        );
+    }
 
     #[test]
     fn short_path_keeps_both_ends() {

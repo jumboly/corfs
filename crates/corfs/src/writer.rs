@@ -61,6 +61,11 @@ pub struct Stats {
     pub deduped_bytes: u64,
     /// Index blocks plus the root table.
     pub index_bytes: u64,
+    /// The root table alone (part of `index_bytes`). A remote or positioned reader
+    /// holds it in memory while open and refuses one over
+    /// [`RemoteOptions::max_root_bytes`](crate::remote::RemoteOptions::max_root_bytes),
+    /// so a tool can tell its user when the archive outgrew a reader's default.
+    pub root_bytes: u64,
     pub archive_bytes: u64,
 }
 
@@ -545,6 +550,7 @@ impl ArchiveWriter {
             fs::File::open(dir)?.sync_all()?;
         }
         self.stats.index_bytes = self.idx_len + root_extent.length;
+        self.stats.root_bytes = root_extent.length;
         self.stats.archive_bytes = archive_length;
         // `out_tmp`/`idx_tmp` drop here and remove the temporary names.
         Ok(self.stats)

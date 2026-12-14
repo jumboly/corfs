@@ -56,9 +56,12 @@ fn pack_info_list_cat_verify_extract() {
     assert!(s.contains("files:         5"), "{s}");
     assert!(s.contains("dirs:          4"), "{s}");
     assert!(s.contains("deduped files: 1"), "{s}");
+    // What `info` reads from the header, known at the end of the build.
+    let root = s.lines().find(|l| l.starts_with("root bytes:")).unwrap();
 
     let s = ok(corfs(&[&"info", &ar]));
     assert!(s.contains("files:         5"), "{s}");
+    assert!(s.contains(&format!("{root}\n")), "{s}");
     assert!(
         s.contains("root offset:   64 (front: right after the header)\n"),
         "{s}"

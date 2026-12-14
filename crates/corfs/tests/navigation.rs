@@ -322,6 +322,7 @@ fn index_bytes_is_the_index_size_without_requests() {
         let p = pack(&t, ci, 128);
         let a = &p.archive;
         assert_eq!(a.index_bytes().unwrap(), p.stats.index_bytes);
+        assert_eq!(a.header().unwrap().root.length, p.stats.root_bytes);
         let bytes = std::fs::read(&p.path).unwrap();
         let sum: u64 = blocks(&bytes).iter().map(|(_, e)| e.length).sum::<u64>()
             + a.header().unwrap().root.length;
@@ -340,4 +341,5 @@ fn index_bytes_is_the_index_size_without_requests() {
         .unwrap();
     let a = Archive::open_mapped(&path).unwrap();
     assert_eq!((a.index_bytes().unwrap(), s.index_bytes), (8, 8));
+    assert_eq!(s.root_bytes, 8);
 }
