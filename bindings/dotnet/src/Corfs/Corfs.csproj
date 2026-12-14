@@ -21,19 +21,26 @@
   </ItemGroup>
 
   <!-- The native library goes to runtimes/<RID>/native/, where NuGet makes .NET (Core) apps
-       find it. Only the library built on this machine is packed for now (its RID is the
-       SDK's); a multi-platform package would collect one per RID from CI. -->
+       find it. By default only the library built on this machine is packed (its RID is the
+       SDK's). The release workflow builds one per platform on separate runners and passes
+       -p:CorfsRuntimesDir=<dir> with the layout <dir>/<RID>/native/<file>, packed as is. -->
   <PropertyGroup>
     <CorfsNativeRid Condition="'$(CorfsNativeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</CorfsNativeRid>
   </PropertyGroup>
-  <ItemGroup>
+  <ItemGroup Condition="'$(CorfsRuntimesDir)' == ''">
     <None Include="$(CorfsNativeLib)" Condition="Exists('$(CorfsNativeLib)')" Pack="true"
           PackagePath="runtimes/$(CorfsNativeRid)/native/" Visible="false" />
   </ItemGroup>
+  <ItemGroup Condition="'$(CorfsRuntimesDir)' != ''">
+    <None Include="$(CorfsRuntimesDir)/**/*" Pack="true"
+          PackagePath="runtimes/" Visible="false" />
+  </ItemGroup>
   <Target Name="CorfsRequireNativeForPack" BeforeTargets="GenerateNuspec">
     <!-- A package without the native library would fail only at run time. -->
-    <Error Condition="!Exists('$(CorfsNativeLib)')"
+    <Error Condition="'$(CorfsRuntimesDir)' == '' And !Exists('$(CorfsNativeLib)')"
            Text="$(CorfsNativeLib) is missing: run `cargo build -p corfs-c` (add --release with -p:CorfsProfile=release)." />
+    <Error Condition="'$(CorfsRuntimesDir)' != '' And !Exists('$(CorfsRuntimesDir)')"
+           Text="$(CorfsRuntimesDir) (CorfsRuntimesDir) does not exist." />
   </Target>
 
 </Project>

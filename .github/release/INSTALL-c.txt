@@ -1,0 +1,29 @@
+corfs-c: C library for reading CORFS archives, with the header-only C++17 wrapper
+
+The archive format is a draft: archives written by this version may not be readable
+by a later one.
+
+Contents:
+  include/corfs.h     C header (the rules are in its leading comment)
+  include/corfs.hpp   C++17 header-only wrapper over corfs.h
+  lib/                Linux:   libcorfs_c.so (shared), libcorfs_c.a (static)
+                      macOS:   libcorfs_c.dylib (shared; install name
+                               @rpath/libcorfs_c.dylib), libcorfs_c.a (static)
+                      Windows: corfs_c.dll with its import library corfs_c.dll.lib
+                               (shared), corfs_c.lib (static)
+
+Build against the shared library, for example:
+  cc  app.c   -I include -L lib -lcorfs_c -Wl,-rpath,'$ORIGIN'          (Linux)
+  c++ -std=c++17 app.cpp -I include -L lib -lcorfs_c -Wl,-rpath,@loader_path   (macOS)
+  cl  app.c /I include lib\corfs_c.dll.lib                              (Windows)
+and put the shared library next to the program (or anywhere the loader looks).
+The system libraries the static library needs are printed by
+  cargo rustc -p corfs-c --release --lib --crate-type staticlib -- --print native-static-libs
+in the source repository.
+
+Unsigned binaries: on macOS, remove the quarantine attribute of a downloaded library
+(xattr -d com.apple.quarantine lib/libcorfs_c.dylib); on Windows, Unblock-File.
+
+Documentation: bindings/c/README.md and bindings/cpp/README.md in
+https://github.com/jumboly/corfs
+THIRD-PARTY.txt lists the Rust crates compiled into the library, with their licenses.

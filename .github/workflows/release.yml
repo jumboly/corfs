@@ -1,0 +1,416 @@
+# Builds every release file, checks them, and (on a tag only) attaches them to a draft
+# GitHub Release. One tag `v<version>` releases everything; docs/release.md has the
+# maintainer's steps.
+#
+# - Tag `v*`: all files, then a *draft* Release (published by hand on GitHub).
+# - Push to `dev` touching the release machinery, or a manual run: the same files as
+#   workflow artifacts (`release-files` holds the set with SHA256SUMS), and the Release
+#   step printed instead of run. Nothing is published.
+#
+# Only the `release` job, which runs on tags only, may write to the repository.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [dev]
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/gdal-plugin.yml"
+      - ".github/release/**"
+      - "bindings/gdal/package.sh"
+      - "bindings/dotnet/src/Corfs/Corfs.csproj"
+      - "apps/viewer/src-tauri/tauri.conf.json"
+      - "docs/release-notes/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # On a tag every component must declare the tag's version; otherwise they must
+      # agree with each other.
+      - id: check
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            v=$(.github/release/check-versions.sh "${GITHUB_REF_NAME#v}")
+          else
+            v=$(.github/release/check-versions.sh)
+          fi
+          test -f "docs/release-notes/v$v.md" || { echo "docs/release-notes/v$v.md is missing"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  # The GDAL plugin's own workflow, tests included: it builds and uploads the
+  # corfs-gdal-* packages that are attached as they are.
+  gdal:
+    needs: versions
+    uses: ./.github/workflows/gdal-plugin.yml
+
+  # The CLI and the C library (with the C++ header), and the bare native library per
+  # .NET runtime identifier for the `dotnet` job.
+  native:
+    needs: versions
+    name: native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built on 22.04 like the GDAL plugin, so that glibc 2.35 suffices.
+          - os: linux
+            runner: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - os: macos
+            runner: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - os: windows
+            runner: windows-2022
+            targets: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos' && 'aarch64-apple-darwin, x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+      - run: .github/release/package.sh ${{ matrix.targets }}
+      - name: Native libraries for the NuGet package
+        run: |
+          put() { mkdir -p "rt/$1/native" && cp "target/$2/release/$3" "rt/$1/native/"; }
+          case "${{ matrix.os }}" in
+          linux) put linux-x64 x86_64-unknown-linux-gnu libcorfs_c.so ;;
+          macos) put osx-arm64 aarch64-apple-darwin libcorfs_c.dylib
+                 put osx-x64 x86_64-apple-darwin libcorfs_c.dylib ;;
+          windows) put win-x64 x86_64-pc-windows-msvc corfs_c.dll ;;
+          esac
+          find rt -type f
+      - name: Inspect
+        run: |
+          d=$(mktemp -d)
+          for f in dist/*; do
+            case "$f" in
+            *.zip) powershell.exe -NoProfile -Command "Expand-Archive -Path '$f' -DestinationPath '$(cygpath -w "$d")'" ;;
+            *) tar -C "$d" -xzf "$f" ;;
+            esac
+          done
+          find "$d" -type f | sort
+          case "${{ matrix.os }}" in
+          linux)
+            for f in "$d"/corfs-cli-*/corfs "$d"/corfs-c-*/lib/libcorfs_c.so; do
+              echo "$f needs:"; readelf -d "$f" | grep NEEDED
+              echo "newest glibc symbol:"; objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1
+            done ;;
+          macos)
+            for f in "$d"/corfs-cli-*/corfs "$d"/corfs-c-*/lib/libcorfs_c.dylib; do
+              lipo -info "$f"; otool -L "$f"; codesign -dv "$f" 2>&1 | grep -i signature
+              otool -l "$f" | grep -A3 LC_BUILD_VERSION | grep minos
+            done ;;
+          esac
+      # The C++ README's example, compiled against the packed headers and shared
+      # library and run on an archive packed by the packed CLI. Linux and macOS only:
+      # the Windows DLL is loaded by the .NET smoke test.
+      - if: matrix.os != 'windows'
+        name: Smoke test (CLI, C++)
+        run: |
+          d=$(mktemp -d)
+          for f in dist/*.tar.gz; do tar -C "$d" -xzf "$f"; done
+          cli=$(echo "$d"/corfs-cli-*/corfs) c=$(echo "$d"/corfs-c-*)
+          mkdir -p "$d/in/data" && printf 'hello\n' > "$d/in/data/readme.txt"
+          "$cli" pack "$d/in" "$d/a.corfs"
+          case "${{ matrix.os }}" in
+          linux) rpath='-Wl,-rpath,$ORIGIN' ;;
+          macos) rpath='-Wl,-rpath,@loader_path' ;;
+          esac
+          c++ -std=c++17 -I "$c/include" .github/release/smoke.cpp -o "$c/lib/smoke" -L "$c/lib" -lcorfs_c "$rpath"
+          "$c/lib/smoke" "$d/a.corfs" | tee "$d/out"
+          grep -qx hello "$d/out" && grep -qx "F readme.txt 6" "$d/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corfs-cli-${{ matrix.os }}
+          path: dist/corfs-cli-*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corfs-c-${{ matrix.os }}
+          path: dist/corfs-c-*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.os }}
+          path: rt
+          if-no-files-found: error
+
+  # One package with the native library of every platform under runtimes/<RID>/native/,
+  # as bindings/dotnet/README.md describes.
+  dotnet:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: rt
+          merge-multiple: true
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet pack bindings/dotnet/src/Corfs/Corfs.csproj -c Release -o dist -p:CorfsRuntimesDir="$PWD/rt"
+      - name: Inspect
+        run: |
+          unzip -l dist/*.nupkg
+          for f in linux-x64/native/libcorfs_c.so osx-arm64/native/libcorfs_c.dylib \
+                   osx-x64/native/libcorfs_c.dylib win-x64/native/corfs_c.dll; do
+            unzip -l dist/*.nupkg | grep -q "runtimes/$f" || { echo "missing runtimes/$f"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corfs-dotnet
+          path: dist/*.nupkg
+          if-no-files-found: error
+
+  python:
+    needs: versions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build
+      - run: python -m build bindings/python --outdir dist
+      - name: Inspect
+        run: |
+          v=${{ needs.versions.outputs.version }}
+          ls dist
+          test -f "dist/corfs-$v-py3-none-any.whl" && test -f "dist/corfs-$v.tar.gz"
+          test "$(ls dist | wc -l)" -eq 2
+          unzip -l "dist/corfs-$v-py3-none-any.whl"
+          tar -tzf "dist/corfs-$v.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corfs-python
+          path: dist/*
+          if-no-files-found: error
+
+  # The packed CLI, the wheel and the nupkg, used the way a user would, on each system.
+  smoke:
+    needs: [versions, native, dotnet, python]
+    name: smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-22.04
+          - os: macos
+            runner: macos-15
+          - os: windows
+            runner: windows-2022
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "corfs-{cli-${{ matrix.os }},dotnet,python}"
+          path: pkg
+          merge-multiple: true
+      - name: CLI
+        run: |
+          # Forward slashes: a Windows path's backslashes would be glob escapes below.
+          w=${RUNNER_TEMP//\\//}/smoke && mkdir -p "$w/x" "$w/in/data" "$w/in/empty"
+          case "${{ matrix.os }}" in
+          windows) powershell.exe -NoProfile -Command "Expand-Archive -Path (Get-Item pkg\corfs-cli-*.zip) -DestinationPath '$(cygpath -w "$w/x")'" ;;
+          *) tar -C "$w/x" -xzf pkg/corfs-cli-*.tar.gz ;;
+          esac
+          corfs=$(echo "$w"/x/corfs-cli-*/corfs*)
+          "$corfs" --version | tee /dev/stderr | grep -q "${{ needs.versions.outputs.version }}"
+          printf 'hello\n' > "$w/in/data/readme.txt"
+          "$corfs" pack "$w/in" "$w/a.corfs"
+          "$corfs" list "$w/a.corfs"
+          "$corfs" verify "$w/a.corfs"
+          test "$("$corfs" cat "$w/a.corfs" data/readme.txt)" = hello
+          echo "ARCHIVE=$w/a.corfs" >> "$GITHUB_ENV"
+      # The oldest Python the package supports, in a fresh venv with nothing else.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Python wheel
+        run: |
+          t=${RUNNER_TEMP//\\//}
+          python -m venv "$t/venv"
+          case "${{ matrix.os }}" in windows) py=$t/venv/Scripts/python ;; *) py=$t/venv/bin/python ;; esac
+          "$py" -m pip install pkg/corfs-*-py3-none-any.whl
+          cd "$t"
+          "$py" -I -c 'import sys, corfs
+          with corfs.Archive.open_mapped(sys.argv[1]) as a:
+              assert a.get("data/readme.txt") == b"hello\n", a.get("data/readme.txt")
+          print("corfs", corfs.__version__, "ok")' "$ARCHIVE"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: .NET package
+        run: |
+          dotnet run --project .github/release/dotnet-smoke -c Release \
+            -p:CorfsVersion=${{ needs.versions.outputs.version }} -p:RestoreSources="$(cd pkg && pwd -W 2>/dev/null || pwd)" \
+            -- "$ARCHIVE" | tee "$RUNNER_TEMP/dotnet.out"
+          grep -qx hello "$RUNNER_TEMP/dotnet.out"
+
+  # Tauri (apps/viewer): one unsigned package per system, the simplest that a user can
+  # download and start. macOS: the .app (ad-hoc signed by the bundler, see
+  # tauri.conf.json) zipped with ditto. Windows: the NSIS installer, which also installs
+  # WebView2 where missing. Linux: a .deb, whose dependencies apt resolves.
+  viewer:
+    needs: versions
+    name: viewer (${{ matrix.os }})
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-22.04
+            bundles: deb
+          - os: macos
+            runner: macos-15
+            bundles: app
+            target: universal-apple-darwin
+          - os: windows
+            runner: windows-2022
+            bundles: nsis
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: apps/viewer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos' && 'aarch64-apple-darwin, x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/viewer/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/viewer/package-lock.json
+      # Tauri's documented prerequisites for Linux (v2).
+      - if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci
+      # The fast checks of the frontend; the Rust tests would compile the app a second
+      # time (test profile) and are left to the local runs listed in the README.
+      - run: npm test
+      - run: npm run check
+      # The Tauri CLI that `cargo tauri` runs, from npm as a prebuilt binary rather than
+      # compiled with `cargo install`.
+      - run: npx --yes @tauri-apps/cli@2.12.0 build --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+      - name: Package
+        run: |
+          v=${{ needs.versions.outputs.version }}
+          mkdir -p out
+          case "${{ matrix.os }}" in
+          macos)
+            app="src-tauri/target/universal-apple-darwin/release/bundle/macos/CORFS Viewer.app"
+            lipo -info "$app/Contents/MacOS/corfs-viewer"
+            codesign -dv "$app" 2>&1
+            codesign --verify --deep --strict "$app"
+            # ditto keeps the bundle's signature and attributes, which plain zip may not.
+            ditto -c -k --keepParent "$app" "out/corfs-viewer-$v-macos-universal.zip" ;;
+          windows)
+            cp src-tauri/target/release/bundle/nsis/*-setup.exe "out/corfs-viewer-$v-windows-x86_64-setup.exe" ;;
+          linux)
+            cp src-tauri/target/release/bundle/deb/*.deb "out/corfs-viewer-$v-linux-x86_64.deb"
+            dpkg-deb --info out/*.deb
+            dpkg-deb --contents out/*.deb
+            # The declared dependencies resolve on the oldest supported Ubuntu.
+            sudo apt-get install -y ./out/*.deb ;;
+          esac
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corfs-viewer-${{ matrix.os }}
+          path: apps/viewer/out/corfs-viewer-*
+          if-no-files-found: error
+
+  # Gathers the files to attach, checks that exactly the expected ones are there, adds
+  # SHA256SUMS and shows the Release command. Runs on every trigger, so that a push to
+  # dev checks the collection that a tag would attach.
+  collect:
+    needs: [versions, gdal, native, dotnet, python, smoke, viewer]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: corfs-*
+          path: dist
+          merge-multiple: true
+      - name: Check and checksum
+        run: |
+          v=${{ needs.versions.outputs.version }}
+          expected=$(
+            for p in cli c gdal; do
+              echo "corfs-$p-$v-linux-x86_64.tar.gz"
+              echo "corfs-$p-$v-macos-universal.tar.gz"
+              echo "corfs-$p-$v-windows-x86_64.zip"
+            done
+            echo "Corfs.$v.nupkg"
+            echo "corfs-$v-py3-none-any.whl"
+            echo "corfs-$v.tar.gz"
+            echo "corfs-viewer-$v-linux-x86_64.deb"
+            echo "corfs-viewer-$v-macos-universal.zip"
+            echo "corfs-viewer-$v-windows-x86_64-setup.exe"
+          )
+          diff <(echo "$expected" | sort) <(ls dist | sort)
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Release command (not run here)
+        run: |
+          echo "On tag v${{ needs.versions.outputs.version }}, the release job runs:"
+          echo gh release create "v${{ needs.versions.outputs.version }}" --draft --verify-tag \
+            --title "CORFS ${{ needs.versions.outputs.version }}" \
+            --notes-file "docs/release-notes/v${{ needs.versions.outputs.version }}.md" dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [versions, collect]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      # A draft: nothing is public until the maintainer publishes it on GitHub.
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "CORFS ${{ needs.versions.outputs.version }}" \
+            --notes-file "docs/release-notes/$GITHUB_REF_NAME.md" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

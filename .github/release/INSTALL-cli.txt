@@ -1,0 +1,26 @@
+corfs: command-line tool for CORFS archives (Cloud Optimized Read-Only File Store)
+
+The archive format is a draft: archives written by this version may not be readable
+by a later one.
+
+1. Put corfs (corfs.exe on Windows) in a directory on your PATH.
+
+2. Check it:
+     corfs --version
+
+3. Use it:
+     corfs pack ./data dataset.corfs
+     corfs list dataset.corfs
+     corfs verify dataset.corfs
+     corfs extract dataset.corfs ./restored
+   All commands and options: corfs --help, and docs/cli.md in the source repository.
+
+Unsigned binary:
+  macOS:   a downloaded file carries a quarantine attribute, and running it may be
+           refused. Remove the attribute:
+             xattr -d com.apple.quarantine corfs
+  Windows: "Unblock" in the file's properties, or in PowerShell:
+             Unblock-File corfs.exe
+
+Source and documentation: https://github.com/jumboly/corfs
+THIRD-PARTY.txt lists the Rust crates compiled into the program, with their licenses.
