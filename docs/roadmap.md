@@ -4,7 +4,7 @@
 順位は「小さく確実で後続の前提になるもの」→「利用範囲を広げるもの」→「検証環境や設計判断の制約が大きいもの」の順に付けた。
 各項目は、前の項目が動く状態で完了してから着手する。規模は S（数時間）/ M（1〜2 日）/ L（それ以上）の見積もりで、実測ではない。
 
-## 現在の状態と保留事項（2026-12-13 時点）
+## 現在の状態と保留事項（2026-12-14 時点）
 
 新しいセッションはここから読む。完了した項目の詳細は各節と `git log` にある。
 
@@ -26,7 +26,7 @@
   `Archive.open_mapped` / `open_unmapped` / `open_url` / `open_remote` と `open_collection_*`、fsspec の `corfs://`（エントリーポイントで登録）。
   CI（`python.yml`）は Linux・macOS・Windows × Python 3.10・3.14 で、任意の依存なし／`fsspec`・`crc32c` ありの両方。詳細は 8 節。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
-  CI は無い（ローカルでのテストと実アプリの自己診断のみ）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
+  テストの CI は無い（ローカルでのテストと実アプリの自己診断のみ。リリースのワークフローがビルドと `npm test`・`npm run check` を行う）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
   （データセット A での SQLite・PMTiles・ZIP・通常ファイルとの比較: 容量、構築、オープン、読み出し、一覧、マルチスレッド）。
   Phase 2（大規模インデックス、キャッシュミス時の検索、部分読み出し、重複排除）と Phase 3（リモートの計数、地理的な局所性）は未着手。
@@ -38,6 +38,12 @@
   パスを保って複数のアーカイブを結合する `corfs merge`（`corfs::merge`）。走査は基盤の `PackSource` / `pack_source` に一般化し、`pack_dir` はその上の実装（出力は不変）。
   第 2 段階（PMTiles・MBTiles）も実装した（2026-12-13）。`--expand pmtiles,mbtiles`（`--tile-compression keep|decompress`）で
   `header.json`・`metadata.json`・`{z}/{x}/{y}.{拡張子}`（XYZ）に展開する。残りは tar（第 3 段階）。
+- リリースの仕組み（2026-12-14）: `.github/workflows/release.yml`。タグ `v<版>` 1 本で全部品の配布物（CLI、C / C++、GDAL プラグイン、.NET、Python、ビューアー）を作り、
+  下書きの GitHub Release に添付する。`dev` ではリリースの手前（配布物・`SHA256SUMS`・Release のコマンドの表示）まで動く。手順は `docs/release.md`。
+  タグからの起動と Release の作成は、まだ一度も実行していない。
+- フォーマットのレビュー（issue #1）: 2〜9・11〜14 は `dev` で対応した（2026-12-14。仕様の文、Python の ETag 固定、CRC の検査の表、CLI の順序、マニフェストの基準と 200 応答、
+  展開先の制限の文書、先読みの再利用、一覧の末尾、ルートテーブルの警告）。10 は制限として文書に書いただけ（NUL 区切りなどの出力は無い）。
+  残りは 1（旧ドラフトと正式版の識別）と、評価の 15・16。pack の事前の数え上げ（issue #3）は 1 回の走査にした（2026-12-14）。
 - リポジトリ: https://github.com/jumboly/corfs （公開）。作業ブランチは `dev`。`main` は初期コミットのままで、`dev` の内容は未反映。
 
 **利用者の判断・作業を待っているもの**（こちらからは進めない）
@@ -46,7 +52,7 @@
 - Docker を起動しての Linux 検証（musl + mimalloc の計測を含む）— 保留。
 - 実際の S3 / Azure / GCS での検証 — 保留。
 - 実際の GIS データでの検証 — データの用意待ち。ここまでの検証はすべて合成データ。
-- `main` への反映、リリース・タグ・Releases への添付 — 指示があってから。
+- `main` への反映（PR #2）とタグ `v0.1.0` の push、下書きの Release の公開 — 指示があってから（手順は `docs/release.md`）。
 - Tile Collection（`docs/tile-collection.md`）— 構想段階。タイルも順位 10 の CORFS コレクションで扱う方針に決まった（2026-12-13）。実行環境・タイルの大きさ・浅いズームの作り方・対象範囲は実装時に相談する。
 - マウント（順位 11）の検証環境と Windows の要否、rclone バックエンド案との比較（`docs/mount-plan.md`）。
 

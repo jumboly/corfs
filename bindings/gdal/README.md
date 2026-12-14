@@ -72,6 +72,11 @@ Python の wheel の GDAL（`gdal-<ハッシュ>.dll`）、QGIS からの利用�
 
 ## ビルドと導入
 
+### 配布物から入れる
+
+リリースの配布物（[Releases](https://github.com/jumboly/corfs/releases) の `corfs-gdal-<版>-<os>-<arch>.tar.gz` / `.zip`。Linux x86_64・macOS universal・Windows x86_64）を展開し、
+中の `INSTALL.txt` に従う（下の「置き場所と `GDAL_DRIVER_PATH`」と同じ内容）。配布物はこの節の `package.sh` で CI が作ったもの。
+
 ### 配布物を作る
 
 ```shell
@@ -81,7 +86,7 @@ cd bindings/gdal
 ```
 
 中身は `gdal_corfs.<so|dylib|dll>`（GDAL が探す名前に変えたもの）、`INSTALL.txt`、`THIRD-PARTY.txt`（静的に組み込まれた crate とライセンス）。
-Windows では Git Bash から実行し、`.zip` を作る。リポジトリに `LICENSE*` ファイルがまだ無いため、ライセンス文は同梱されない（警告を出す）。
+Windows では Git Bash から実行し、`.zip` を作る。リポジトリのライセンス文（`LICENSE-MIT`・`LICENSE-APACHE`）も入れる。
 
 - macOS: 依存は `/usr/lib/libSystem.B.dylib` と `/usr/lib/libiconv.2.dylib`（Rust の標準ライブラリが使う）だけで、libgdal を参照しない（`otool -L`）。
   `MACOSX_DEPLOYMENT_TARGET=11.0` を明示（Apple silicon の最初の macOS）。最低 macOS 11。
@@ -284,8 +289,7 @@ GDAL 3.9 未満では、失敗した stat の結果を GDAL が理由なしで�
 - OSGeo4W / QGIS の GDAL、Python の wheel の GDAL との組み合わせ（Linux・Windows・macOS x86_64 は CI で実行済み。上の対応表）。
   GDAL 3.0〜3.3 と 3.5〜3.12 のうち 3.12.3 以外は動かしていない（CI は 3.4.1 と 3.13.3）。
 - QGIS、Python（osgeo / rasterio / fiona / pyogrio）からの利用。
-- 配布物の公開（GitHub Releases。利用者の指示で行う）。その前に、リポジトリにライセンス文（`LICENSE-*`）を置き、配布物に含める必要がある
-  （組み込まれる crate はすべて Apache-2.0 を選べるので、Apache-2.0 の全文で足りる見込み）。macOS の署名・公証は保留（隔離属性を外す手順で回避）。
+- 署名・公証（macOS）と署名（Windows）。保留（隔離属性・ブロックを外す手順で回避。`INSTALL.txt`）。
 
 ## テスト
 
@@ -313,7 +317,7 @@ GDAL 3.11 より前（`gdal` コマンドが無い）では、`gdal vsi list` / 
 `bindings/gdal/**`・`crates/**`・ワークフロー自身の変更と手動実行で動く。lint（fmt・clippy。GDAL 不要）、Linux（Ubuntu 22.04 の apt の GDAL 3.4 と、
 conda-forge の最新。前者で配布物を作り、moto を入れて S3 のテストも必須にする）、macOS（arm64 + Homebrew で universal の配布物、Intel + conda-forge）、
 Windows（conda-forge）。各ジョブで `cargo test --no-fail-fast` を、apt の Linux・Homebrew の macOS・Windows で `package.sh` を実行し、
-配布物をワークフローの成果物として上げる。公開の手順は書いていない（コメントの下書きのみ）。全ジョブが通った最初の実行は
+配布物をワークフローの成果物として上げる。リリースのワークフロー（`.github/workflows/release.yml`、手順は `docs/release.md`）がこのワークフローを呼び出し、同じ配布物を添付する。全ジョブが通った最初の実行は
 [run 48960632823](https://github.com/jumboly/corfs/actions/runs/48960632823)。
 
 ここでは Windows 向けに `CARGO_FEATURE_PURE=1 cargo clippy --target x86_64-pc-windows-msvc --all-targets` まで通している

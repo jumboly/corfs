@@ -42,7 +42,32 @@ cargo tauri build               # リリース
 
 成果物は数 GB になる（`src-tauri/target/`）。不要になったら `cargo clean --manifest-path src-tauri/Cargo.toml` と `rm -rf node_modules`。
 
-未署名のビルドを配布・起動する際の注意（Gatekeeper / SmartScreen）は `docs/viewer-plan.md` 3 節「段階 4」を参照。
+リリースの配布物は CI（`.github/workflows/release.yml`）が同じ `tauri build` で作る: macOS は universal（arm64 + x86_64）の `.app` を zip にしたもの、
+Windows は NSIS のインストーラー、Linux は `.deb`（Ubuntu 22.04 でビルド）。どれも証明書で署名していない（下記）。
+
+<a id="unsigned-builds"></a>
+
+## 配布物を入れて起動する（未署名）
+
+[Releases](https://github.com/jumboly/corfs/releases) の `corfs-viewer-<版>-<os>-<arch>…` を使う。証明書による署名・公証はしていないので、OS が初回の起動を止める。
+次はそれぞれの OS の公式の案内にある一般的な手順。
+
+- **macOS**（`corfs-viewer-<版>-macos-universal.zip`）: 展開した `CORFS Viewer.app` を「アプリケーション」フォルダーに移して開く。
+  開けないと表示されたら、「システム設定」→「プライバシーとセキュリティ」の「セキュリティ」にある「開く」を押し、確認の「このまま開く」を選んで、
+  ログインパスワードを入れて「OK」。以後は普通に開ける（Apple の案内:「[開発元が不明なMacアプリを開く](https://support.apple.com/ja-jp/guide/mac-help/mh40616/mac)」）。
+  アプリは証明書なしの ad-hoc 署名だけを持つ（`tauri.conf.json` の `bundle.macOS.signingIdentity` が `"-"`）。Apple silicon は署名の無いコードを実行しないため。
+- **Windows**（`corfs-viewer-<版>-windows-x86_64-setup.exe`）: インストーラーを実行すると Microsoft Defender SmartScreen が「Windows によって PC が保護されました」と表示する。
+  「詳細情報」を押し、「実行」を選ぶ。インストーラーは、WebView2 ランタイムが無ければそれも入れる。
+- **Linux**（`corfs-viewer-<版>-linux-x86_64.deb`。Debian・Ubuntu 系）: `sudo apt install ./corfs-viewer-<版>-linux-x86_64.deb`。依存（WebKitGTK など）は apt が入れる。
+  起動は `corfs-viewer`（またはデスクトップのアプリケーション一覧の「CORFS Viewer」）。
+
+確認状況（2026-12-14、CI の配布物）:
+
+- macOS: universal の `.app` を開発機（macOS arm64）で展開し、`codesign --verify --deep --strict` が通る（ad-hoc 署名）。`spctl --assess` は `rejected`（証明書が無いので想定どおり）。
+  隔離属性を外した状態で実アプリの自己診断を起動できた（WebView・`corfs:` スキーム・作成・検証・取り出し・検索・URL の項目は通過）。
+  上の「このまま開く」の手順そのもの（ダウンロードしたものを Finder から開く）は未確認。Intel の Mac での起動は未確認。
+- Windows: インストーラーは CI で作成したのみ。インストール・起動・SmartScreen の表示は未確認。
+- Linux: `.deb` が Ubuntu 22.04 に `apt-get install` で入る（依存が解決できる）ことを CI で確認。起動は未確認。
 
 ## テスト
 

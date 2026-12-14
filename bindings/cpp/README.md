@@ -15,6 +15,7 @@ C ABI（[`../c/include/corfs.h`](../c/include/corfs.h)、ライブラリ `libcor
 
 インクルードパスに `bindings/cpp/include` と `bindings/c/include` を足し、C と同じく `libcorfs_c`（Windows では `corfs_c.dll` とインポートライブラリ
 `corfs_c.dll.lib`）をリンクする。ライブラリのビルドと成果物は [`../c/README.md`](../c/README.md) を参照。
+リリースの配布物 `corfs-c-<版>-<os>-<arch>` には `corfs.hpp` も入っている（`include/` に `corfs.h` と並ぶので、`-I include` 1 つでよい）。
 
 ```shell
 c++ -std=c++17 -I bindings/cpp/include -I bindings/c/include app.cpp -L target/release -lcorfs_c

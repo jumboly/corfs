@@ -122,9 +122,12 @@ NFS・SMB・EFS などの上のアーカイブは `CorfsArchive.OpenUnmapped(pat
 
 P/Invoke は `corfs_c` を読み込む（Windows: `corfs_c.dll`、Linux: `libcorfs_c.so`、macOS: `libcorfs_c.dylib`）。アプリの出力ディレクトリに置けばよい。
 
-- NuGet パッケージでは `runtimes/<RID>/native/` に同梱する（.NET (Core) はこれを自動で見つける）。今は `dotnet pack` が、この機械で cargo が
-  作ったライブラリ 1 つだけを SDK の RID（例: `osx-arm64`）の下に入れる。複数の OS を 1 つのパッケージに集めるのは CI で各 OS の成果物を集める段階で行う（未実装）。
-  nuget.org への公開はしていない。
+- NuGet パッケージでは `runtimes/<RID>/native/` に同梱する（.NET (Core) はこれを自動で見つける）。リリースの配布物 `Corfs.<版>.nupkg`
+  （[Releases](https://github.com/jumboly/corfs/releases)）は `linux-x64`・`osx-arm64`・`osx-x64`・`win-x64` の 4 つを持つ（CI の `.github/workflows/release.yml` が
+  各 OS でビルドしたものを集め、`-p:CorfsRuntimesDir=<dir>` で渡す。`<dir>/<RID>/native/<ファイル>` の形をそのまま入れる）。
+  手元の `dotnet pack` は、この機械で cargo が作ったライブラリ 1 つだけを SDK の RID（例: `osx-arm64`）の下に入れる。
+  nuget.org への公開はしていない。配布物はダウンロードしたディレクトリをパッケージのソースにして入れる:
+  `dotnet add package Corfs --version 0.1.0 --source <nupkg を置いたディレクトリ>`（または `nuget.config` にそのディレクトリを足す）。
 - **.NET Framework**: ネイティブライブラリのビット数とプロセスのビット数を合わせる。cargo の既定（x86_64-pc-windows-msvc）は 64 bit なので、
   アプリは `PlatformTarget` を `x64` にするか、AnyCPU なら「32 ビットを優先」（`Prefer32Bit`）を外す。32 bit のプロセスでは `BadImageFormatException` になる。
   SDK 形式の .NET Framework の実行プロジェクトは RID を推定して `runtimes/win-x64/native/` をコピーするはずだが、`packages.config` 形式のプロジェクトは
@@ -155,9 +158,10 @@ dotnet pack src/Corfs/Corfs.csproj -o out    # target/debug のライブラリ�
 
 - 確認済み（CI の `.github/workflows/dotnet.yml`）: Linux x86_64・macOS arm64・Windows x86_64 で、ビルド（警告 0）、`Corfs.Tests` の `net8.0`（.NET 8 ランタイム）と
   `net10.0`、`Corfs.Tests.NetStandard`、`dotnet pack`。Windows では `net48`（.NET Framework の x64 プロセスで `netstandard2.0` ビルド）も。
-- 未確認: NuGet パッケージ経由でのネイティブライブラリの解決（SDK 形式・`packages.config` 形式の .NET Framework プロジェクトを含む。テストは出力ディレクトリへ
-  直接コピーしている）、32 bit プロセス、arm64 の Linux / Windows、実際の HTTPS（リモートはテスト内の HTTP サーバーのみ）。
+- 確認済み（CI の `.github/workflows/release.yml` の smoke）: リリースの nupkg をローカルのソースから参照した `net8.0` のコンソールアプリが、Linux x86_64・macOS arm64・
+  Windows x86_64 でネイティブライブラリを見つけて読める（`dotnet run`）。
+- 未確認: NuGet パッケージ経由でのネイティブライブラリの解決のうち、SDK 形式・`packages.config` 形式の .NET Framework プロジェクト、`osx-x64`（Intel の Mac）、32 bit プロセス、arm64 の Linux / Windows、実際の HTTPS（リモートはテスト内の HTTP サーバーのみ）。
 
 ## 入れていないもの
 
-作成・検証・取り出し、非同期の専用 API、リモートの設定（バッファの大きさ、キャッシュ）、パッケージの公開、複数 RID を集めたパッケージ。
+作成・検証・取り出し、非同期の専用 API、リモートの設定（バッファの大きさ、キャッシュ）、パッケージ登録所（nuget.org）への公開。

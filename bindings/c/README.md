@@ -10,6 +10,13 @@ CORFS アーカイブを C（および C ABI を呼べる言語）から読む�
 - CI（`cargo test --workspace`、C / C++ プログラムのコンパイルと実行を含む）で Linux x86_64（GCC）・macOS arm64（Apple clang）・
   Windows x86_64（MSVC）を確認。開発機（macOS arm64）では Homebrew GCC 15 でも確認。リモートはテスト内の HTTP サーバーでのみ確認（実際の HTTPS は未確認）。
 
+## 配布物から入れる
+
+リリースの配布物 `corfs-c-<版>-<os>-<arch>.tar.gz` / `.zip`（[Releases](https://github.com/jumboly/corfs/releases)。Linux x86_64・macOS universal・Windows x86_64）は、
+`include/`（`corfs.h` と C++ のラッパー `corfs.hpp`）と `lib/`（下の表の共有ライブラリ・静的ライブラリ。URL 対応ありのビルド）を持つ。
+`-I include -L lib -lcorfs_c` でビルドし、共有ライブラリをプログラムの隣など、ローダーが探す場所に置く（中の `INSTALL.txt`）。
+Linux 版は Ubuntu 22.04 でビルドしたので glibc 2.35 以上、macOS 版は macOS 11 以上。Windows 版は Rust の既定どおり Visual C++ のランタイム（`VCRUNTIME140.dll`）を使う。
+
 ## ビルドと成果物
 
 ```shell
