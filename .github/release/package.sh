@@ -90,8 +90,9 @@ mkdir -p dist
 for d in "$cli" "$c"; do
     if [ "$os" = windows ]; then
         rm -f "dist/$d.zip"
-        (cd "$stage" && powershell.exe -NoProfile -NonInteractive -Command \
-            "Compress-Archive -Path '$d' -DestinationPath '$d.zip'")
+        # Windows' own tar (bsdtar), not Compress-Archive: Windows PowerShell 5.1 writes
+        # the entry names with "\", which unzip on Linux and macOS keeps as part of the name.
+        (cd "$stage" && "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -a -c -f "$d.zip" "$d")
         mv "$stage/$d.zip" dist/
         echo "dist/$d.zip"
     else

@@ -10,7 +10,7 @@
 # Usage: ./package.sh [rust-target ...]
 #   no target: the host. Several macOS targets (aarch64-apple-darwin
 #   x86_64-apple-darwin) are merged into one universal dylib.
-# Plain POSIX sh plus cargo, tar (zip via PowerShell on Windows), and lipo/codesign
+# Plain POSIX sh plus cargo, tar (Windows' own tar.exe for the zip), and lipo/codesign
 # for a universal macOS build, so that CI and a user can run the same steps.
 set -eu
 
@@ -76,8 +76,9 @@ mkdir -p dist
 out="$here/dist"
 if [ "$os" = windows ]; then
     rm -f "$out/$name.zip"
-    (cd "$stage" && powershell.exe -NoProfile -NonInteractive -Command \
-        "Compress-Archive -Path '$name' -DestinationPath '$name.zip'")
+    # Windows' own tar (bsdtar), not Compress-Archive: Windows PowerShell 5.1 writes
+    # the entry names with "\", which unzip on Linux and macOS keeps as part of the name.
+    (cd "$stage" && "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -a -c -f "$name.zip" "$name")
     mv "$stage/$name.zip" "$out/"
     echo "$out/$name.zip"
 else
