@@ -230,14 +230,14 @@ def double_owned(m: Manifest, archives: dict[str, Any]) -> list[tuple[str, str, 
         while stack:
             d = stack.pop()
             for e in archive.read_dir(d):
-                p = f"{d}/{e.name}" if d else e.name
+                entry_path = f"{d}/{e.name}" if d else e.name
                 if e.kind == Kind.DIR:
-                    stack.append(p)
-                    if key(p.encode("utf-8")) in dirs:
+                    stack.append(entry_path)
+                    if key(entry_path.encode("utf-8")) in dirs:
                         continue
-                o = owner(p.encode("utf-8"))
+                o = owner(entry_path.encode("utf-8"))
                 if o is not None and o[1] != ref:
-                    out.append((ref, p, o[0].decode("utf-8")))
+                    out.append((ref, entry_path, o[0].decode("utf-8")))
     return out
 
 
