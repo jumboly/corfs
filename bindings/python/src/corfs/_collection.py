@@ -191,6 +191,56 @@ def _check_rows(rows: list[Row], ci: bool) -> None:
             )
 
 
+def double_owned(m: Manifest, archives: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """The double-owned entries of a collection (section 6), as ``(archive, path,
+    owning row path)``: the entries of each archive in ``archives`` — which maps
+    each distinct reference to the archive opened from it, already checked against
+    its row (section 5) — whose owner is a row of another archive. A directory
+    entry at a path the rows make is not double ownership (it states the same
+    directory, and an archive holding complete paths reaches its own subtree
+    through such entries), and neither is an entry no row covers; those are simply
+    never read.
+
+    Every entry is looked at, so this belongs to checking a collection, not to
+    reading one: the reader assumes there are none and never scans for them."""
+    key = F.fold if m.case_insensitive else (lambda b: b)
+    row_of: dict[bytes, tuple[bytes, str]] = {}
+    dirs: set[bytes] = {b""}
+    for row in m.rows:
+        p = row.path.encode("utf-8")
+        row_of[key(p)] = (p, row.archive)
+        parts = p.split(b"/") if p else []
+        for k in range(1, len(parts) + 1):
+            dirs.add(key(b"/".join(parts[:k])))
+
+    def owner(p: bytes) -> tuple[bytes, str] | None:
+        k = key(p)
+        while True:
+            r = row_of.get(k)
+            if r is not None:
+                return r
+            if not k:
+                return None
+            i = k.rfind(b"/")
+            k = k[:i] if i >= 0 else b""
+
+    out: list[tuple[str, str, str]] = []
+    for ref, archive in archives.items():
+        stack = [""]
+        while stack:
+            d = stack.pop()
+            for e in archive.read_dir(d):
+                p = f"{d}/{e.name}" if d else e.name
+                if e.kind == Kind.DIR:
+                    stack.append(p)
+                    if key(p.encode("utf-8")) in dirs:
+                        continue
+                o = owner(p.encode("utf-8"))
+                if o is not None and o[1] != ref:
+                    out.append((ref, p, o[0].decode("utf-8")))
+    return out
+
+
 def read_manifest_file(path: str | os.PathLike[str]) -> bytes:
     p = os.fspath(path)
     try:

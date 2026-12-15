@@ -133,7 +133,7 @@ MBTiles の読み出しは `corfs-cli` の cargo feature `mbtiles`（既定で�
 ```shell
 corfs collection create world.corfs.json =base-v1.corfs map/kinki/osaka=regions/osaka-v2.corfs
 corfs collection create world.corfs.json --rows-from rows.tsv   # 行が多いとき: 1 行に「パス<TAB>アーカイブ」（- で標準入力）
-corfs collection check world.corfs.json            # 全アーカイブが揃い、行と合う（大きさ・ルートの CRC・大小文字）か
+corfs collection check world.corfs.json            # 全アーカイブが揃い、行と合い（大きさ・ルートの CRC・大小文字）、二重所有（他の行の担当を隠す項目）がないか
 corfs collection check --full world.corfs.json     # 加えて各アーカイブを verify（ローカルのマニフェストのみ）
 corfs info world.corfs.json                        # 行数と各行（パス -> アーカイブ）
 corfs list world.corfs.json map/kinki              # 一覧はディレクトリを指定する（全件の一覧・verify・extract・diff・merge はアーカイブごとに）
