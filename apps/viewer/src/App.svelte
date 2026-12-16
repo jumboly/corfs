@@ -257,7 +257,8 @@
   async function jump(typed: string): Promise<JumpResult> {
     if (!archive) return 'error';
     try {
-      // `info.path` is the stored spelling, whatever case was typed.
+      // `info.path` is the stored path (folded in a case-insensitive archive), whatever
+      // case was typed.
       const info = await api.stat(archive.id, normalizeInput(typed));
       if (info.kind === 'dir') navigate(info.path);
       else {

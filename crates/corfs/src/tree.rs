@@ -6,11 +6,9 @@
 //! direct names, so memory is bounded by the listings of those directories — the same
 //! order as one `read_dir` per level, never the whole archive.
 
-use corfs_core::{NAME_END, key_name, name_spelling};
 use std::cmp::Ordering;
 
-/// Key names (what follows the kind byte, see `corfs_core::key_name`) packed into one
-/// buffer: a directory can hold millions of files.
+/// Names packed into one buffer: a directory can hold millions of files.
 #[derive(Default)]
 pub(crate) struct Names {
     buf: Vec<u8>,
@@ -28,29 +26,29 @@ impl Names {
         &self.buf[start..self.ends[i]]
     }
 
-    /// The name whose searchable part (see [`stem`]) is `q`. Binary search: names are
-    /// pushed in key order (on unsorted, corrupt input the answer may be wrong, but
-    /// never a panic).
-    pub(crate) fn find(&self, q: &[u8]) -> Option<&[u8]> {
+    /// The name equal to `q`, or with `fold` the name that folds to `q` (the writer of
+    /// a case-insensitive archive keeps names as given, for its messages). Binary
+    /// search: names are pushed in key order, which is that of their folded forms (on
+    /// unsorted, corrupt input the answer may be wrong, but never a panic).
+    pub(crate) fn find(&self, q: &[u8], fold: bool) -> Option<&[u8]> {
         let (mut lo, mut hi) = (0, self.ends.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match stem(self.get(mid)).cmp(q) {
+            let name = self.get(mid);
+            let ord = if fold {
+                name.iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(q.iter().copied())
+            } else {
+                name.cmp(q)
+            };
+            match ord {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(self.get(mid)),
+                Ordering::Equal => return Some(name),
             }
         }
         None
-    }
-}
-
-/// The part of a key name that identifies it: up to and including `0xFE` in a
-/// case-insensitive archive, the whole name otherwise. Key names sort by it.
-pub(crate) fn stem(key_name: &[u8]) -> &[u8] {
-    match key_name.iter().position(|&b| b == NAME_END) {
-        Some(i) => &key_name[..=i],
-        None => key_name,
     }
 }
 
@@ -63,7 +61,8 @@ struct Dir {
     /// Length of the tracked paths while this directory is innermost.
     path_len: usize,
     files: Names,
-    /// Key names of child directories that had entries beneath them, in subtree order.
+    /// Names (as searched) of child directories that had entries beneath them, in
+    /// subtree order.
     subdirs: Vec<Box<[u8]>>,
     /// Child directory entries seen (`verify`/`extract` only).
     entries: Names,
@@ -84,15 +83,15 @@ impl Dir {
 pub(crate) struct Closed {
     /// As searched (folded in a case-insensitive archive); `""` for the root.
     pub path: Vec<u8>,
-    /// Key names of the child directories with entries beneath them, in key order:
+    /// Names of the child directories with entries beneath them, in key order:
     /// these must have directory entries, which sort after everything else here.
     pub subdirs: Vec<Box<[u8]>>,
     pub entries: Names,
 }
 
 /// A path that would be both a file and a directory (`spelling` false), or an open
-/// directory spelled differently (`spelling` true): the new one and the existing one,
-/// both as spelled.
+/// directory given in another spelling (`spelling` true, only when folding): the new
+/// one and the existing one, as given (a file's name as recorded).
 pub(crate) struct Conflict {
     pub path: Vec<u8>,
     pub existing: Vec<u8>,
@@ -106,7 +105,8 @@ pub(crate) struct DirTracker {
     spelled: Vec<u8>,
     /// `open[0]` is the root.
     open: Vec<Dir>,
-    /// Name new directories with case-insensitive key names (spec §6.4).
+    /// Paths are folded (spec §6.4): `spelled` may differ from `path`, and recorded
+    /// file names are compared folded.
     case_insensitive: bool,
 }
 
@@ -135,8 +135,8 @@ impl DirTracker {
             keep -= 1;
         }
         let base = self.open[keep - 1].path_len;
-        // A directory has one spelling (spec §6.4): keys hold only folded parents, so a
-        // second spelling of an open directory could not be told apart later.
+        // Two spellings of one folded directory are two directories of the input that
+        // the archive would merge into one (spec §6.4): refused, as a writer must.
         let have = &self.spelled[..base];
         if spelled.get(..base) != Some(have) {
             return Err(Conflict {
@@ -149,11 +149,11 @@ impl DirTracker {
         if dir.len() > base {
             let from = if base == 0 { 0 } else { base + 1 };
             let end = component_end(dir, from);
-            let q = self.query(&dir[from..end]);
-            if let Some(f) = self.open[keep - 1].files.find(&q) {
+            let ci = self.case_insensitive;
+            if let Some(f) = self.open[keep - 1].files.find(&dir[from..end], ci) {
                 return Err(Conflict {
                     path: spelled.get(..end).unwrap_or(spelled).to_vec(),
-                    existing: join(have, name_spelling(f)),
+                    existing: join(have, f),
                     spelling: false,
                 });
             }
@@ -169,11 +169,7 @@ impl DirTracker {
                 self.path.len() + 1
             };
             let end = component_end(dir, from);
-            let name: Box<[u8]> = if self.case_insensitive {
-                key_name(spelled.get(from..end).unwrap_or_default(), true).into()
-            } else {
-                dir[from..end].into()
-            };
+            let name: Box<[u8]> = dir[from..end].into();
             if let Some(parent) = self.open.last_mut() {
                 parent.subdirs.push(name);
             }
@@ -188,40 +184,33 @@ impl DirTracker {
         Ok(opened)
     }
 
-    /// The searchable form of a directory name in this walk.
-    fn query(&self, name: &[u8]) -> Vec<u8> {
-        let mut q = name.to_vec();
-        if self.case_insensitive {
-            q.push(NAME_END);
-        }
-        q
-    }
-
-    /// Records a file (its key name) in the innermost directory.
-    pub fn add_file(&mut self, key_name: &[u8]) {
+    /// Records a file in the innermost directory: its name as given (folding, it is
+    /// compared folded).
+    pub fn add_file(&mut self, name: &[u8]) {
         if let Some(d) = self.open.last_mut() {
-            d.files.push(key_name);
+            d.files.push(name);
         }
     }
 
-    /// Records a directory entry (its key name) in the innermost directory.
-    pub fn add_dir_entry(&mut self, key_name: &[u8]) -> Result<(), Conflict> {
+    /// Records a directory entry (its name as stored) in the innermost directory.
+    pub fn add_dir_entry(&mut self, name: &[u8]) -> Result<(), Conflict> {
+        let ci = self.case_insensitive;
         let Some(d) = self.open.last_mut() else {
             return Ok(());
         };
-        if let Some(f) = d.files.find(stem(key_name)) {
+        if let Some(f) = d.files.find(name, ci) {
             return Err(Conflict {
-                path: join(&self.spelled, name_spelling(key_name)),
-                existing: join(&self.spelled, name_spelling(f)),
+                path: join(&self.spelled, name),
+                existing: join(&self.spelled, f),
                 spelling: false,
             });
         }
-        d.entries.push(key_name);
+        d.entries.push(name);
         Ok(())
     }
 
-    /// Whether the innermost directory has opened a child `name` (had entries beneath
-    /// it). Only for a case-sensitive walk, where key names are plain names.
+    /// Whether the innermost directory has opened a child `name` (as searched; had
+    /// entries beneath it).
     pub fn has_subdir(&self, name: &[u8]) -> bool {
         self.open.last().is_some_and(|d| {
             d.subdirs
@@ -338,29 +327,30 @@ mod tests {
     }
 
     #[test]
-    fn case_insensitive_names_and_conflicts() {
+    fn case_insensitive_conflicts() {
         let mut t = DirTracker::new(true);
         let mut closed = Vec::new();
         t.enter(b"", b"", &mut closed).ok().unwrap();
-        // Key order: "ab" before "a" (0xFE sorts after letters).
-        for n in ["AB", "a", "Readme"] {
-            t.add_file(&key_name(n.as_bytes(), true));
+        // Recorded as given, in the order of their folded forms.
+        for n in ["a", "AB", "Readme"] {
+            t.add_file(n.as_bytes());
         }
         let c = t.enter(b"readme", b"README", &mut closed).err().unwrap();
         assert_eq!(
-            (c.path, c.existing),
-            (b"README".to_vec(), b"Readme".to_vec())
+            (c.path, c.existing, c.spelling),
+            (b"README".to_vec(), b"Readme".to_vec(), false)
         );
-        let c = t.add_dir_entry(&key_name(b"Ab", true)).err().unwrap();
-        assert_eq!((c.path, c.existing), (b"Ab".to_vec(), b"AB".to_vec()));
+        let c = t.add_dir_entry(b"ab").err().unwrap();
+        assert_eq!((c.path, c.existing), (b"ab".to_vec(), b"AB".to_vec()));
         assert_eq!(t.enter(b"map/x", b"Map/X", &mut closed).ok(), Some(2));
         // The same directories spelled differently: rejected, nothing changes.
         let c = t.enter(b"map/x/y", b"map/X/y", &mut closed).err().unwrap();
         assert!(c.spelling && c.path == b"map/X" && c.existing == b"Map/X");
         assert_eq!(t.enter(b"map/x/y", b"Map/X/y", &mut closed).ok(), Some(1));
         t.finish(&mut closed);
+        // Directory entries are named as searched.
         let root = closed.last().unwrap();
-        assert_eq!(&*root.subdirs[0], b"map\xfeMap");
+        assert_eq!(&*root.subdirs[0], b"map");
     }
 
     #[test]
@@ -370,10 +360,18 @@ mod tests {
             n.push(x.as_bytes());
         }
         for x in ["", "a", "ab", "b", "日本"] {
-            assert!(n.find(x.as_bytes()).is_some(), "{x}");
+            assert!(n.find(x.as_bytes(), false).is_some(), "{x}");
         }
         for x in ["0", "aa", "c", "日"] {
-            assert!(n.find(x.as_bytes()).is_none(), "{x}");
+            assert!(n.find(x.as_bytes(), false).is_none(), "{x}");
         }
+        let mut n = Names::default();
+        for x in ["a", "AB", "Ｂ"] {
+            n.push(x.as_bytes());
+        }
+        assert_eq!(n.find(b"ab", true), Some(&b"AB"[..]));
+        assert_eq!(n.find(b"AB", false), Some(&b"AB"[..]));
+        assert!(n.find(b"ab", false).is_none());
+        assert!(n.find("ｂ".as_bytes(), true).is_none());
     }
 }

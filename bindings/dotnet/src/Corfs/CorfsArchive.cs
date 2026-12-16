@@ -211,7 +211,7 @@ namespace Corfs
         /// <summary>The archive's size in bytes; <c>null</c> for a collection.</summary>
         public long? Length { get; }
 
-        /// <summary>Whether paths are looked up ignoring ASCII case (names keep their spelling).</summary>
+        /// <summary>Whether paths are looked up ignoring ASCII case (they are stored in lower case; the original spelling is not kept).</summary>
         public bool IsCaseInsensitive { get; }
 
         /// <summary>
@@ -310,7 +310,7 @@ namespace Corfs
 
         /// <summary>
         /// Lists the immediate children of <paramref name="directory"/>: its files, then its subdirectories, each group
-        /// in the archive's key order (by name bytes; in a case-insensitive archive by name with ASCII letters lowered).
+        /// in the archive's key order (by name bytes; in a case-insensitive archive the names are stored in lower case).
         /// </summary>
         /// <remarks>
         /// The listing is lazy: memory stays bounded for directories of any size, and each enumeration opens its own

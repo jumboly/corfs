@@ -1,6 +1,6 @@
 /*
  * Uses every function of corfs.h against the archive built by tests/header.rs
- * (argv[1]) and a collection over it (argv[2]). Compiled as C99 and as C++17 and run by that test, which compares the
+ * (argv[1]) and a collection over parts of the same tree (argv[2]). Compiled as C99 and as C++17 and run by that test, which compares the
  * output. Valid C and C++ at once, so no designated initialisers or implicit
  * conversions from void *.
  */
@@ -135,12 +135,14 @@ int main(int argc, char **argv) {
     CHECK(corfs_file_open(NULL, S("a.txt"), &none) == CORFS_INVALID_ARGUMENT);
     CHECK(none == NULL);
 
-    /* A collection: the same functions; the second archive answers below its row. */
+    /* A collection: the same functions; each archive answers below its rows, and what no row
+     * covers is not there. */
     CHECK(corfs_collection_open_mapped(argv[2], strlen(argv[2]), &a) == CORFS_OK);
     CHECK(corfs_archive_info(a, &files, &archive_size, &ci) == CORFS_OK);
     CHECK(files == CORFS_UNKNOWN && archive_size == CORFS_UNKNOWN && ci == 0);
     list(a, "", CORFS_LIST_DIRS);
-    CHECK(corfs_stat(a, S("a.txt"), &kind, &size) == CORFS_OK && size == 5);
+    CHECK(corfs_stat(a, S("dir/b.txt"), &kind, &size) == CORFS_OK && size == 3);
+    CHECK(corfs_stat(a, S("a.txt"), &kind, &size) == CORFS_NOT_FOUND);
     CHECK(corfs_stat(a, S("extra/none"), &kind, &size) == CORFS_NOT_FOUND);
     CHECK(corfs_file_open(a, S("extra/x.txt"), &f) == CORFS_OK);
     CHECK(corfs_file_data(f, &data, &data_len) == CORFS_OK);

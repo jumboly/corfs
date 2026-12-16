@@ -1,10 +1,7 @@
-use corfs_core::{
-    Error, Extent, Kind, PrefixScan, Table, TableBuilder, entry_key, find_block, find_in_block,
-    listing_prefix, query_key,
-};
+use corfs_core::{Error, Extent, Kind, PrefixScan, Table, TableBuilder, entry_key, listing_prefix};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 /// An in-memory archive index: root table plus blocks, addressed by root-entry index.
@@ -100,12 +97,9 @@ fn tree_keys(files: &[String], empty_dirs: &[String]) -> (Vec<Vec<u8>>, BTreeSet
     }
     let mut keys: BTreeSet<Vec<u8>> = files
         .iter()
-        .map(|p| entry_key(Kind::File, p.as_bytes(), false))
+        .map(|p| entry_key(Kind::File, p.as_bytes()))
         .collect();
-    keys.extend(
-        dirs.iter()
-            .map(|d| entry_key(Kind::Dir, d.as_bytes(), false)),
-    );
+    keys.extend(dirs.iter().map(|d| entry_key(Kind::Dir, d.as_bytes())));
     (keys.into_iter().collect(), dirs)
 }
 
@@ -132,7 +126,7 @@ fn listing(ix: &Index, dir: &str) -> (Vec<(String, bool)>, usize) {
     let mut out = Vec::new();
     let mut feeds = 0;
     for kind in [Kind::File, Kind::Dir] {
-        let prefix = listing_prefix(kind, dir.as_bytes(), false);
+        let prefix = listing_prefix(kind, dir.as_bytes());
         let (keys, f) = scan(ix, &prefix, None, usize::MAX).unwrap();
         feeds += f;
         for k in keys {
@@ -267,7 +261,7 @@ fn resume_and_stop_match_model() {
     let files: Vec<String> = (0..200).map(|i| format!("d/{:03}", i * 7 % 200)).collect();
     let (keys, _) = tree_keys(&files, &[]);
     let ix = build(&keys, &[3, 1, 5]);
-    let prefix = listing_prefix(Kind::File, b"d", false);
+    let prefix = listing_prefix(Kind::File, b"d");
     for at in [0, 1, 15, 16, 17, 100, 198, 199] {
         // Continue after the `at`-th name: resume at `key + [0]`.
         let mut resume = keys[at].clone();
@@ -302,13 +296,6 @@ fn component() -> impl Strategy<Value = String> {
     .prop_map(String::from)
 }
 
-fn ci_component() -> impl Strategy<Value = String> {
-    prop::sample::select(vec![
-        "a", "A", "ab", "aB", "Ab", "a.b", "A-b", "b", "É", "é", "Ｚ",
-    ])
-    .prop_map(String::from)
-}
-
 fn raw_key() -> impl Strategy<Value = Vec<u8>> {
     vec(
         prop::sample::select(vec![0u8, 0xFF, b'/', b'a', b'b', 0xE3]),
@@ -334,48 +321,6 @@ proptest! {
             .collect();
         check_tree(&files, &empty, &sizes);
         check_tree(&files, &empty, &[1]);
-    }
-
-    #[test]
-    fn case_insensitive_lookups_match_model(
-        raw in btree_set(vec(ci_component(), 1..4).prop_map(|c| c.join("/")), 1..40),
-        sizes in vec(1usize..5, 1..4),
-        flips in vec(any::<bool>(), 8),
-    ) {
-        // One spelling per folded path, and no path below a file (spec §6.3, §6.4).
-        let mut by_fold = BTreeMap::new();
-        for p in raw {
-            by_fold.entry(p.to_ascii_lowercase()).or_insert(p);
-        }
-        let all: Vec<String> = by_fold.keys().cloned().collect();
-        let under = |p: &str, q: &str| p.starts_with(q) && p.as_bytes().get(q.len()) == Some(&b'/');
-        let files: Vec<&String> = by_fold
-            .iter()
-            .filter(|(f, _)| !all.iter().any(|q| under(q, f)))
-            .map(|(_, p)| p)
-            .collect();
-        let mut keys: Vec<Vec<u8>> = files
-            .iter()
-            .map(|p| entry_key(Kind::File, p.as_bytes(), true))
-            .collect();
-        keys.sort();
-        let ix = build(&keys, &sizes);
-        let root = Table::parse(&ix.root).unwrap();
-        for p in &files {
-            // A random case variant of the path.
-            let q: String = p
-                .chars()
-                .zip(flips.iter().cycle())
-                .map(|(c, &up)| if up { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() })
-                .collect();
-            let qk = query_key(Kind::File, q.as_bytes(), true);
-            let b = find_block(&root, &qk, true).unwrap().expect("block");
-            let block = Table::parse(&ix.blocks[b]).unwrap();
-            let (i, _) = find_in_block(&block, &qk, true).unwrap().expect("entry");
-            let mut c = block.cursor(i).unwrap();
-            let k = c.next().unwrap().unwrap().0.to_vec();
-            prop_assert_eq!(k, entry_key(Kind::File, p.as_bytes(), true));
-        }
     }
 
     #[test]
@@ -418,52 +363,6 @@ proptest! {
             if s.feed(&block, |_, _| ControlFlow::<()>::Continue(())).is_err() {
                 break;
             }
-        }
-    }
-}
-
-/// Case-insensitive search (spec §6.4): the wanted key only starts with the query, so
-/// with any block split it may be the first key of the next block.
-#[test]
-fn case_insensitive_find_across_blocks() {
-    let paths = [
-        "A",
-        "AB",
-        "a.b",
-        "Abc/X",
-        "abc/y",
-        "b",
-        "Bc",
-        "日本/É",
-        "日本/é",
-    ];
-    let mut keys: Vec<Vec<u8>> = paths
-        .iter()
-        .map(|p| entry_key(Kind::File, p.as_bytes(), true))
-        .collect();
-    keys.sort();
-    keys.dedup();
-    for sizes in [&[1][..], &[2], &[3, 1], &[100]] {
-        let ix = build(&keys, sizes);
-        let root = Table::parse(&ix.root).unwrap();
-        let find = |p: &str| -> Option<Vec<u8>> {
-            let q = query_key(Kind::File, p.as_bytes(), true);
-            let b = find_block(&root, &q, true).unwrap()?;
-            let block = Table::parse(&ix.blocks[b]).unwrap();
-            let (i, e) = find_in_block(&block, &q, true).unwrap()?;
-            let mut c = block.cursor(i).unwrap();
-            let (k, e2) = c.next().unwrap().unwrap();
-            assert_eq!(e, e2);
-            Some(k.to_vec())
-        };
-        for p in paths {
-            let want = entry_key(Kind::File, p.as_bytes(), true);
-            for q in [p.to_owned(), p.to_ascii_lowercase(), p.to_ascii_uppercase()] {
-                assert_eq!(find(&q), Some(want.clone()), "{q} {sizes:?}");
-            }
-        }
-        for miss in ["", "a.", "abc", "c", "日本/e", "日本", "Ａ"] {
-            assert_eq!(find(miss), None, "{miss} {sizes:?}");
         }
     }
 }

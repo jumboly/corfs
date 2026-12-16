@@ -1,4 +1,4 @@
-use crate::{Error, Extent, Result, Seek, Table};
+use crate::{Error, Extent, Result, Table};
 use std::ops::ControlFlow;
 
 /// Sans-I/O enumeration of the keys that start with `prefix`, across consecutive index
@@ -95,34 +95,4 @@ fn past_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
         *b += 1; // not FF (by `rposition`), so this cannot overflow
     }
     Some(past)
-}
-
-/// The index block that holds the entry searched for with `q` (from
-/// [`query_key`](crate::query_key)), if any block can (spec §5, §6.4).
-///
-/// In a case-insensitive archive the wanted key only starts with `q`, so it can be the
-/// first key of the block after the one `q` itself falls into; the root key tells.
-pub fn find_block(root: &Table, q: &[u8], case_insensitive: bool) -> Result<Option<usize>> {
-    if !case_insensitive {
-        return root.floor(q);
-    }
-    Ok(match root.seek(q)? {
-        (i, Seek::Equal | Seek::Extends) => Some(i),
-        (i, Seek::Past) => i.checked_sub(1),
-    })
-}
-
-/// Searches the block chosen by [`find_block`] for `q`: an exact match, or in a
-/// case-insensitive archive the one key that starts with `q`. Returns its index in
-/// the block and its extent.
-pub fn find_in_block(
-    block: &Table,
-    q: &[u8],
-    case_insensitive: bool,
-) -> Result<Option<(usize, Extent)>> {
-    match block.seek(q)? {
-        (i, Seek::Equal) => Ok(Some((i, block.extent(i)?))),
-        (i, Seek::Extends) if case_insensitive => Ok(Some((i, block.extent(i)?))),
-        _ => Ok(None),
-    }
 }

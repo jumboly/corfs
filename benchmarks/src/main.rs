@@ -30,9 +30,10 @@ fn blank_variant(z: u32, x: u64, y: u64) -> Option<usize> {
     (h % 100 < 25).then_some(((h >> 32) % 3) as usize)
 }
 
-/// MIXED=1 spells every name with upper case (`Tiles/Z{z}/X{x}/{y}.PNG`, same contents):
-/// the default tree is all lower case, so in a case-insensitive archive no spelling is
-/// stored and its cost would stay invisible.
+/// MIXED=1 spells every name with upper case (`Tiles/Z{z}/X{x}/{y}.PNG`, same contents).
+/// It was made to show the cost of keeping the spelling in a case-insensitive archive
+/// (the old spec §6.4); such an archive now stores the paths in lower case, so the
+/// tree mainly tells whether looking up upper-case names costs anything.
 fn mixed() -> bool {
     std::env::var("MIXED").is_ok_and(|v| v == "1")
 }
@@ -1097,11 +1098,11 @@ fn b_remote(path: &Path, ops: &[&str]) {
 }
 
 /// Splits one local file lookup into its pieces on the same random paths as `read`:
-/// building the search key, the root search, and the block search done two ways
-/// (`find_in_block`, as `Archive::get` does, and `floor` + `Table::get`, the steps
-/// before the entry-key revision; both are now one `Table::seek` per table).
+/// building the search key, the root search, and the block search (`floor` +
+/// `Table::get`, as `Archive::get` does; one `Table::seek` per table). The paths come
+/// from `entries`, so they are as stored (already folded in a case-insensitive archive).
 fn lookup_anatomy(path: &Path, reads: usize) {
-    use corfs_core::{Kind, Table, find_block, find_in_block, query_key};
+    use corfs_core::{Kind, Table, entry_key};
     let a = Archive::open_mapped(path).unwrap();
     let mut paths = Vec::new();
     let mut it = a.entries().unwrap();
@@ -1114,7 +1115,6 @@ fn lookup_anatomy(path: &Path, reads: usize) {
     let seq: Vec<&str> = (0..reads)
         .map(|_| paths[rng.below(paths.len() as u64) as usize].as_str())
         .collect();
-    let ci = a.header().unwrap().case_insensitive;
     // The index alone (blocks + root) read into memory: it is all a lookup touches.
     let bytes = fs::read(path).unwrap();
     let root = Table::parse(&bytes[a.header().unwrap().root.offset as usize..]).unwrap();
@@ -1124,25 +1124,25 @@ fn lookup_anatomy(path: &Path, reads: usize) {
     };
     let keys: Vec<Vec<u8>> = seq
         .iter()
-        .map(|p| query_key(Kind::File, p.as_bytes(), ci))
+        .map(|p| entry_key(Kind::File, p.as_bytes()))
         .collect();
     for round in 1..=2 {
         let t = Instant::now();
         for p in &seq {
-            std::hint::black_box(query_key(Kind::File, p.as_bytes(), ci));
+            std::hint::black_box(entry_key(Kind::File, p.as_bytes()));
         }
         report_rate(
-            &format!("anatomy query_key round{round}"),
+            &format!("anatomy entry_key round{round}"),
             reads,
             0,
             t.elapsed(),
         );
         let t = Instant::now();
         for q in &keys {
-            std::hint::black_box(find_block(&root, q, ci).unwrap());
+            std::hint::black_box(root.floor(q).unwrap());
         }
         report_rate(
-            &format!("anatomy find_block round{round}"),
+            &format!("anatomy floor round{round}"),
             reads,
             0,
             t.elapsed(),
@@ -1150,29 +1150,15 @@ fn lookup_anatomy(path: &Path, reads: usize) {
         let t = Instant::now();
         let mut hits = 0;
         for q in &keys {
-            let b = find_block(&root, q, ci).unwrap().unwrap();
-            hits += find_in_block(&block(b), q, ci).unwrap().is_some() as usize;
+            let b = root.floor(q).unwrap().unwrap();
+            hits += block(b).get(q).unwrap().is_some() as usize;
         }
         report_rate(
-            &format!("anatomy find_block+find_in_block (hits={hits}) round{round}"),
+            &format!("anatomy floor+Table::get (hits={hits}) round{round}"),
             reads,
             0,
             t.elapsed(),
         );
-        if !ci {
-            let t = Instant::now();
-            let mut hits = 0;
-            for q in &keys {
-                let b = root.floor(q).unwrap().unwrap();
-                hits += block(b).get(q).unwrap().is_some() as usize;
-            }
-            report_rate(
-                &format!("anatomy floor+Table::get (hits={hits}) round{round}"),
-                reads,
-                0,
-                t.elapsed(),
-            );
-        }
         let t = Instant::now();
         for p in &seq {
             std::hint::black_box(a.get(p).unwrap().unwrap().len());

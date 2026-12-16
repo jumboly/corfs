@@ -13,7 +13,7 @@ from typing import Any
 
 from . import _core as C
 from . import _format as F
-from ._archive import Kind, Row, Stat, stat_in, stored_path_in
+from ._archive import Archive, Kind, Row, Stat, stat_in
 from ._errors import CollectionError, CorfsError, NotFoundError, UnsupportedVersionError
 from ._source import HttpSource
 
@@ -163,32 +163,83 @@ def parse_manifest(data: bytes) -> Manifest:
     return Manifest(ci, rows)
 
 
+def _ancestors(p: bytes) -> Iterator[bytes]:
+    """The ancestors of ``p`` (section 1), nearest first (``""`` last; none for ``""``)."""
+    while p:
+        i = p.rfind(b"/")
+        p = p[:i] if i >= 0 else b""
+        yield p
+
+
 def _check_rows(rows: list[Row], ci: bool) -> None:
-    key = F.fold if ci else (lambda b: b)
-    seen: set[bytes] = set()
-    spelling: dict[bytes, bytes] = {}
+    """The rules of sections 4 and 6 that the manifest alone decides."""
+    paths: set[bytes] = set()
     versions: dict[str, tuple[int, int]] = {}
     for row in rows:
         p = row.path.encode("utf-8")
-        if key(p) in seen:
+        if p in paths:
             raise CollectionError(f"invalid manifest: two rows for path {row.path!r}")
-        seen.add(key(p))
-        if ci and p:
-            # Every directory a row makes must have one spelling (section 6).
-            parts = p.split(b"/")
-            for k in range(1, len(parts) + 1):
-                prefix = b"/".join(parts[:k])
-                other = spelling.setdefault(F.fold(prefix), prefix)
-                if other != prefix:
-                    raise CollectionError(
-                        "invalid manifest: rows spell the same directory differently"
-                        f" ({other.decode()!r} and {prefix.decode()!r})"
-                    )
+        paths.add(p)
+        if ci and F.fold(p) != p:
+            # Archives of the collection store folded paths, and so must rows, so that
+            # a folded path is compared with them as it is (section 6).
+            raise CollectionError(
+                f"invalid manifest: row path {row.path!r} has upper-case letters"
+                " in a case-insensitive collection"
+            )
         prev = versions.setdefault(row.archive, (row.size, row.root_crc32c))
         if prev != (row.size, row.root_crc32c):
             raise CollectionError(
                 f"invalid manifest: rows for archive {row.archive!r} differ in size or root_crc32c"
             )
+    # Rows must not overlap (section 6): equal paths are found above, and a row covers
+    # another exactly when it is one of that row's ancestors. One set lookup per
+    # component, so tens of thousands of rows cost little.
+    for p in paths:
+        for anc in _ancestors(p):
+            if anc in paths:
+                raise CollectionError(
+                    f"invalid manifest: row {anc.decode()!r} covers row {p.decode()!r}"
+                    " (rows must not overlap)"
+                )
+
+
+def entries_outside_rows(
+    m: Manifest, archives: dict[str, Archive], limit: int | None = None
+) -> list[tuple[str, str]]:
+    """The entries of each archive in ``archives`` that are outside its rows (section
+    6, the archive's range), as ``(archive reference, path)``, at most ``limit`` of
+    them (all if ``None``). ``archives`` maps each distinct reference of the manifest
+    to the archive opened from it, already checked against its rows (section 5).
+
+    Follows the procedure recommended in section 6: for an archive, ``P`` is the
+    paths of its rows and ``T`` their ancestors; starting at ``""``, a directory in
+    ``P`` is not read at all, and in a directory of ``T`` every entry must be a
+    directory in ``P`` or ``T`` (which is then visited the same way). So only the
+    listings of ``T`` are read, as many as the rows' depth makes, not every entry,
+    and an entry outside the rows is reported itself or through an ancestor.
+
+    This is for tools that check a collection; a reader assumes there are no such
+    entries and never looks for them."""
+    rows_of: dict[str, set[str]] = {}
+    for row in m.rows:
+        rows_of.setdefault(row.archive, set()).add(row.path)
+    out: list[tuple[str, str]] = []
+    for ref, archive in archives.items():
+        p_set = rows_of.get(ref, set())
+        t_set = {anc.decode("utf-8") for p in p_set for anc in _ancestors(p.encode("utf-8"))}
+        stack = [] if "" in p_set else [""]
+        while stack:
+            d = stack.pop()
+            for e in archive.list(d):
+                path = f"{d}/{e.name}" if d else e.name
+                if e.kind == Kind.DIR and path in t_set:
+                    stack.append(path)
+                elif e.kind != Kind.DIR or path not in p_set:
+                    out.append((ref, path))
+                    if limit is not None and len(out) >= limit:
+                        return out
+    return out
 
 
 def read_manifest_file(path: str | os.PathLike[str]) -> bytes:
@@ -242,61 +293,56 @@ Opener = Callable[[str, int, C.BlockCache], C.Core]
 
 
 class CollectionBackend:
-    """Routes each path to the archive of the row with the longest path covering it
-    (section 7), opening archives on first use and keeping a bounded number open."""
+    """Routes each path to the archive of the one row that covers it (section 7),
+    opening archives on first use and keeping a bounded number open. Paths come
+    folded in a case-insensitive collection (see :class:`~corfs._archive.Backend`),
+    where row paths are lower case, so rows are compared with them as they are."""
 
     def __init__(self, m: Manifest, opener: Opener, max_open: int, cache: C.BlockCache) -> None:
-        self.case_insensitive = ci = m.case_insensitive
-        self._key: Callable[[bytes], bytes] = F.fold if ci else (lambda b: b)
+        self.case_insensitive = m.case_insensitive
         self._opener = opener
         self._cache = cache
         self._lock = threading.Lock()
         self._clock = 0
         self._closed = False
 
-        # The directories the rows make (section 7, V) with their spelling, and the
-        # names each of them gets from rows, in key order.
-        self._dirs: dict[bytes, bytes] = {b"": b""}
-        children: dict[bytes, dict[bytes, bytes]] = {}
         self._row_of: dict[bytes, int] = {}
         slot_of_ref: dict[str, int] = {}
         self._slots: list[_Slot] = []
         self._row_slot: list[int] = []
+        # U (section 7), the ancestors of the rows (with "" even without rows), each
+        # with the names the rows make in it: all of its listing. The rest of V is
+        # the row paths themselves.
+        above: dict[bytes, set[bytes]] = {b"": set()}
         for i, row in enumerate(m.rows):
             p = row.path.encode("utf-8")
-            self._row_of[self._key(p)] = i
+            self._row_of[p] = i
             if row.archive not in slot_of_ref:
                 slot_of_ref[row.archive] = len(self._slots)
                 self._slots.append(_Slot(row.archive, row.size, row.root_crc32c, cache.new_id()))
             self._row_slot.append(slot_of_ref[row.archive])
-            if p:
-                parts = p.split(b"/")
-                for k in range(1, len(parts) + 1):
-                    sub = b"/".join(parts[:k])
-                    parent = self._key(b"/".join(parts[: k - 1]))
-                    self._dirs[self._key(sub)] = sub
-                    children.setdefault(parent, {})[self._sort_key(parts[k - 1])] = parts[k - 1]
-        self._names = {d: sorted(names.items()) for d, names in children.items()}
-        self._rows = m.rows
+            child = p
+            for anc in _ancestors(p):
+                above.setdefault(anc, set()).add(F.split_path(child)[1])
+                child = anc
+        if b"" in self._row_of:
+            del above[b""]  # the root row is the only row: nothing is above it
+        self._above = {d: sorted(names) for d, names in above.items()}
         # At most `max_open` distinct archives: each stays open once used (no eviction).
         self._lru = len(self._slots) > max_open
         self._max_open = max_open
         self._open_slots: set[int] = set()
 
-    def _sort_key(self, name: bytes) -> bytes:
-        """Position of a name in a listing (``spec/collection.md`` section 1, key order)."""
-        return F.fold(name) + b"\xfe" if self.case_insensitive else name
-
     def _owner(self, p: bytes) -> int | None:
-        k = self._key(p)
-        while True:
-            row = self._row_of.get(k)
+        """The row covering ``p``; there is at most one, as rows do not overlap."""
+        row = self._row_of.get(p)
+        if row is not None:
+            return row
+        for anc in _ancestors(p):
+            row = self._row_of.get(anc)
             if row is not None:
                 return row
-            if not k:
-                return None
-            i = k.rfind(b"/")
-            k = k[:i] if i >= 0 else b""
+        return None
 
     # ---- archives -----------------------------------------------------------------
 
@@ -364,8 +410,12 @@ class CollectionBackend:
 
     # ---- reading (section 7) ------------------------------------------------------
 
+    def _made(self, p: bytes) -> bool:
+        """Whether ``p`` is in V, a directory the rows make."""
+        return p in self._above or p in self._row_of
+
     def stat(self, p: bytes) -> Stat | None:
-        if self._key(p) in self._dirs:
+        if self._made(p):
             return Stat(Kind.DIR, 0)
         row = self._owner(p)
         if row is None:
@@ -377,7 +427,7 @@ class CollectionBackend:
             core.release()
 
     def file(self, p: bytes) -> tuple[C.Core, F.Extent] | None:
-        if self._key(p) in self._dirs:
+        if self._made(p):
             return None
         row = self._owner(p)
         if row is None:
@@ -388,7 +438,7 @@ class CollectionBackend:
             if found is None:
                 core.release()
                 return None
-            _, blk, i = found
+            blk, i = found
             ext = blk.extent(i)
             core.check_file_extent(ext)
         except BaseException:
@@ -396,65 +446,33 @@ class CollectionBackend:
             raise
         return core, ext
 
-    def stored_path(self, p: bytes) -> bytes | None:
-        if not self.case_insensitive:
-            return p if self.stat(p) is not None else None
-        spelled = self._dirs.get(F.fold(p))
-        if spelled is not None:
-            return spelled
-        row = self._owner(p)
-        if row is None:
-            return None
-        # The longest directory made by rows that covers p: its spelling comes from the
-        # rows, the rest from the owner's archive (section 7.4).
-        parts = p.split(b"/")
-        k = len(parts) - 1
-        while k > 0 and F.fold(b"/".join(parts[:k])) not in self._dirs:
-            k -= 1
-        known = self._dirs[F.fold(b"/".join(parts[:k]))]
-        core = self._acquire(row)
-        try:
-            return stored_path_in(core, p, known, k)
-        finally:
-            core.release()
-
     def children(
         self, d: bytes, files: bool, dirs: bool, after: tuple[bytes, int] | None
     ) -> Iterator[tuple[int, bytes, int]]:
-        kd = self._key(d)
-        made = kd in self._dirs
-        row = self._owner(d)
-        if not made and row is None:
-            raise NotFoundError(f"{d.decode('utf-8')}: no such directory")
-        # Names rows make here, as directories, after `after` if given.
-        names = self._names.get(kd, []) if dirs else []
-        if after is not None and after[1] == F.KIND_DIR:
-            a = self._sort_key(after[0])
-            names = [(s, n) for s, n in names if s > a]
-        made_keys = {s for s, _ in self._names.get(kd, [])}
-        pending = iter(names)
-        nxt = next(pending, None)
-        if row is None:
-            for _, n in names:
+        names = self._above.get(d)
+        if names is not None:
+            # An ancestor of rows: the names the rows make, all directories, and no
+            # archive is read (section 7.2), so this works with archives missing.
+            if not dirs:
+                return
+            if after is not None and after[1] == F.KIND_DIR:
+                names = [n for n in names if n > after[0]]
+            for n in names:
                 yield F.KIND_DIR, n, 0
             return
+        row = self._owner(d)
+        if row is None:
+            raise NotFoundError(f"{d.decode('utf-8')}: no such directory")
         core = self._acquire(row)
         try:
             produced = False
-            for kind, name, size in C.children(core, d, files, dirs, after):
+            for item in C.children(core, d, files, dirs, after):
                 produced = True
-                s = self._sort_key(name)
-                if kind == F.KIND_DIR:
-                    while nxt is not None and nxt[0] < s:
-                        yield F.KIND_DIR, nxt[1], 0
-                        nxt = next(pending, None)
-                if s in made_keys:
-                    continue  # the row's directory wins over the archive's entry
-                yield kind, name, size
-            while nxt is not None:
-                yield F.KIND_DIR, nxt[1], 0
-                nxt = next(pending, None)
-            if not made and not produced and not C.is_dir(core, d):
+                yield item
+            # A row path is a directory whatever its archive holds there (empty if
+            # nothing); below it, an empty listing must still be told from a missing
+            # directory.
+            if not produced and d not in self._row_of and not C.is_dir(core, d):
                 raise NotFoundError(f"{d.decode('utf-8')}: no such directory")
         finally:
             core.release()

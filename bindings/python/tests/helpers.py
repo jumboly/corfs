@@ -99,6 +99,11 @@ class Tree:
                 t.add_dir(p)
         return t
 
+    def folded(self) -> Tree:
+        """What a case-insensitive archive of this tree holds: every path lower-cased
+        (ASCII only), the original spelling gone (``spec/format.md`` section 6.4)."""
+        return Tree({fold(p): d for p, d in self.files.items()}, {fold(p) for p in self.dirs})
+
     def merged(self, other: Tree) -> Tree:
         t = Tree(dict(self.files), set(self.dirs))
         for p, d in other.files.items():
@@ -112,22 +117,28 @@ def covers(top: str, p: str) -> bool:
     return top == "" or p == top or p.startswith(top + "/")
 
 
-def sort_key(name: str, ci: bool) -> bytes:
-    b = name.encode("utf-8")
-    return b.lower() + b"\xfe" if ci else b  # bytes.lower() folds A-Z only, as the spec
+def fold(s: str) -> str:
+    """ASCII lower-casing, as the spec's ``fold`` (``str.lower`` would fold ``É`` too)."""
+    return s.encode("utf-8").lower().decode("utf-8")  # bytes.lower() folds A-Z only
 
 
 def parent_of(p: str) -> str:
     return p.rpartition("/")[0]
 
 
-def expected_children(t: Tree, d: str, ci: bool) -> list[Entry]:
+def expected_children(t: Tree, d: str) -> list[Entry]:
+    """The listing of ``d``: files, then directories, each by the bytes of the name
+    (``spec/format.md`` section 6.5)."""
     files = [p for p in t.files if parent_of(p) == d and p != d]
     dirs = [p for p in t.dirs if parent_of(p) == d and p != d]
     out = []
-    for p in sorted(files, key=lambda p: sort_key(p.rpartition("/")[2], ci)):
+
+    def by_name(p: str) -> bytes:
+        return p.rpartition("/")[2].encode("utf-8")
+
+    for p in sorted(files, key=by_name):
         out.append(Entry(p.rpartition("/")[2], Kind.FILE, len(t.files[p])))
-    for p in sorted(dirs, key=lambda p: sort_key(p.rpartition("/")[2], ci)):
+    for p in sorted(dirs, key=by_name):
         out.append(Entry(p.rpartition("/")[2], Kind.DIR, 0))
     return out
 
@@ -147,7 +158,8 @@ def random_tree(
 ) -> Tree:
     """A random tree. Top-level names are plain ASCII (they become files and ZIP names
     on disk, see :func:`pack`); deeper names use any characters, including names that
-    differ only in case (when ``ci`` is false) and identical contents (for dedup)."""
+    differ only in case (when ``ci`` is false; when it is true, names that fold to the
+    same name cannot share a directory) and identical contents (for dedup)."""
     rng = random.Random(seed)
     t = Tree()
     contents = [rng.randbytes(rng.randint(0, 3000)) for _ in range(20)]
@@ -159,7 +171,7 @@ def random_tree(
             if budget[0] <= 0:
                 return
             name = random_name(rng)
-            key = name.lower() if ci else name
+            key = fold(name) if ci else name
             if key in used:
                 continue
             used.add(key)

@@ -339,14 +339,16 @@ static void unmapped() {
     CHECK(corfs::archive::open_unmapped(JA ".corfs").info().file_count == BIG + 6);
 }
 
-/* A collection over test.corfs (row "") and extra.corfs (row "extra"). */
+/* A collection: part.corfs (rows "big" and "dir", that part of test.corfs) and extra.corfs
+ * (row "extra"). */
 static void collection() {
     for (int mapped = 0; mapped < 2; mapped++) {
         corfs::archive c = mapped ? corfs::archive::open_collection_mapped("c.corfs.json")
                                   : corfs::archive::open_collection_unmapped("c.corfs.json");
         corfs::archive_info i = c.info();
         CHECK(!i.file_count && !i.archive_size && !i.case_insensitive);
-        CHECK(c.stat("a.txt")->size == 5);
+        CHECK(c.stat("dir/b.txt")->size == 3);
+        CHECK(!c.stat("a.txt"));
         CHECK(c.stat("extra")->kind == corfs::entry_kind::dir);
         CHECK(!c.stat("extra/none"));
         CHECK(names(c.list("big")).size() == BIG);

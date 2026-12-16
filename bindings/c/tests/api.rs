@@ -622,7 +622,7 @@ fn open_collection(path: &Path, mapped: bool) -> Result<*mut Archive, i32> {
 fn collections() {
     let tmp = tempfile::tempdir().unwrap();
     let archive = build(tmp.path(), "t.corfs");
-    let m = build_collection(tmp.path(), "t.corfs");
+    let m = build_collection(tmp.path());
     let single = open(&archive);
     for mapped in [true, false] {
         let a = open_collection(&m, mapped).unwrap();
@@ -632,26 +632,30 @@ fn collections() {
             CORFS_OK
         );
         assert_eq!((files, size, ci), (CORFS_UNKNOWN, CORFS_UNKNOWN, 0));
+        // Below the rows `dir` and `big`, the collection reads as the tree it came from.
         for q in [
-            "a.txt",
             "dir",
-            "",
-            "日本語/ファイル.txt",
-            "nope",
+            "dir/b.txt",
+            "dir/sub/c.txt",
+            "dir/nope",
             "big/f2499.txt",
+            "",
         ] {
             assert_eq!(stat(a, q), stat(single, q), "{q}");
         }
+        // What no row covers is not there.
+        assert_eq!(stat(a, "a.txt"), Err(CORFS_NOT_FOUND));
         assert_eq!(stat(a, "extra"), Ok((CORFS_KIND_DIR, 0)));
         assert_eq!(stat(a, "extra/x.txt"), Ok((CORFS_KIND_FILE, 2)));
         assert_eq!(
             list(a, "big", CORFS_LIST_ALL, None),
             list(single, "big", CORFS_LIST_ALL, None)
         );
-        let mut root = list(single, "", CORFS_LIST_ALL, None).unwrap();
-        root.insert(5, (CORFS_KIND_DIR, "extra".into(), 0));
+        let root: Vec<_> = ["big", "dir", "extra"]
+            .map(|n| (CORFS_KIND_DIR, n.to_owned(), 0))
+            .into();
         assert_eq!(list(a, "", CORFS_LIST_ALL, None).unwrap(), root);
-        let after = list(a, "", CORFS_LIST_DIRS, Some(("emptydir", CORFS_KIND_DIR))).unwrap();
+        let after = list(a, "", CORFS_LIST_DIRS, Some(("dir", CORFS_KIND_DIR))).unwrap();
         assert_eq!(after[0].1, "extra");
         let f = file(a, "dir/sub/c.txt").unwrap();
         assert_eq!(read_all(f), c_txt());

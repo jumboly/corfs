@@ -88,7 +88,6 @@ class Core:
     ) -> None:
         self.header = header
         self.root = root
-        self.ci = header.case_insensitive
         self.mm = mm
         self.source = source
         self.cache = cache
@@ -184,30 +183,10 @@ class Core:
         i, key = blk.lower_bound(q)
         return (blk, i) if key == q else None
 
-    def find_unique_prefix(self, q: bytes) -> tuple[bytes, F.Table, int] | None:
-        """The entry whose key begins with ``q``, of which there is at most one (section 6.4).
-
-        If root key ``j`` (the first ``>= q``) begins with ``q`` it is the answer and only
-        block ``j`` is read; otherwise the answer can only be in block ``j - 1`` (section 5).
-        """
-        j, rk = self.root.lower_bound(q)
-        if rk is not None and rk.startswith(q):
-            return rk, self.block(j), 0
-        if j == 0:
-            return None
-        blk = self.block(j - 1)
-        i, key = blk.lower_bound(q)
-        if key is not None and key.startswith(q):
-            return key, blk, i
-        return None
-
-    def lookup(self, p: bytes, kind: int) -> tuple[bytes, F.Table, int] | None:
-        """``(stored key, block, index)`` of the file or directory entry for path ``p``."""
-        q = F.entry_key(p, kind, self.ci)
-        if self.ci:
-            return self.find_unique_prefix(q)
-        found = self.find_exact(q)
-        return None if found is None else (q, found[0], found[1])
+    def lookup(self, p: bytes, kind: int) -> tuple[F.Table, int] | None:
+        """``(block, index)`` of the file or directory entry for path ``p``, which the
+        caller has already folded if the archive is case-insensitive."""
+        return self.find_exact(F.entry_key(p, kind))
 
     def scan(self, start: bytes, prefix: bytes) -> Iterator[tuple[bytes, F.Table, int]]:
         """Entries with keys ``>= start`` that begin with ``prefix``, in key order
@@ -331,10 +310,10 @@ def is_dir(core: Core, p: bytes) -> bool:
 def children(
     core: Core, d: bytes, files: bool, dirs: bool, after: tuple[bytes, int] | None
 ) -> Iterator[tuple[int, bytes, int]]:
-    """``(kind byte, stored name, size)`` of the children of directory ``d``: files, then
+    """``(kind byte, name, size)`` of the children of directory ``d``: files, then
     directories, each in key order; with ``after = (name, kind byte)``, only those
     after that item in this order (``spec/format.md`` section 6.5)."""
-    base = F.dir_prefix(d, core.ci)
+    base = F.dir_prefix(d)
     for kind, wanted in ((F.KIND_FILE, files), (F.KIND_DIR, dirs)):
         if not wanted:
             continue
@@ -345,11 +324,10 @@ def children(
             if a_kind == F.KIND_DIR and kind == F.KIND_FILE:
                 continue
             if a_kind == kind:
-                # The smallest key after every key of name `a`: `a 00` for exact names;
-                # for folded names, past every key that starts with `fold(a) FE`.
-                start = prefix + (F.fold(a_name) + b"\xff" if core.ci else a_name + b"\x00")
+                # `a 00` is the smallest key after the key of name `a`.
+                start = prefix + a_name + b"\x00"
         n = len(prefix)
         for key, blk, i in core.scan(start, prefix):
-            name = F.name_of(key[n:], core.ci)
+            name = key[n:]
             size = blk.extent(i).length if kind == F.KIND_FILE else 0
             yield kind, name, size

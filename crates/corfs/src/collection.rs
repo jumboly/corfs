@@ -11,12 +11,13 @@
 mod json;
 
 use crate::index::Stat;
+use crate::index::searched;
 use crate::remote::{BlockCache, FileSource, RangeSource, RemoteOptions};
 use crate::{Archive, DirEntry, Error, FormatError, Result};
-use corfs_core::{Kind, NAME_END, fold_ascii, validate_path};
+use corfs_core::{Kind, validate_path};
 use json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::Read;
 use std::ops::ControlFlow;
@@ -70,8 +71,10 @@ fn invalid(what: impl std::fmt::Display) -> Error {
 }
 
 impl Manifest {
-    /// Parses `text` and checks every rule of spec/collection.md §3, §4 and §6. Fails
-    /// with [`Error::Collection`], or for a manifest of another version with
+    /// Parses `text` and checks the rules of spec/collection.md §3, §4 and §6 that the
+    /// manifest alone decides: all but the archives' extent, which
+    /// [`out_of_place`](Self::out_of_place) checks against an archive. Fails with
+    /// [`Error::Collection`], or for a manifest of another version with
     /// [`Error::Corrupt`] whose cause is [`FormatError::UnsupportedVersion`].
     pub fn parse(text: &[u8]) -> Result<Manifest> {
         if text.len() as u64 > MAX_MANIFEST_LEN {
@@ -153,6 +156,94 @@ impl Manifest {
             "\n  ]\n}\n"
         });
         s
+    }
+}
+
+impl Manifest {
+    /// The entries of one archive of this manifest that lie outside its rows
+    /// (spec/collection.md §6, the archive's extent): `archive`, opened from
+    /// `reference` (and already checked against its row, §5), may hold only what is
+    /// at or below the rows that name it, and directory entries at the ancestors of
+    /// those rows' paths. Anything else is never read by the rules of §7, and would
+    /// show once the archive is merged with others or named by another row.
+    ///
+    /// Returns at most `limit` paths (at least one, if there is any), each the topmost
+    /// offending entry of its subtree, so that a report can stop early in an archive
+    /// whose directories above the rows hold many entries.
+    ///
+    /// Only the listings of the directories above the archive's rows are read, never
+    /// anything below a row: in an archive without such entries those listings hold
+    /// the rows' ancestors alone, so the cost follows the rows, not the archive's size.
+    /// This belongs to making and checking a collection (`collection create` /
+    /// `check`), not to reading one: a reader assumes there are none.
+    pub fn out_of_place(
+        &self,
+        reference: &str,
+        archive: &Archive,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        // Also checks the rules between rows, which the walk below relies on: with
+        // overlapping rows, a row's ancestor could also be a row.
+        Layout::new(self)?;
+        // Paths as stored compare as they are: a case-insensitive archive and its rows
+        // are both in lower case (spec/collection.md §6).
+        let mine: HashSet<&[u8]> = self
+            .rows
+            .iter()
+            .filter(|r| r.archive == reference)
+            .map(|r| r.path.as_bytes())
+            .collect();
+        if mine.is_empty() {
+            return Err(invalid(format!(
+                "archive {reference:?} is not named by the manifest"
+            )));
+        }
+        // The rows' proper ancestors (`T` in spec §6).
+        let mut above: HashSet<&[u8]> = HashSet::new();
+        for p in &mine {
+            if p.is_empty() {
+                continue;
+            }
+            above.insert(b"");
+            let mut end = 0;
+            while let Some(slash) = p.get(end..).and_then(|r| r.iter().position(|&b| b == b'/')) {
+                end += slash;
+                above.insert(p.get(..end).unwrap_or_default());
+                end += 1;
+            }
+        }
+        let limit = limit.max(1);
+        let mut out = Vec::new();
+        // The directories still to list; a stack, so that depth costs no call stack.
+        let mut stack = vec![String::new()];
+        while let Some(dir) = stack.pop() {
+            // Everything below a row of this archive belongs to it: not read.
+            if mine.contains(dir.as_bytes()) {
+                continue;
+            }
+            let flow = archive.list(&dir, None, None, |name, st| {
+                let path = if dir.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{dir}/{name}")
+                };
+                let k = path.as_bytes();
+                if st == Stat::Dir && (mine.contains(k) || above.contains(k)) {
+                    stack.push(path);
+                    return ControlFlow::Continue(());
+                }
+                out.push(path);
+                if out.len() >= limit {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })?;
+            if flow.is_break() {
+                break;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -287,41 +378,19 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>> {
     Ok(text)
 }
 
-/// A path as compared: folded in a case-insensitive collection.
-fn compared(path: &str, ci: bool) -> Vec<u8> {
-    let mut k = path.as_bytes().to_vec();
-    if ci {
-        fold_ascii(&mut k);
-    }
-    k
-}
-
-/// A name's position in a listing (spec/format.md §6.2, §6.4): the name, or
-/// `fold(name)` + `0xFE`. Two names are the same name exactly when these are equal.
-fn sort_key(name: &str, ci: bool) -> Vec<u8> {
-    let mut k = compared(name, ci);
-    if ci {
-        k.push(NAME_END);
-    }
-    k
-}
-
 /// A directory made by the rows (`V` in spec/collection.md §7).
 struct Dir {
-    /// Its path as spelled in the rows.
-    spelled: String,
-    /// The names below it that rows make, by [`sort_key`].
-    children: Vec<(Vec<u8>, String)>,
+    /// The names below it that rows make, in listing (byte) order.
+    children: Vec<String>,
 }
-
-type Children = BTreeMap<Vec<u8>, String>;
 
 /// What the rows say, independent of any archive: who owns which path, and which
 /// directories they make.
 struct Layout {
-    /// Row path (as compared) to the index of its archive among the distinct ones.
+    /// Row path to the index of its archive among the distinct ones.
     owners: HashMap<Vec<u8>, usize>,
-    /// Every row path and its ancestors, and `""` (as compared).
+    /// Every row path and its ancestors, and `""` (`V` in spec/collection.md §7). The
+    /// ones that are not row paths are the rows' ancestors (`U`).
     dirs: HashMap<Vec<u8>, Dir>,
     /// The distinct archives: reference, size, root CRC.
     archives: Vec<(String, u64, u32)>,
@@ -330,15 +399,23 @@ struct Layout {
 impl Layout {
     /// Also checks the rules between rows (spec/collection.md §4, §6).
     fn new(m: &Manifest) -> Result<Layout> {
-        let ci = m.case_insensitive;
         let mut archives: Vec<(String, u64, u32)> = Vec::new();
         let mut by_ref: HashMap<&str, usize> = HashMap::new();
         let mut owners = HashMap::new();
-        // Directory (as compared) to its spelling and its children by sort key; sorted
-        // here so that each directory's names come out in listing order.
-        let mut made: HashMap<Vec<u8>, (String, Children)> = HashMap::new();
-        made.insert(Vec::new(), (String::new(), BTreeMap::new()));
+        // Directory to its children; sorted here so that each directory's names come
+        // out in listing order.
+        let mut made: HashMap<Vec<u8>, BTreeSet<String>> = HashMap::new();
+        made.insert(Vec::new(), BTreeSet::new());
         for (i, r) in m.rows.iter().enumerate() {
+            // A case-insensitive collection's paths are stored folded, as its archives'
+            // are, so that a reader compares them with folded input as they are.
+            if m.case_insensitive && r.path.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(invalid(format!(
+                    "rows[{i}]: \"path\" {:?} has upper-case letters A-Z, which a \
+                     case-insensitive collection does not allow",
+                    r.path
+                )));
+            }
             let a = *by_ref.entry(&r.archive).or_insert_with(|| {
                 archives.push((r.archive.clone(), r.size, r.root_crc32c));
                 archives.len() - 1
@@ -352,7 +429,7 @@ impl Layout {
                     r.archive
                 )));
             }
-            if owners.insert(compared(&r.path, ci), a).is_some() {
+            if owners.insert(r.path.as_bytes().to_vec(), a).is_some() {
                 return Err(invalid(format!(
                     "rows[{i}]: another row has the same path {:?}",
                     r.path
@@ -364,28 +441,37 @@ impl Layout {
             // Each ancestor-or-self, and the name it adds below its parent.
             let mut parent = Vec::new();
             for (end, name) in components(&r.path) {
-                let spelled = r.path.get(..end).unwrap_or_default();
-                let key = compared(spelled, ci);
-                if let Some((_, children)) = made.get_mut(&parent) {
-                    children.insert(sort_key(name, ci), name.to_owned());
+                let key = r.path.as_bytes().get(..end).unwrap_or_default().to_vec();
+                if let Some(children) = made.get_mut(&parent) {
+                    children.insert(name.to_owned());
                 }
-                let entry = made
-                    .entry(key.clone())
-                    .or_insert_with(|| (spelled.to_owned(), BTreeMap::new()));
-                if entry.0 != spelled {
-                    return Err(invalid(format!(
-                        "rows[{i}]: {spelled:?} is spelled {:?} by another row",
-                        entry.0
-                    )));
-                }
+                made.entry(key.clone()).or_default();
                 parent = key;
+            }
+        }
+        // Rows do not overlap (spec/collection.md §6): a row path below which the rows
+        // make names is an ancestor of another row's path, so it covers that row. Equal
+        // paths were refused above.
+        for (i, r) in m.rows.iter().enumerate() {
+            if made.get(r.path.as_bytes()).is_some_and(|c| !c.is_empty()) {
+                let other = m
+                    .rows
+                    .iter()
+                    .map(|o| o.path.as_str())
+                    .find(|o| *o != r.path && covers(&r.path, o))
+                    .unwrap_or_default();
+                return Err(invalid(format!(
+                    "rows[{i}]: path {:?} covers the path {other:?} of another row; rows \
+                     must not overlap (a root row \"\" must be the only row)",
+                    r.path
+                )));
             }
         }
         let dirs = made
             .into_iter()
-            .map(|(k, (spelled, children))| {
+            .map(|(k, children)| {
                 let children = children.into_iter().collect();
-                (k, Dir { spelled, children })
+                (k, Dir { children })
             })
             .collect();
         Ok(Layout {
@@ -394,6 +480,39 @@ impl Layout {
             archives,
         })
     }
+
+    /// The archive of the row covering the path `k` (spec §7 `owner`; rows do not
+    /// overlap, so there is at most one), or `None` if no row covers it. Looks up `k`
+    /// and each of its ancestors: one hash lookup per component.
+    fn owner(&self, k: &[u8]) -> Option<usize> {
+        let owners = &self.owners;
+        if let Some(&m) = owners.get(k) {
+            return Some(m);
+        }
+        let mut end = k.len();
+        while let Some(slash) = k
+            .get(..end)
+            .and_then(|p| p.iter().rposition(|&b| b == b'/'))
+        {
+            if let Some(&m) = k.get(..slash).and_then(|p| owners.get(p)) {
+                return Some(m);
+            }
+            end = slash;
+        }
+        if k.is_empty() {
+            None
+        } else {
+            owners.get(&b""[..]).copied()
+        }
+    }
+}
+
+/// Whether `q` covers `p` (spec/collection.md §1): `q` is `""`, equals `p`, or is `p`'s
+/// ancestor.
+fn covers(q: &str, p: &str) -> bool {
+    q.is_empty()
+        || p.strip_prefix(q)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// `(end, name)` of each component of a non-empty path: `path[..end]` is the
@@ -661,60 +780,40 @@ impl Collection {
         Ok(a)
     }
 
-    /// `path` as compared, or `None` if no entry can have it (it is neither `""` nor a
-    /// valid path): nothing is there, and no archive is read.
-    fn key<'p>(&self, path: &'p str) -> Option<Cow<'p, [u8]>> {
+    /// `path` as compared (folded in a case-insensitive collection, once, before
+    /// anything else: spec/collection.md §7), or `None` if no entry can have it (it is
+    /// neither `""` nor a valid path): nothing is there, and no archive is read.
+    fn key<'p>(&self, path: &'p str) -> Option<Cow<'p, str>> {
         if !path.is_empty() && validate_path(path.as_bytes()).is_err() {
             return None;
         }
-        Some(if self.ci {
-            Cow::Owned(compared(path, true))
-        } else {
-            Cow::Borrowed(path.as_bytes())
-        })
+        Some(searched(self.ci, path))
     }
 
-    /// The archive of the row with the longest path covering `k` (spec §7 `owner`).
+    /// The archive of the row covering `k` (spec §7 `owner`).
     fn owner(&self, k: &[u8]) -> Option<usize> {
-        let owners = &self.layout.owners;
-        if let Some(&m) = owners.get(k) {
-            return Some(m);
-        }
-        let mut end = k.len();
-        while let Some(slash) = k
-            .get(..end)
-            .and_then(|p| p.iter().rposition(|&b| b == b'/'))
-        {
-            if let Some(&m) = k.get(..slash).and_then(|p| owners.get(p)) {
-                return Some(m);
-            }
-            end = slash;
-        }
-        if k.is_empty() {
-            None
-        } else {
-            owners.get(&b""[..]).copied()
-        }
+        self.layout.owner(k)
     }
 
-    /// Where `path` is answered (spec/collection.md §7.1); opens the owner's archive.
-    fn route(&self, path: &str) -> Result<Route<'_>> {
-        let Some(k) = self.key(path) else {
-            return Ok(Route::Nothing);
-        };
-        if self.layout.dirs.contains_key(&*k) {
+    /// Where `path` (as compared, from [`key`](Self::key)) is answered
+    /// (spec/collection.md §7.1); opens the owner's archive.
+    fn route(&self, k: &str) -> Result<Route<'_>> {
+        if self.layout.dirs.contains_key(k.as_bytes()) {
             return Ok(Route::MadeDir);
         }
-        match self.owner(&k) {
+        match self.owner(k.as_bytes()) {
             Some(m) => Ok(Route::Archive(self.member(m)?)),
             None => Ok(Route::Nothing),
         }
     }
 
     pub(crate) fn stat(&self, path: &str) -> Result<Option<Stat>> {
-        match self.route(path)? {
+        let Some(k) = self.key(path) else {
+            return Ok(None);
+        };
+        match self.route(&k)? {
             Route::MadeDir => Ok(Some(Stat::Dir)),
-            Route::Archive(a) => a.stat(path),
+            Route::Archive(a) => a.stat(&k),
             Route::Nothing => Ok(None),
         }
     }
@@ -725,16 +824,22 @@ impl Collection {
     ///
     /// [`File`]: crate::File
     pub(crate) fn get(&self, path: &str) -> Result<Option<Cow<'_, [u8]>>> {
-        match self.route(path)? {
-            Route::Archive(Held::Lent(a)) => a.get(path),
-            Route::Archive(Held::Own(a)) => Ok(a.get(path)?.map(|d| Cow::Owned(d.into_owned()))),
+        let Some(k) = self.key(path) else {
+            return Ok(None);
+        };
+        match self.route(&k)? {
+            Route::Archive(Held::Lent(a)) => a.get(&k),
+            Route::Archive(Held::Own(a)) => Ok(a.get(&k)?.map(|d| Cow::Owned(d.into_owned()))),
             Route::MadeDir | Route::Nothing => Ok(None),
         }
     }
 
     pub(crate) fn open_file(&self, path: &str) -> Result<Option<crate::File>> {
-        match self.route(path)? {
-            Route::Archive(a) => a.open_file(path),
+        let Some(k) = self.key(path) else {
+            return Ok(None);
+        };
+        match self.route(&k)? {
+            Route::Archive(a) => a.open_file(&k),
             Route::MadeDir | Route::Nothing => Ok(None),
         }
     }
@@ -746,10 +851,11 @@ impl Collection {
         let mut groups: BTreeMap<usize, (Vec<usize>, Vec<&str>)> = BTreeMap::new();
         for (i, &p) in paths.iter().enumerate() {
             let Some(k) = self.key(p) else { continue };
-            if self.layout.dirs.contains_key(&*k) {
+            if self.layout.dirs.contains_key(k.as_bytes()) {
                 continue;
             }
-            if let Some(m) = self.owner(&k) {
+            // The archive folds `p` itself, as this did.
+            if let Some(m) = self.owner(k.as_bytes()) {
                 let g = groups.entry(m).or_default();
                 g.0.push(i);
                 g.1.push(p);
@@ -774,38 +880,13 @@ impl Collection {
         Ok(out)
     }
 
+    /// The path as compared, if something is there (spec/collection.md §7.4): rows
+    /// and archives keep no other spelling.
     pub(crate) fn stored_path(&self, path: &str) -> Result<Option<String>> {
         let Some(k) = self.key(path) else {
             return Ok(None);
         };
-        if let Some(d) = self.layout.dirs.get(&*k) {
-            return Ok(Some(d.spelled.clone()));
-        }
-        let Some(m) = self.owner(&k) else {
-            return Ok(None);
-        };
-        let Some(stored) = self.member(m)?.stored_path(path)? else {
-            return Ok(None);
-        };
-        if !self.ci {
-            return Ok(Some(stored));
-        }
-        // The components the rows make are spelled as in the rows (spec §7.4); the
-        // longest such ancestor exists, since the owner's path is one.
-        let mut end = k.len();
-        while let Some(slash) = k
-            .get(..end)
-            .and_then(|p| p.iter().rposition(|&b| b == b'/'))
-        {
-            if let Some(d) = k.get(..slash).and_then(|p| self.layout.dirs.get(p)) {
-                if let Some(rest) = stored.get(slash..) {
-                    return Ok(Some(format!("{}{rest}", d.spelled)));
-                }
-                break;
-            }
-            end = slash;
-        }
-        Ok(Some(stored))
+        Ok(self.stat(&k)?.map(|_| k.into_owned()))
     }
 
     pub(crate) fn list<B>(
@@ -821,75 +902,35 @@ impl Collection {
         // Before any archive is opened, as for an invalid `dir`.
         crate::index::check_after(after)?;
         let ci = self.ci;
-        let k = compared(dir, ci);
-        let made: &[(Vec<u8>, String)] = self
-            .layout
-            .dirs
-            .get(&k)
-            .map_or(&[], |d| d.children.as_slice());
-        let archive = match self.owner(&k) {
-            Some(m) => Some(self.member(m)?),
-            None => None,
-        };
-        let is_made = |name: &str| {
-            made.binary_search_by(|(key, _)| key.as_slice().cmp(&sort_key(name, ci)))
-                .is_ok()
-        };
-        // Files: the owner's, except names the rows make (those are directories).
-        let files_wanted = kinds != Some(Kind::Dir) && !matches!(after, Some((_, Kind::Dir)));
-        if let (true, Some(a)) = (files_wanted, &archive) {
-            let after_file = after.filter(|(_, k)| *k == Kind::File);
-            let flow = a.list_single(dir, Some(Kind::File), after_file, |name, st| {
-                if is_made(name) {
-                    return ControlFlow::Continue(());
-                }
-                f(name, st)
-            })?;
-            if flow.is_break() {
-                return Ok(flow);
+        let dir = searched(ci, dir);
+        let after_name = after.map(|(a, k)| (searched(ci, a), k));
+        let after = after_name.as_ref().map(|(a, k)| (&**a, *k));
+        let k = dir.as_bytes();
+        // An ancestor of rows (`U`, spec/collection.md §7.2): the names the rows make,
+        // all directories, and no archive is read. Rows do not overlap, so no archive
+        // has anything here to add.
+        if let (false, Some(d)) = (self.layout.owners.contains_key(k), self.layout.dirs.get(k)) {
+            if kinds == Some(Kind::File) {
+                return Ok(ControlFlow::Continue(()));
             }
-        }
-        if kinds == Some(Kind::File) {
+            // Directories come after every file, so resuming after a file lists them all.
+            let start = match after {
+                Some((a, Kind::Dir)) => d.children.partition_point(|m| m.as_str() <= a),
+                _ => 0,
+            };
+            for name in d.children.get(start..).unwrap_or_default() {
+                if let ControlFlow::Break(b) = f(name, Stat::Dir) {
+                    return Ok(ControlFlow::Break(b));
+                }
+            }
             return Ok(ControlFlow::Continue(()));
         }
-        // Directories: the owner's merged with the names the rows make, in key order;
-        // a name in both is listed once, as the rows spell it.
-        let after_dir = after.filter(|(_, k)| *k == Kind::Dir);
-        let mut i = match after_dir {
-            Some((a, _)) => {
-                let ak = sort_key(a, ci);
-                made.partition_point(|(key, _)| key.as_slice() <= ak.as_slice())
-            }
-            None => 0,
-        };
-        if let Some(a) = &archive {
-            let flow = a.list_single(dir, Some(Kind::Dir), after_dir, |name, st| {
-                let nk = sort_key(name, ci);
-                while let Some((key, made_name)) = made.get(i) {
-                    match key.as_slice().cmp(&nk) {
-                        std::cmp::Ordering::Less => {
-                            i += 1;
-                            f(made_name, Stat::Dir)?;
-                        }
-                        std::cmp::Ordering::Equal => {
-                            i += 1;
-                            return f(made_name, Stat::Dir);
-                        }
-                        std::cmp::Ordering::Greater => break,
-                    }
-                }
-                f(name, st)
-            })?;
-            if flow.is_break() {
-                return Ok(flow);
-            }
+        // A row's path or below it: its archive alone. A row path the archive lacks (or
+        // holds as a file) lists nothing, as the archive's own listing does.
+        match self.owner(k) {
+            Some(m) => self.member(m)?.list_single(&dir, kinds, after, f),
+            None => Ok(ControlFlow::Continue(())),
         }
-        for (_, name) in made.get(i..).unwrap_or_default() {
-            if let ControlFlow::Break(b) = f(name, Stat::Dir) {
-                return Ok(ControlFlow::Break(b));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
     }
 
     pub(crate) fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {

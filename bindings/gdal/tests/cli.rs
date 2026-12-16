@@ -440,14 +440,14 @@ fn case_insensitive_archive() {
     if !has_gdal_cli("case_insensitive_archive") {
         return;
     }
-    // Listings keep the stored spelling.
+    // Listings give the stored names, in lower case: the spelling `Dir` is not kept.
     let out = ok(
         Some(&f.plugins),
         &f.root,
         "gdal",
         &["vsi", "list", "/vsicorfs/ci.corfs/"],
     );
-    assert_eq!(out.trim(), "Dir");
+    assert_eq!(out.trim(), "dir");
     let out = ok(
         Some(&f.plugins),
         &f.root,

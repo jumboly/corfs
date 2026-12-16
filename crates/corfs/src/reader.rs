@@ -1,12 +1,12 @@
 use crate::collection::{Collection, DEFAULT_MAX_OPEN_ARCHIVES};
-use crate::index::{self, Index, enter_spelled};
+use crate::index::{self, Index};
 use crate::progress::{CHUNK, Progress, Reporter};
 use crate::remote::{BlockCache, FileSource, RangeSource, Remote, RemoteOptions};
-use crate::tree::{Closed, DirTracker, join, stem};
+use crate::tree::{Closed, DirTracker, join};
 use crate::{DirEntry, Error, Result, Stat, io_at};
 use corfs_core::{
     Cursor, Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, Table, crc32c, crc32c_append,
-    decode_key, fold_ascii, name_spelling, validate_path,
+    decode_key, fold_ascii, validate_path,
 };
 use memmap2::Mmap;
 use std::borrow::Cow;
@@ -266,8 +266,9 @@ impl Archive {
         with_index!(self, ix => Some(ix.header()), _c => None)
     }
 
-    /// Whether paths are looked up ignoring ASCII case (spec/format.md §6.4); for a
-    /// collection, its manifest's `case_insensitive`, which all its archives share.
+    /// Whether paths are stored in ASCII lower case and looked up ignoring ASCII case
+    /// (spec/format.md §6.4); for a collection, its manifest's `case_insensitive`,
+    /// which all its archives share.
     pub fn is_case_insensitive(&self) -> bool {
         with_index!(self, ix => ix.header().case_insensitive, c => c.case_insensitive())
     }
@@ -341,23 +342,17 @@ impl Archive {
         with_index!(self, ix => index::stat(ix, path), c => c.stat(path))
     }
 
-    /// The path of the entry at `path` as stored in the archive (which differs from
-    /// `path` only in ASCII case, in a case-insensitive archive). `""` is the root
-    /// directory.
-    ///
-    /// Cost: as [`stat`](Self::stat) in a case-sensitive archive (the stored path is
-    /// the one given). In a case-insensitive archive the stored spelling of each
-    /// ancestor directory is held by that directory's own entry (spec §6.4), so a path
-    /// of `n` components costs `n` lookups (plus one when it is a directory); remote,
-    /// up to one block fetch per path component (fewer when blocks are shared or
-    /// cached).
+    /// The path of the entry at `path` as stored in the archive, `None` if there is
+    /// none: `path` itself, or in a case-insensitive archive `path` in ASCII lower case
+    /// (such an archive keeps no other spelling, spec §6.4). `""` is the root
+    /// directory. Costs what [`stat`](Self::stat) costs.
     pub fn stored_path(&self, path: &str) -> Result<Option<String>> {
         with_index!(self, ix => index::stored_path(ix, path), c => c.stored_path(path))
     }
 
     /// Immediate children of `dir`: its files, then its subdirectories, each group in
-    /// key order (spec §6.2; not a mixed name order, and in a case-insensitive archive
-    /// `ab` comes before `a`). Names are as spelled in the archive.
+    /// key order (spec §6.2; by name bytewise, not a mixed name order). Names are as
+    /// stored: in a case-insensitive archive, in ASCII lower case.
     /// Remote: fetches only the blocks holding the listing.
     ///
     /// A building block that leaves the existence check to the caller (spec §6.5): a
@@ -448,9 +443,7 @@ impl Archive {
     /// The subtree is one contiguous range of keys, those starting with `dir/` (spec
     /// §6.2), so only the blocks holding it are read, plus at most the one before when
     /// the subtree starts on a block boundary (the root cannot tell whether that block
-    /// still holds some of it). In a case-insensitive archive the stored spelling of
-    /// each directory is looked up once as the scan enters it, as in `entries`; for
-    /// `dir` and its ancestors that is a lookup outside the subtree.
+    /// still holds some of it).
     pub fn entries_in(&self, dir: &str) -> Result<Entries<'_>> {
         let local = self.local()?;
         let mut e = Entries::new(local);
@@ -478,8 +471,7 @@ impl Archive {
 
     /// [`verify`](Self::verify) with progress reports and cancellation (see
     /// [`Progress`] for when `progress` is called; `total_files` is the header's file
-    /// count). Paths in the reports are as in `verify`'s messages: in a
-    /// case-insensitive archive the parent directories appear folded. A cancelled
+    /// count). Paths in the reports are as stored. A cancelled
     /// check fails with an error for which [`Error::is_cancelled`] is true; the archive
     /// is only ever read.
     pub fn verify_with_progress(
@@ -567,8 +559,6 @@ impl Local {
         let mut prev: Vec<u8> = Vec::new();
         // `prev[..prev_parent]` is the previous key's parent, which decode_key accepted.
         let mut prev_parent = 0;
-        // Ancestors and conflicts are judged by paths as searched (folded in a
-        // case-insensitive archive, spec §6.4).
         let mut tree = DirTracker::new(ci);
         let mut closed = Vec::new();
         let mut files: u64 = 0;
@@ -600,17 +590,11 @@ impl Local {
                         "keys not strictly increasing across blocks",
                     ));
                 }
+                // In a case-insensitive archive this also refuses upper-case ASCII, which
+                // the ordinary reader never looks for (spec §6.4).
                 let d = decode_key(key, ci, &prev[..prev_parent]).map_err(|c| at(key_at(), c))?;
-                // Two keys equal up to 0xFE are adjacent: one folded path, twice.
-                let id = &key[..d.parent.len() + 1 + stem(d.key_name).len()];
-                if ci && prev.starts_with(id) {
-                    return Err(corrupt(
-                        key_at(),
-                        "two entries with the same path ignoring case",
-                    ));
-                }
                 let path_at = || {
-                    let p = [d.parent, d.spelling.as_bytes()].concat();
+                    let p = [d.parent, d.name.as_bytes()].concat();
                     format!("{} (in index block {i})", String::from_utf8_lossy(&p))
                 };
                 let conflict = |c: crate::tree::Conflict| {
@@ -629,7 +613,7 @@ impl Local {
                     cur_parent_len = cur.len();
                 }
                 cur.truncate(cur_parent_len);
-                cur.push_str(d.spelling);
+                cur.push_str(d.name);
                 match d.kind {
                     Kind::File => {
                         let (s, end) = range(&e, len).map_err(|c| at(path_at(), c))?;
@@ -637,7 +621,7 @@ impl Local {
                         if crc_reporting(data, &mut rep, &cur, true)? != e.crc32c {
                             return Err(at(path_at(), corfs_core::Error::ChecksumMismatch));
                         }
-                        tree.add_file(d.key_name);
+                        tree.add_file(d.name.as_bytes());
                         files += 1;
                         rep.file(&cur)?;
                     }
@@ -648,7 +632,7 @@ impl Local {
                                 "directory entry with a non-zero extent",
                             ));
                         }
-                        tree.add_dir_entry(d.key_name).map_err(conflict)?;
+                        tree.add_dir_entry(d.name.as_bytes()).map_err(conflict)?;
                         rep.report(&cur)?;
                     }
                 }
@@ -734,9 +718,13 @@ pub(crate) fn crc_reporting<F: FnMut(&Progress<'_>) -> ControlFlow<()>>(
 /// Every directory that has entries beneath it must have a directory entry (spec §6.3).
 fn check_closed(closed: &mut Vec<Closed>) -> Result<()> {
     for c in closed.drain(..) {
-        if let Some(s) = c.subdirs.iter().find(|s| c.entries.find(stem(s)).is_none()) {
+        if let Some(s) = c
+            .subdirs
+            .iter()
+            .find(|s| c.entries.find(s, false).is_none())
+        {
             return Err(Error::Corrupt {
-                at: String::from_utf8_lossy(&join(&c.path, name_spelling(s))).into_owned(),
+                at: String::from_utf8_lossy(&join(&c.path, s)).into_owned(),
                 cause: corfs_core::Error::Corrupt("directory has entries but no directory entry"),
             });
         }
@@ -770,10 +758,7 @@ pub enum Entry<'p, 'a> {
 
 /// Sequential scan of every entry in key order; a lending iterator like [`Cursor`], so
 /// paths are not allocated per entry. Every key is decoded with full validation.
-///
-/// Paths are as spelled in the archive. In a case-insensitive archive keys hold only
-/// folded parents (spec §6.4), so each directory's spelling is looked up once each
-/// time the scan enters it (one lookup per directory, not per entry).
+/// Paths are as stored (in ASCII lower case, in a case-insensitive archive).
 pub struct Entries<'a> {
     archive: &'a Local,
     next_block: usize,
@@ -784,14 +769,10 @@ pub struct Entries<'a> {
     prefix: Vec<u8>,
     /// The next block loaded is the first of the scan: start at the prefix within it.
     seek: bool,
-    /// Parent prefix of the previous key, already validated, and the length of its
-    /// spelled form at the start of `path`: consecutive keys mostly share their parent,
-    /// which then is neither validated nor copied again.
+    /// Parent prefix of the previous key, already validated and at the start of
+    /// `path`: consecutive keys mostly share their parent, which then is neither
+    /// validated nor copied again.
     parent: Vec<u8>,
-    parent_path_len: usize,
-    /// The current parent directory as searched and as spelled (equal lengths).
-    dir: Vec<u8>,
-    dir_spelled: Vec<u8>,
     path: String,
 }
 
@@ -805,9 +786,6 @@ impl<'a> Entries<'a> {
             prefix: Vec::new(),
             seek: false,
             parent: Vec::new(),
-            parent_path_len: 0,
-            dir: Vec::new(),
-            dir_spelled: Vec::new(),
             path: String::new(),
         }
     }
@@ -879,26 +857,11 @@ impl<'a> Entries<'a> {
             // leave a stale prefix for the next key.
             self.parent.clear();
             self.path.clear();
-            self.parent_path_len = 0;
-            if ci {
-                enter_spelled(
-                    self.archive,
-                    d.parent_dir(),
-                    &mut self.dir,
-                    &mut self.dir_spelled,
-                )?;
-                self.path.push_str(utf8(&self.dir_spelled)?);
-                if !self.path.is_empty() {
-                    self.path.push('/');
-                }
-            } else {
-                self.path.push_str(utf8(d.parent)?);
-            }
-            self.parent_path_len = self.path.len();
+            self.path.push_str(utf8(d.parent)?);
             self.parent.extend_from_slice(d.parent);
         }
-        self.path.truncate(self.parent_path_len);
-        self.path.push_str(d.spelling);
+        self.path.truncate(self.parent.len());
+        self.path.push_str(d.name);
         let path = self.path.as_str();
         Ok(Some(match d.kind {
             Kind::File => Entry::File {

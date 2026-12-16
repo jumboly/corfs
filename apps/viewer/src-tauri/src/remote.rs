@@ -316,15 +316,11 @@ mod tests {
     #[test]
     fn a_collection_by_url() {
         let dir = tempfile::tempdir().unwrap();
-        let base = pack(
-            dir.path(),
-            "base.corfs",
-            &[("a/x.txt", b"base"), ("b.txt", b"b")],
-            false,
-        );
-        let a = pack(dir.path(), "a-v2.corfs", &[("a/x.txt", b"v2")], false);
+        // Rows do not overlap (spec/collection.md): each archive owns one subtree.
+        let a = pack(dir.path(), "a.corfs", &[("a/x.txt", b"ax")], false);
+        let b = pack(dir.path(), "b.corfs", &[("b/y.txt", b"by")], false);
         let m =
-            crate::testutil::manifest(dir.path(), "m.corfs.json", &[("", &base), ("a", &a)], false);
+            crate::testutil::manifest(dir.path(), "m.corfs.json", &[("a", &a), ("b", &b)], false);
         let s = Server::start(m.clone());
         let reg = crate::registry::Registry::default();
         let url = format!("{}?tok=1", s.url("m.corfs.json"));
@@ -336,9 +332,12 @@ mod tests {
         assert_eq!(o.stats().unwrap().requests, 1, "the manifest only");
         assert_eq!(
             o.archive.get("a/x.txt").unwrap().as_deref(),
-            Some(&b"v2"[..])
+            Some(&b"ax"[..])
         );
-        assert_eq!(o.archive.get("b.txt").unwrap().as_deref(), Some(&b"b"[..]));
+        assert_eq!(
+            o.archive.get("b/y.txt").unwrap().as_deref(),
+            Some(&b"by"[..])
+        );
         assert_eq!(s.requests(), o.stats().unwrap().requests);
         assert_eq!(
             crate::source::local(&o.archive).err().unwrap().kind,

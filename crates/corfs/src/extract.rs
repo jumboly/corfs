@@ -2,7 +2,7 @@ use crate::progress::{CHUNK, Progress, Reporter};
 use crate::reader::crc_reporting;
 use crate::tree::{Conflict, DirTracker, split_parent};
 use crate::{Archive, Entry, Error, Result, Stat, io_at};
-use corfs_core::{fold_ascii, validate_path};
+use corfs_core::validate_path;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 /// to the same name therefore fail with an error instead of one silently replacing
 /// the other.
 ///
-/// Names are restored as spelled in the archive (also in a case-insensitive one).
+/// Names are written as stored in the archive: in ASCII lower case for a
+/// case-insensitive one, which keeps no other spelling (spec §6.4).
 ///
 /// A failed extract leaves whatever it wrote so far in `out_dir`; remove it before
 /// retrying. `archive` must be local ([`Error::Unsupported`] otherwise).
@@ -68,7 +69,8 @@ pub fn extract_dir_with_progress(
     let mut entries = archive.entries_in(dir)?;
     let total = archive.file_count().filter(|_| dir.is_empty());
     let mut rep = Reporter::new(progress, total);
-    // Paths below `dir` start with it and a '/' (folding keeps lengths).
+    // Paths below `dir` start with it (folded, in a case-insensitive archive: folding
+    // keeps lengths) and a '/'.
     let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
     match fs::symlink_metadata(out_dir) {
         Ok(m) if m.is_dir() => {
@@ -100,9 +102,6 @@ pub fn extract_dir_with_progress(
     // The same walk as the writer's: directories open along the current path are
     // created once when first entered, so finding one that exists means two archive
     // paths clash on this filesystem (or interference).
-    // Tracked by path as searched (folded in a case-insensitive archive), so a
-    // directory and its spelled path are matched the way the archive matches them.
-    let ci = archive.is_case_insensitive();
     let mut tree = DirTracker::new(false);
     let mut closed = Vec::new();
     let mut count = 0;
@@ -138,15 +137,8 @@ pub fn extract_dir_with_progress(
                 return Err(corrupt(corfs_core::Error::ChecksumMismatch));
             }
         }
-        let mut searched = path.as_bytes().to_vec();
-        if ci {
-            fold_ascii(&mut searched);
-        }
         let (parent, name) = split_parent(path.as_bytes());
-        let (s_parent, s_name) = split_parent(&searched);
-        let opened = tree
-            .enter(s_parent, parent, &mut closed)
-            .map_err(conflict)?;
+        let opened = tree.enter(parent, parent, &mut closed).map_err(conflict)?;
         closed.clear();
         let mut target: PathBuf = out_dir.to_path_buf();
         let dirs: Vec<&[u8]> = if parent.is_empty() {
@@ -164,7 +156,7 @@ pub fn extract_dir_with_progress(
         target.push(utf8(name));
         match file {
             Some((data, _)) => {
-                tree.add_file(s_name);
+                tree.add_file(name);
                 let mut f = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -180,10 +172,10 @@ pub fn extract_dir_with_progress(
             }
             None => {
                 // A directory with entries beneath it was created when they came by.
-                if !tree.has_subdir(s_name) {
+                if !tree.has_subdir(name) {
                     fs::create_dir(&target).map_err(|e| at(&target, full, e))?;
                 }
-                tree.add_dir_entry(s_name).map_err(conflict)?;
+                tree.add_dir_entry(name).map_err(conflict)?;
                 rep.report(full)?;
             }
         }

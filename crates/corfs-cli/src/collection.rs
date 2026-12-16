@@ -13,6 +13,9 @@ use std::path::{Component, Path, PathBuf};
 /// Longest archive reference (spec/collection.md §4).
 const MAX_REFERENCE_LEN: usize = 4095;
 
+/// How many entries outside an archive's rows `check` names.
+const SHOWN: usize = 5;
+
 /// Whether a path or URL names a collection manifest rather than an archive: it ends
 /// in `.json`, ASCII case ignored; a URL (anything with `://`) is looked at before its
 /// first `?` or `#`, while in a file path those are plain characters. The rule of
@@ -79,7 +82,7 @@ pub fn info(manifest: &Path, out: &mut impl Write) -> Result<()> {
         m.rows.len()
     )?;
     let case = if m.case_insensitive {
-        "insensitive (ASCII A-Z; names keep their spelling)"
+        "insensitive (ASCII A-Z; paths stored in lower case)"
     } else {
         "sensitive"
     };
@@ -126,10 +129,11 @@ pub struct Checked {
 
 /// Opens every archive of the manifest and checks it against its rows (spec/collection.md
 /// §5: size, root CRC, case mode; opening also checks the archive's header and root),
-/// and with `full` verifies it as `corfs verify` does. Each problem is reported on
-/// stderr with its archive and rows, and fails the check at the end, so that one run
-/// shows them all. Rows whose archive has nothing below their path are reported as
-/// warnings only: a row may stand for a subtree that is empty for now.
+/// looks for entries outside its rows (§6, the archive's extent; only the directories
+/// above the rows are listed), and with `full` verifies it as `corfs verify` does. Each problem is
+/// reported on stderr with its archive and rows, and fails the check at the end, so
+/// that one run shows them all. Rows whose archive has nothing below their path are
+/// reported as warnings only: a row may stand for a subtree that is empty for now.
 pub fn check(manifest: &Path, full: bool) -> Result<Checked> {
     if full && as_url(manifest).is_some() {
         return Err(invalid(
@@ -203,6 +207,26 @@ fn check_archive(
     if !why.is_empty() {
         return Err(Error::Collection(why.join("; ")));
     }
+    // One more than is shown, to tell whether there are more without reading on.
+    let outside = m.out_of_place(&row.archive, &a, SHOWN + 1)?;
+    if !outside.is_empty() {
+        let shown: Vec<String> = outside
+            .iter()
+            .take(SHOWN)
+            .map(|p| format!("{p:?}"))
+            .collect();
+        return Err(Error::Collection(format!(
+            "it holds entries outside its rows (spec/collection.md §6: an archive holds \
+             only what is below the rows that name it, and the directories leading \
+             there): {}{}",
+            shown.join(", "),
+            if outside.len() > SHOWN {
+                ", and more"
+            } else {
+                ""
+            }
+        )));
+    }
     if full {
         a.verify()?;
     }
@@ -230,7 +254,9 @@ fn hollow(a: &Archive, path: &str) -> Result<Option<&'static str>> {
                 "only an empty directory at the row's path"
             })
         }
-        Some(Stat::File(_)) => Some("a file at the row's path, which the row hides"),
+        // Refused above as an entry outside the rows; kept so that the match needs no
+        // reasoning about the order of the checks.
+        Some(Stat::File(_)) => Some("a file at the row's path"),
         None => Some("nothing at or below the row's path"),
     })
 }
@@ -407,13 +433,21 @@ pub fn create(out: &Path, args: &[String], rows_from: Option<&Path>) -> Result<C
             root_crc32c: crc,
         });
     }
+    let case_insensitive = first.is_some_and(|(_, ci)| ci);
+    if case_insensitive {
+        // A case-insensitive manifest holds its row paths in lower case, as its
+        // archives hold theirs (spec/collection.md §6); any spelling may be given.
+        for r in &mut rows {
+            r.path.make_ascii_lowercase();
+        }
+    }
     let m = Manifest {
-        case_insensitive: first.is_some_and(|(_, ci)| ci),
+        case_insensitive,
         rows,
     };
     let text = m.to_json();
-    // The rules between rows (duplicates, spellings) are the parser's; nothing is
-    // written unless it accepts the text.
+    // The rules between rows (duplicates, also of paths equal ignoring case) are the
+    // parser's; nothing is written unless it accepts the text.
     Manifest::parse(text.as_bytes())
         .map_err(|e| invalid(format!("the rows do not make a valid manifest: {e}")))?;
     let mut f = fs::OpenOptions::new()
