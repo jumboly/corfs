@@ -800,15 +800,14 @@ fn serve_dir(root: std::path::PathBuf) -> String {
     format!("http://{addr}/")
 }
 
-/// spec/collection.md §11.1: a base and a newer region in a subdirectory.
+/// spec/collection.md §11.1: a base and a newer region in a subdirectory. The base
+/// holds nothing under the region's path (double ownership, §6).
 fn osaka(t: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let base = t.join("base-v1.corfs");
     pack_tree(
         t,
         &base,
         &[
-            ("map/kinki/osaka/roads.shp", "old roads"),
-            ("map/kinki/osaka/old.shp", "old"),
             ("map/kinki/kyoto/roads.shp", "kyoto"),
             ("readme.txt", "read me"),
         ],
@@ -952,7 +951,7 @@ fn collection_create_check_and_read() {
     ];
     for (cmd, out) in runs {
         if cmd == "check" {
-            assert_eq!(ok(out), "ok: 2 rows, 2 archives, 6 files verified\n");
+            assert_eq!(ok(out), "ok: 2 rows, 2 archives, 4 files verified\n");
             continue;
         }
         let err = fails_cleanly(out, cmd);
@@ -1131,6 +1130,71 @@ fn collection_check_catches_missing_and_mismatched_archives() {
     // A reading command fails on first use of the missing archive, not with "no file".
     let err = fails_cleanly(corfs(&[&"cat", &m, &"readme.txt"]), "cat missing");
     assert!(err.contains("base-v1.corfs"), "{err}");
+}
+
+/// spec/collection.md §6: a base that still holds the region's entries is double
+/// ownership. `create` refuses it (and leaves no manifest), and `check` refuses a
+/// manifest written any other way.
+#[test]
+fn collection_create_and_check_reject_double_ownership() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let base = t.join("base-v1.corfs");
+    pack_tree(
+        t,
+        &base,
+        &[
+            ("map/kinki/osaka/roads.shp", "old roads"),
+            ("map/kinki/osaka/old.shp", "old"),
+            ("map/kinki/kyoto/roads.shp", "kyoto"),
+            ("readme.txt", "read me"),
+        ],
+        &[],
+        &[],
+    );
+    let region = t.join("osaka-v2.corfs");
+    pack_tree(
+        t,
+        &region,
+        &[
+            ("map/kinki/osaka/roads.shp", "new roads"),
+            ("map/kinki/osaka/rail.shp", "rail"),
+        ],
+        &[],
+        &[],
+    );
+    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
+    let m = t.join("m.corfs.json");
+    let err = fail(corfs(&[
+        &"collection",
+        &"create",
+        &m,
+        &row("", &base),
+        &row("map/kinki/osaka", &region),
+    ]));
+    assert!(err.contains("double ownership"), "{err}");
+    assert!(err.contains("map/kinki/osaka/old.shp"), "{err}");
+    assert!(!m.exists(), "a refused create leaves no manifest");
+
+    // The same rows written by hand: check reports the hidden entries.
+    let row_of = |p: &str, a: &Path| {
+        let h = *corfs::Archive::open_mapped(a).unwrap().header().unwrap();
+        corfs::collection::Row {
+            path: p.to_owned(),
+            archive: a.file_name().unwrap().to_string_lossy().into_owned(),
+            size: h.archive_length,
+            root_crc32c: h.root.crc32c,
+        }
+    };
+    let text = corfs::collection::Manifest {
+        case_insensitive: false,
+        rows: vec![row_of("", &base), row_of("map/kinki/osaka", &region)],
+    }
+    .to_json();
+    fs::write(&m, text).unwrap();
+    let err = fail(corfs(&[&"collection", &"check", &m]));
+    assert!(err.contains("double ownership"), "{err}");
+    assert!(err.contains("map/kinki/osaka/roads.shp"), "{err}");
 }
 
 /// spec/collection.md §11.2: regions made apart, joined by `corfs merge`, the rows

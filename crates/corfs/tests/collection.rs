@@ -945,6 +945,142 @@ fn merging_regions_changes_nothing_read() {
     }
 }
 
+// ---- Double ownership (spec/collection.md §6) -------------------------------------------
+
+/// The double-owned entries of `p`'s archive in the manifest `text`, as
+/// (path, owning row) pairs.
+fn double_owned(dir: &Path, text: &str, p: &Packed) -> Vec<(String, String)> {
+    let m = Manifest::parse(text.as_bytes()).unwrap();
+    let a = Archive::open_mapped(&dir.join(&p.name)).unwrap();
+    m.double_owned(&p.name, &a)
+        .unwrap()
+        .into_iter()
+        .map(|h| (h.path, h.owner))
+        .collect()
+}
+
+#[test]
+fn double_ownership_is_found_in_the_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    // The §11.1 shape before the rule: the base still holds the region's entries.
+    let base = pack_tree(
+        d,
+        "base.corfs",
+        &tree(&[
+            ("map/kinki/osaka/roads.shp", Some("old roads")),
+            ("map/kinki/osaka/old.shp", Some("old")),
+            ("map/kinki/kyoto/roads.shp", Some("kyoto")),
+            ("readme.txt", Some("readme")),
+        ]),
+        false,
+        200,
+    );
+    let osaka = pack_tree(
+        d,
+        "osaka.corfs",
+        &tree(&[
+            ("map/kinki/osaka/roads.shp", Some("new roads")),
+            ("map/kinki/osaka/rail.shp", Some("rail")),
+        ]),
+        false,
+        200,
+    );
+    let text = manifest(false, &[("", &base), ("map/kinki/osaka", &osaka)]);
+    assert_eq!(
+        double_owned(d, &text, &base),
+        [
+            ("map/kinki/osaka/old.shp".into(), "map/kinki/osaka".into()),
+            ("map/kinki/osaka/roads.shp".into(), "map/kinki/osaka".into()),
+        ]
+    );
+    // The region's own archive holds only what its row owns (and the directories
+    // on the way to it, which are not double ownership).
+    assert_eq!(double_owned(d, &text, &osaka), []);
+}
+
+#[test]
+fn double_ownership_disjoint_rows_are_clean() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    // The new §11.1 shape: the base holds nothing under the region's path, and the
+    // region's archive reaches its subtree through ancestor directory entries.
+    let base = pack_tree(
+        d,
+        "base.corfs",
+        &tree(&[
+            ("map/kinki/kyoto/roads.shp", Some("kyoto")),
+            ("readme.txt", Some("readme")),
+            // A directory entry alone at the row's path states the same directory.
+            ("map/kinki/osaka", None),
+        ]),
+        false,
+        200,
+    );
+    let osaka = pack_tree(
+        d,
+        "osaka.corfs",
+        &tree(&[("map/kinki/osaka/roads.shp", Some("new roads"))]),
+        false,
+        200,
+    );
+    let text = manifest(false, &[("", &base), ("map/kinki/osaka", &osaka)]);
+    assert_eq!(double_owned(d, &text, &base), []);
+    assert_eq!(double_owned(d, &text, &osaka), []);
+}
+
+#[test]
+fn double_ownership_a_file_at_a_row_path_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let base = pack_tree(
+        d,
+        "base.corfs",
+        &tree(&[
+            ("d/b", Some("a file where a row puts a directory")),
+            ("d/z", Some("z")),
+        ]),
+        false,
+        200,
+    );
+    let row = pack_tree(d, "row.corfs", &tree(&[("d/b/in", Some("in"))]), false, 200);
+    let text = manifest(false, &[("", &base), ("d/b", &row)]);
+    assert_eq!(
+        double_owned(d, &text, &base),
+        [("d/b".into(), "d/b".into())]
+    );
+    assert_eq!(double_owned(d, &text, &row), []);
+}
+
+#[test]
+fn double_ownership_ignoring_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let base = pack_tree(
+        d,
+        "base.corfs",
+        &tree(&[
+            ("Tiles/14/x", Some("held by the base, owned by the row")),
+            ("Tiles/README", Some("the base's own")),
+        ]),
+        true,
+        200,
+    );
+    let region = pack_tree(
+        d,
+        "region.corfs",
+        &tree(&[("tiles/14/y", Some("y"))]),
+        true,
+        200,
+    );
+    let text = manifest(true, &[("", &base), ("tiles/14", &region)]);
+    assert_eq!(
+        double_owned(d, &text, &base),
+        [("Tiles/14/x".into(), "tiles/14".into())]
+    );
+    assert_eq!(double_owned(d, &text, &region), []);
+}
+
 // ---- Archives that do not match the manifest -------------------------------------------
 
 fn collection_error(e: Error) -> String {

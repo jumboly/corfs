@@ -28,7 +28,7 @@ from test_compare import check_archive
 import corfs
 from corfs import Entry, Kind, ListKinds, Stat
 from corfs import _format as F
-from corfs._collection import parse_manifest, resolve_url
+from corfs._collection import double_owned, parse_manifest, resolve_url
 
 COLLECTION_MODES = ["mapped", "unmapped", "http", "remote"]
 
@@ -62,6 +62,23 @@ def open_collection(request: pytest.FixtureRequest, http: RangeServer) -> Iterat
         a.close()
 
 
+def write_manifest(root: Path, rows: list[tuple[str, str]], ci: bool) -> Path:
+    """Write ``root/m.corfs.json`` for ``rows`` directly, without the CLI's check:
+    for tests of the reading rules on collections a check would refuse (the
+    double ownership of section 6, which the reader's rules still answer for)."""
+    out = []
+    for p, name in rows:
+        data = (root / name).read_bytes()
+        h = F.parse_header(data[:64], len(data))
+        out.append(
+            {"path": p, "archive": name, "size": h.archive_length, "root_crc32c": h.root.crc32c}
+        )
+    m = {"format": "corfs-collection", "version": 1, "case_insensitive": ci, "rows": out}
+    path = root / "m.corfs.json"
+    path.write_text(json.dumps(m), encoding="utf-8")
+    return path
+
+
 def make_collection(
     root: Path,
     archives: dict[str, Tree],
@@ -69,16 +86,20 @@ def make_collection(
     *,
     ci: bool = False,
     block_size: int | None = 512,
+    checked: bool = True,
 ) -> Path:
     """Pack each tree into ``root/<name>`` and write ``root/m.corfs.json`` with the rows
-    ``(path, archive name)`` using the CLI."""
+    ``(path, archive name)``, using the CLI (which checks the collection, section 6)
+    unless ``checked`` is false."""
     root.mkdir(parents=True, exist_ok=True)
     for name, t in archives.items():
         out = root / name
         out.parent.mkdir(parents=True, exist_ok=True)
         pack(t, out, block_size=block_size, ignore_case=ci)
-    run_cli("collection", "create", "m.corfs.json", *[f"{p}={a}" for p, a in rows], cwd=root)
-    return root / "m.corfs.json"
+    if checked:
+        run_cli("collection", "create", "m.corfs.json", *[f"{p}={a}" for p, a in rows], cwd=root)
+        return root / "m.corfs.json"
+    return write_manifest(root, rows, ci)
 
 
 def test_split_matches_the_whole(tmp_path: Path, open_collection: OpenCollection) -> None:
@@ -146,7 +167,10 @@ def test_replacement_rules(tmp_path: Path, open_collection: OpenCollection) -> N
         "asdir.corfs": as_dir,
         "elsewhere.corfs": elsewhere,
     }
-    m = make_collection(tmp_path / "c", archives, rows)
+    # The base holds the rows' subtrees: double ownership (section 6), which a check
+    # refuses. The reading rules still answer for it, so the manifest is written
+    # without the CLI's check.
+    m = make_collection(tmp_path / "c", archives, rows, checked=False)
     want = base.without("d1").without("top.txt").without("d3/hole").merged(new).merged(as_dir)
     want.add_dir("d3/hole")
     a = open_collection(m)
@@ -170,7 +194,9 @@ def test_no_root_row(tmp_path: Path, open_collection: OpenCollection) -> None:
     rows = [("d0", "a.corfs"), ("d1/x/y", "b.corfs")]
     sub_b = Tree()
     sub_b.add_file("d1/x/y/z", b"z")
-    m = make_collection(tmp_path / "c", {"a.corfs": t, "b.corfs": sub_b}, rows)
+    # a.corfs holds entries under b.corfs's row: double ownership, written unchecked
+    # as in test_replacement_rules.
+    m = make_collection(tmp_path / "c", {"a.corfs": t, "b.corfs": sub_b}, rows, checked=False)
     want = t.subtree("d0").merged(sub_b)
     a = open_collection(m)
     assert a.read_dir("") == [Entry("d0", Kind.DIR, 0), Entry("d1", Kind.DIR, 0)]
@@ -231,9 +257,9 @@ def test_same_archive_rows_see_only_what_they_own(
 
 
 def test_spec_example_11_1(tmp_path: Path, open_collection: OpenCollection) -> None:
+    # Section 11.1: the base holds nothing under osaka (no double ownership, section
+    # 6); replacing the region is a new osaka archive and a rebuilt base.
     base = Tree()
-    base.add_file("map/kinki/osaka/roads.shp", b"old roads")
-    base.add_file("map/kinki/osaka/old.shp", b"old")
     base.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
     base.add_file("readme.txt", b"readme")
     osaka = Tree()
@@ -255,6 +281,52 @@ def test_spec_example_11_1(tmp_path: Path, open_collection: OpenCollection) -> N
         Entry("rail.shp", Kind.FILE, 4),
         Entry("roads.shp", Kind.FILE, 9),
     ]
+
+
+def test_double_owned_is_found_by_the_check(tmp_path: Path) -> None:
+    """Section 6: entries another row owns are reported by ``double_owned`` and by
+    ``corfs collection check``; a disjoint collection has none."""
+    base = Tree()
+    base.add_file("map/kinki/osaka/roads.shp", b"old roads")
+    base.add_file("map/kinki/osaka/old.shp", b"old")
+    base.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
+    osaka = Tree()
+    osaka.add_file("map/kinki/osaka/roads.shp", b"new roads")
+    osaka.add_file("map/kinki/osaka/rail.shp", b"rail")
+    rows = [("", "base-v1.corfs"), ("map/kinki/osaka", "osaka-v2.corfs")]
+    root = tmp_path / "c"
+    m = make_collection(root, {"base-v1.corfs": base, "osaka-v2.corfs": osaka}, rows, checked=False)
+    manifest = parse_manifest(m.read_bytes())
+    archives = {
+        name: corfs.Archive.open_mapped(root / name) for name in ("base-v1.corfs", "osaka-v2.corfs")
+    }
+    try:
+        found = double_owned(manifest, archives)
+    finally:
+        for a in archives.values():
+            a.close()
+    assert sorted(found) == [
+        ("base-v1.corfs", "map/kinki/osaka/old.shp", "map/kinki/osaka"),
+        ("base-v1.corfs", "map/kinki/osaka/roads.shp", "map/kinki/osaka"),
+    ]
+    with pytest.raises(AssertionError, match="double ownership"):
+        run_cli("collection", "check", m)
+
+    # The same rows over disjoint archives: nothing is double-owned.
+    clean = Tree()
+    clean.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
+    root2 = tmp_path / "d"
+    m2 = make_collection(root2, {"base-v1.corfs": clean, "osaka-v2.corfs": osaka}, rows)
+    manifest2 = parse_manifest(m2.read_bytes())
+    archives2 = {
+        name: corfs.Archive.open_mapped(root2 / name)
+        for name in ("base-v1.corfs", "osaka-v2.corfs")
+    }
+    try:
+        assert double_owned(manifest2, archives2) == []
+    finally:
+        for a in archives2.values():
+            a.close()
 
 
 def test_case_insensitive_spellings(tmp_path: Path, open_collection: OpenCollection) -> None:
@@ -307,6 +379,7 @@ def test_row_names_merge_into_listings(tmp_path: Path, open_collection: OpenColl
         tmp_path / "c",
         {"base.corfs": base, "row.corfs": rowt},
         [("", "base.corfs"), ("d/b", "row.corfs"), ("d/d", "row.corfs")],
+        checked=False,  # the file at d/b in the base is double ownership (section 6)
     )
     a = open_collection(m)
     want = [
@@ -673,7 +746,9 @@ def tiles(regions_xy: list[tuple[int, int]], seed: int) -> Tree:
 
 def test_collection_request_counts(tmp_path: Path) -> None:
     """The cases of ``docs/roadmap.md`` section 10 (Rust: 3, 1, 3, 0, 2, 2, 0, 0)."""
-    base = tiles([(0, 0), (1, 0), (2, 0)], 1)
+    # The base holds nothing under the region's row (double ownership, section 6);
+    # no measured operation read the base's copies there.
+    base = tiles([(0, 0), (2, 0)], 1)
     reg = tiles([(1, 0)], 2)
     root = tmp_path / "c"
     m = make_collection(

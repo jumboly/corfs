@@ -335,7 +335,7 @@
   - CLI（2026-12-13）: `corfs collection create MANIFEST [PATH=ARCHIVE]... [--rows-from FILE|-]` はアーカイブのヘッダーから `size`・`root_crc32c` を埋め、
     マニフェストからの相対参照（仕様 4 節で表せない場所・名前はエラー）で、正規の順序（同じ行から同じバイト列）に書く。大小文字のモードが混ざればエラー、
     既存の出力は上書きしない（`pack` と同じ）。書いた後で読み直して `check` と同じ照合をし、失敗すれば消す。行を推測する機能は無い。
-    `corfs collection check MANIFEST [--full]` は全アーカイブを開いて仕様 5 節の照合をし、問題をアーカイブと行を添えてすべて報告して非ゼロで終わる
+    `corfs collection check MANIFEST [--full]` は全アーカイブを開いて仕様 5 節の照合をし、全項目を走査して二重所有（仕様 6 節）も報告し、問題をアーカイブと行を添えてすべて報告して非ゼロで終わる
     （`--full` は各アーカイブの `verify`。ローカルのマニフェストのみ）。行のパスの配下にアーカイブの中身が無い行は警告（`create` でも出る）。
     `info`・`list DIR`・`cat` はマニフェスト（名前が `.json` で終わるもの。ビューアーと同じ規則）を受け付け、全件の `list`・`verify`・`extract`・`diff`・`merge` は
     理由を示して拒否する。基盤に足したのは `Manifest::to_json` だけ。

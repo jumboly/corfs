@@ -126,10 +126,11 @@ pub struct Checked {
 
 /// Opens every archive of the manifest and checks it against its rows (spec/collection.md
 /// §5: size, root CRC, case mode; opening also checks the archive's header and root),
-/// and with `full` verifies it as `corfs verify` does. Each problem is reported on
-/// stderr with its archive and rows, and fails the check at the end, so that one run
-/// shows them all. Rows whose archive has nothing below their path are reported as
-/// warnings only: a row may stand for a subtree that is empty for now.
+/// scans every entry for double ownership (§6: an entry another row owns, and so
+/// hides), and with `full` verifies it as `corfs verify` does. Each problem is
+/// reported on stderr with its archive and rows, and fails the check at the end, so
+/// that one run shows them all. Rows whose archive has nothing below their path are
+/// reported as warnings only: a row may stand for a subtree that is empty for now.
 pub fn check(manifest: &Path, full: bool) -> Result<Checked> {
     if full && as_url(manifest).is_some() {
         return Err(invalid(
@@ -202,6 +203,31 @@ fn check_archive(
     }
     if !why.is_empty() {
         return Err(Error::Collection(why.join("; ")));
+    }
+    let hidden = m.double_owned(&row.archive, &a)?;
+    if !hidden.is_empty() {
+        let shown: Vec<String> = hidden
+            .iter()
+            .take(5)
+            .map(|h| format!("{:?} (row {:?})", h.path, h.owner))
+            .collect();
+        let more = hidden.len() - shown.len();
+        return Err(Error::Collection(format!(
+            "it holds {} {} another row owns and so hides (double ownership, \
+             spec/collection.md §6): {}{}",
+            hidden.len(),
+            if hidden.len() == 1 {
+                "entry"
+            } else {
+                "entries"
+            },
+            shown.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        )));
     }
     if full {
         a.verify()?;

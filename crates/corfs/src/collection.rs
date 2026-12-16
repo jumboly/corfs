@@ -156,6 +156,73 @@ impl Manifest {
     }
 }
 
+/// One entry held by an archive that does not own it (spec/collection.md §6: double
+/// ownership). The entry is never read — the owner's archive alone answers its
+/// path — so its presence means the archive holds more than its rows show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoubleOwned {
+    /// The reference of the archive that holds the entry.
+    pub archive: String,
+    /// The entry's path, as spelled in that archive.
+    pub path: String,
+    /// The path of the row that owns `path`, as spelled in the manifest.
+    pub owner: String,
+}
+
+impl Manifest {
+    /// The double-owned entries of one archive of this manifest (spec/collection.md
+    /// §6): the entries of `archive` — opened from `reference`, and already checked
+    /// against its row (§5) — whose owner is a row of another archive. A directory
+    /// entry at a path the rows make (`V`, §7) is not double ownership: it states
+    /// the same directory, and an archive holding complete paths reaches its own
+    /// subtree through such entries. An entry no row covers is not either; it is
+    /// simply never read.
+    ///
+    /// Every entry is looked at, so this belongs to making and checking a
+    /// collection (`collection create` / `check`), not to reading one: a reader
+    /// assumes there are none and never scans for them.
+    pub fn double_owned(&self, reference: &str, archive: &Archive) -> Result<Vec<DoubleOwned>> {
+        let layout = Layout::new(self)?;
+        let Some(mine) = layout.archives.iter().position(|(r, _, _)| r == reference) else {
+            return Err(invalid(format!(
+                "archive {reference:?} is not named by the manifest"
+            )));
+        };
+        let ci = self.case_insensitive;
+        let mut out = Vec::new();
+        // Every entry of the archive, by walking its listings; the stack holds the
+        // directories still to visit, so depth costs no call stack.
+        let mut stack = vec![String::new()];
+        while let Some(dir) = stack.pop() {
+            for e in archive.read_dir(&dir)? {
+                let path = if dir.is_empty() {
+                    e.name
+                } else {
+                    format!("{dir}/{}", e.name)
+                };
+                if e.stat == Stat::Dir {
+                    stack.push(path.clone());
+                }
+                let k = compared(&path, ci);
+                // A directory the rows make is the same directory in any archive.
+                if e.stat == Stat::Dir && layout.dirs.contains_key(&k) {
+                    continue;
+                }
+                if let Some((row, owner)) = layout.owner_row(&k) {
+                    if owner != mine {
+                        out.push(DoubleOwned {
+                            archive: reference.to_owned(),
+                            path,
+                            owner: layout.row_paths.get(row).cloned().unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Appends `v` as a JSON string. Only what JSON requires is escaped (`"`, `\` and the
 /// control characters), so names stay readable, UTF-8 included.
 fn json_string(s: &mut String, v: &str) {
@@ -321,6 +388,8 @@ type Children = BTreeMap<Vec<u8>, String>;
 struct Layout {
     /// Row path (as compared) to the index of its archive among the distinct ones.
     owners: HashMap<Vec<u8>, usize>,
+    /// Row path (as compared) to its spelling in the manifest, for reports.
+    row_paths: HashMap<Vec<u8>, String>,
     /// Every row path and its ancestors, and `""` (as compared).
     dirs: HashMap<Vec<u8>, Dir>,
     /// The distinct archives: reference, size, root CRC.
@@ -334,6 +403,7 @@ impl Layout {
         let mut archives: Vec<(String, u64, u32)> = Vec::new();
         let mut by_ref: HashMap<&str, usize> = HashMap::new();
         let mut owners = HashMap::new();
+        let mut row_paths = HashMap::new();
         // Directory (as compared) to its spelling and its children by sort key; sorted
         // here so that each directory's names come out in listing order.
         let mut made: HashMap<Vec<u8>, (String, Children)> = HashMap::new();
@@ -358,6 +428,7 @@ impl Layout {
                     r.path
                 )));
             }
+            row_paths.insert(compared(&r.path, ci), r.path.clone());
             if r.path.is_empty() {
                 continue;
             }
@@ -390,9 +461,37 @@ impl Layout {
             .collect();
         Ok(Layout {
             owners,
+            row_paths,
             dirs,
             archives,
         })
+    }
+
+    /// The row that owns the compared path `k` (spec §7 `owner`): the row with the
+    /// longest path covering it, as (its compared path, its archive's index), or
+    /// `None` if no row covers it.
+    fn owner_row<'a>(&'a self, k: &[u8]) -> Option<(&'a [u8], usize)> {
+        let owners = &self.owners;
+        if let Some((p, &m)) = owners.get_key_value(k) {
+            return Some((p.as_slice(), m));
+        }
+        let mut end = k.len();
+        while let Some(slash) = k
+            .get(..end)
+            .and_then(|p| p.iter().rposition(|&b| b == b'/'))
+        {
+            if let Some((p, &m)) = k.get(..slash).and_then(|p| owners.get_key_value(p)) {
+                return Some((p.as_slice(), m));
+            }
+            end = slash;
+        }
+        if k.is_empty() {
+            None
+        } else {
+            owners
+                .get_key_value(&b""[..])
+                .map(|(p, &m)| (p.as_slice(), m))
+        }
     }
 }
 
@@ -676,25 +775,7 @@ impl Collection {
 
     /// The archive of the row with the longest path covering `k` (spec §7 `owner`).
     fn owner(&self, k: &[u8]) -> Option<usize> {
-        let owners = &self.layout.owners;
-        if let Some(&m) = owners.get(k) {
-            return Some(m);
-        }
-        let mut end = k.len();
-        while let Some(slash) = k
-            .get(..end)
-            .and_then(|p| p.iter().rposition(|&b| b == b'/'))
-        {
-            if let Some(&m) = k.get(..slash).and_then(|p| owners.get(p)) {
-                return Some(m);
-            }
-            end = slash;
-        }
-        if k.is_empty() {
-            None
-        } else {
-            owners.get(&b""[..]).copied()
-        }
+        self.layout.owner_row(k).map(|(_, m)| m)
     }
 
     /// Where `path` is answered (spec/collection.md §7.1); opens the owner's archive.
