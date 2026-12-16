@@ -628,8 +628,10 @@ fn case_insensitive_paths_are_lower_case() {
         tmp.path(),
         "old.corfs",
         &tree(&[
+            // One spelling of the directory: on a file system that tells case apart, two
+            // spellings are two directories, which the writer rightly refuses.
             ("TILES/13/Old.png", Some("old")),
-            ("Tiles/13/x.TXT", Some("x")),
+            ("TILES/13/x.TXT", Some("x")),
         ]),
         true,
         200,
