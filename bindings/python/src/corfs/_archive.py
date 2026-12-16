@@ -42,7 +42,7 @@ class Entry(NamedTuple):
     """A child of a directory, as listed."""
 
     name: str
-    """The name as spelled in the archive (in a case-insensitive archive, its stored spelling)."""
+    """The name as stored in the archive (in lower case in a case-insensitive archive)."""
     kind: Kind
     size: int
     """Length in bytes of a file; 0 for a directory."""
@@ -64,15 +64,15 @@ _BYTE_KIND = {F.KIND_FILE: Kind.FILE, F.KIND_DIR: Kind.DIR}
 class Backend(Protocol):
     """What :class:`Archive` needs from a single archive or a collection.
 
-    Paths are valid UTF-8 archive paths (or ``b""``) as bytes. ``file`` returns an
-    acquired :class:`~corfs._core.Core` that the caller must release.
+    Paths are valid UTF-8 archive paths (or ``b""``) as bytes, already folded when
+    ``case_insensitive`` is true (and so are the names to resume after), so that a
+    backend never deals with case. ``file`` returns an acquired
+    :class:`~corfs._core.Core` that the caller must release.
     """
 
     case_insensitive: bool
 
     def stat(self, p: bytes) -> Stat | None: ...
-
-    def stored_path(self, p: bytes) -> bytes | None: ...
 
     def file(self, p: bytes) -> tuple[C.Core, F.Extent] | None: ...
 
@@ -88,7 +88,7 @@ class SingleBackend:
 
     def __init__(self, core: C.Core) -> None:
         self.core = core
-        self.case_insensitive = core.ci
+        self.case_insensitive = core.header.case_insensitive
 
     def _use(self) -> C.Core:
         return self.core.acquire()
@@ -100,13 +100,6 @@ class SingleBackend:
         finally:
             core.release()
 
-    def stored_path(self, p: bytes) -> bytes | None:
-        core = self._use()
-        try:
-            return stored_path_in(core, p, b"", 0)
-        finally:
-            core.release()
-
     def file(self, p: bytes) -> tuple[C.Core, F.Extent] | None:
         core = self._use()
         try:
@@ -114,7 +107,7 @@ class SingleBackend:
             if found is None:
                 core.release()
                 return None
-            _, blk, i = found
+            blk, i = found
             ext = blk.extent(i)
             core.check_file_extent(ext)
         except BaseException:
@@ -148,38 +141,11 @@ def stat_in(core: C.Core, p: bytes) -> Stat | None:
         return Stat(Kind.DIR, 0)
     found = core.lookup(p, F.KIND_FILE)
     if found is not None:
-        _, blk, i = found
+        blk, i = found
         return Stat(Kind.FILE, blk.extent(i).length)
     if core.lookup(p, F.KIND_DIR) is not None:
         return Stat(Kind.DIR, 0)
     return None
-
-
-def stored_path_in(core: C.Core, p: bytes, known: bytes, known_parts: int) -> bytes | None:
-    """The stored spelling of ``p`` in one archive, or ``None`` if nothing is there.
-
-    ``known`` is the stored spelling of the first ``known_parts`` components (already
-    known by the caller, e.g. from a collection's rows). In a case-insensitive archive
-    each further ancestor's spelling comes from its own directory entry (section 6.4).
-    """
-    if not core.ci:
-        return p if stat_in(core, p) is not None else None
-    if p == b"":
-        return b""
-    parts = p.split(b"/")
-    out = [known] if known_parts else []
-    for k in range(known_parts, len(parts)):
-        sub = b"/".join(parts[: k + 1])
-        last = k == len(parts) - 1
-        found = core.lookup(sub, F.KIND_FILE) if last else None
-        if found is None:
-            found = core.lookup(sub, F.KIND_DIR)
-        if found is None:
-            return None
-        key = found[0]
-        kind_pos = len(F.dir_prefix(b"/".join(parts[:k]), True)) if k else 0
-        out.append(F.name_of(key[kind_pos + 1 :], True))
-    return b"/".join(out)
 
 
 class CorfsFile(io.RawIOBase):
@@ -291,19 +257,20 @@ class CorfsFile(io.RawIOBase):
         super().close()
 
 
-def _check_after(after: Entry | tuple[str, Kind] | None) -> tuple[bytes, int] | None:
+def _check_after(after: Entry | tuple[str, Kind] | None, ci: bool) -> tuple[bytes, int] | None:
     if after is None:
         return None
     name, kind = after[0], after[1]
     if not isinstance(name, str):
         raise TypeError(f"after: name must be str, not {type(name).__name__}")
-    # Not empty (spec/format.md section 6.5): "" would be before every name in a
-    # case-sensitive archive and after every name in a case-insensitive one. Any other
-    # string is a position, a name or not. A lone surrogate raises UnicodeEncodeError,
-    # a ValueError.
+    # Not empty (spec/format.md section 6.5): listings never return an empty name, so
+    # one is a mistake, not a position from an earlier listing. Any other string is a
+    # position, a name or not. A lone surrogate raises UnicodeEncodeError, a ValueError.
     if not name:
         raise ValueError("after: the name to resume after is empty")
-    return name.encode("utf-8"), _KIND_BYTE[Kind(kind)]
+    a = name.encode("utf-8")
+    # Folded like a path: the stored names it is compared with are folded (section 6.5).
+    return (F.fold(a) if ci else a), _KIND_BYTE[Kind(kind)]
 
 
 class Archive:
@@ -421,7 +388,7 @@ class Archive:
         info = {
             "file_count": h.file_count,
             "archive_size": h.archive_length,
-            "case_insensitive": core.ci,
+            "case_insensitive": h.case_insensitive,
             "collection_rows": None,
         }
         return cls(SingleBackend(core), mapped=mapped, info=info)
@@ -629,30 +596,41 @@ class Archive:
             raise ValueError("archive is closed")
         return self._backend
 
+    @staticmethod
+    def _path(b: Backend, path: str) -> bytes | None:
+        """``path`` as the backend takes it, or ``None`` if it cannot be in an archive.
+
+        Folded once here for a case-insensitive archive or collection: everything in
+        one is stored folded (``spec/format.md`` section 6.4, ``spec/collection.md``
+        section 7), so from here on a lookup is the same exact match as without case.
+        Folding keeps a valid path valid (same length, same ``/``)."""
+        p = F.encode_path(path)
+        return F.fold(p) if p is not None and b.case_insensitive else p
+
     def stat(self, path: str) -> Stat | None:
         """What ``path`` is (a file and its size, or a directory), or ``None``."""
         b = self._live()
-        p = F.encode_path(path)
+        p = self._path(b, path)
         return None if p is None else b.stat(p)
 
     def stored_path(self, path: str) -> str | None:
-        """``path`` as spelled in the archive, or ``None`` if nothing is there.
+        """``path`` as stored in the archive, or ``None`` if nothing is there.
 
-        In a case-sensitive archive that is ``path`` itself; in a case-insensitive one
-        each component's stored spelling (one lookup per component)."""
+        That is ``path`` itself, lower-cased (ASCII ``A``-``Z`` only) in a
+        case-insensitive archive: the original spelling is not stored
+        (``spec/format.md`` section 6.4). Costs what :meth:`stat` costs."""
         b = self._live()
-        p = F.encode_path(path)
-        if p is None:
+        p = self._path(b, path)
+        if p is None or b.stat(p) is None:
             return None
-        s = b.stored_path(p)
-        return None if s is None else F.decode_name(s)
+        return p.decode("utf-8")
 
     def get(self, path: str) -> bytes | None:
         """The bytes of the file at ``path``, or ``None`` if there is no file there
         (also when it is a directory). Checked against the file's CRC-32C unless the
         archive was opened with ``verify_files=False``."""
         b = self._live()
-        p = F.encode_path(path)
+        p = self._path(b, path)
         found = None if p is None else b.file(p)
         if found is None:
             return None
@@ -665,7 +643,7 @@ class Archive:
     def open_file(self, path: str) -> CorfsFile | None:
         """The file at ``path`` as a read-only, seekable file object, or ``None``."""
         b = self._live()
-        p = F.encode_path(path)
+        p = self._path(b, path)
         found = None if p is None else b.file(p)
         if found is None:
             return None
@@ -680,8 +658,9 @@ class Archive:
         after: Entry | tuple[str, Kind] | None = None,
     ) -> Iterator[Entry]:
         """The children of directory ``dir``, lazily: its files, then its directories,
-        each in the archive's key order (by name bytes; in a case-insensitive archive
-        by the lower-cased name followed by ``0xFE``, so ``ab`` before ``a``).
+        each in the archive's key order (by name bytes). In a case-insensitive archive
+        the names are lower case, as stored, and ``dir`` and the name in ``after`` may
+        be spelled in any case.
 
         Memory does not grow with the size of the directory. ``kinds`` selects files or
         directories (and then only that part of the index is read). ``after`` resumes
@@ -693,9 +672,9 @@ class Archive:
         that a mistyped path is noticed (``spec/format.md`` section 6.5).
         """
         b = self._live()
-        d = F.encode_path(dir)
+        d = self._path(b, dir)
         kinds = ListKinds(kinds)
-        a = _check_after(after)
+        a = _check_after(after, b.case_insensitive)
         if d is None:
             raise NotFoundError(f"{dir!r}: not a valid directory path")
         return self._entries(b, d, kinds, a)

@@ -61,16 +61,17 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # URL なら Archive.ope
 | `open_file(path)` | `CorfsFile` か `None`。`read`・`seek`・`tell`・`readinto`・`read_at(offset, n)`・`size`・`getbuffer()` |
 | `list(dir="", kinds=ListKinds.ALL, after=None)` | 直下の項目を逐次返す。ファイル、次にディレクトリの順で、それぞれキー順 |
 | `read_dir(dir="")` | `list` の結果をリストで |
-| `stored_path(path)` | 格納された表記のパス（大文字・小文字を区別しないアーカイブで意味がある）か `None` |
+| `stored_path(path)` | 格納されたパス（大文字・小文字を区別しないアーカイブでは小文字にしたもの）か `None` |
 | `file_count` / `archive_size` | ヘッダーの値。コレクションでは `None`（数えるには全アーカイブを開く必要があるため） |
-| `case_insensitive` | ASCII の大文字・小文字を区別せずに引くか |
+| `case_insensitive` | ASCII の大文字・小文字を区別せずに引くか（下記） |
 | `collection_rows` | コレクションの行（`Row(path, archive, size, root_crc32c)` のタプル）。単一のアーカイブでは `None` |
 | `is_mapped` | `CorfsFile.getbuffer()`（ゼロコピー）が使えるか |
 | `close()`・`with` | 閉じる。開いているファイルは自分のアーカイブを保つので、閉じた後も読める |
 
 - パスは `/` 区切りで先頭の `/` なし、`""` がルート。アーカイブに存在しえないパス（`"/a"`・`"a//b"`・`"a/"`・`"."` を含むもの）は単に見つからない。
-- `list` の順序は仕様の一覧の順序（名前のバイト列の順。大文字・小文字を区別しないアーカイブでは小文字にした名前 + `0xFE` の順なので、`ab` が `a` より前）。
-  利用者に見せる並びが要るなら並べ替える。`kinds=ListKinds.FILES` / `DIRS` はインデックスのその部分だけを読む。
+- 大文字・小文字を区別しないアーカイブ（`corfs pack --ignore-case`）は、パスを小文字にして格納する（ASCII の `A`〜`Z` だけ。`spec/format.md` 6.4）。
+  どの綴りで引いても見つかるが、一覧の名前と `stored_path` は小文字で、元の表記は残らない（要るならアーカイブの外に持つ）。
+- `list` の順序は仕様の一覧の順序（名前のバイト列の順）。利用者に見せる並びが要るなら並べ替える。`kinds=ListKinds.FILES` / `DIRS` はインデックスのその部分だけを読む。
   `after=entry`（または `(name, kind)`）は、以前の一覧で得た項目の直後から続ける（その項目が今もある必要は無い。名前は位置を表すだけだが、
   空の名前は `ValueError`。`spec/format.md` 6.5）。
   ディレクトリでないパスを一覧すると `NotFoundError`（ファイル・何も無いは反復を始めた時点、パスとして不正なものは呼んだ時点。
@@ -120,14 +121,19 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # URL なら Archive.ope
 
 ```python
 with corfs.Archive.open_collection_mapped("world.corfs.json") as a:       # 参照はマニフェストのディレクトリからの相対
-    data = a.get("map/kinki/osaka/roads.shp")                              # 最も長く一致する行のアーカイブだけを引く
+    data = a.get("map/kinki/osaka/roads.shp")                              # パスを覆う行（高々 1 つ）のアーカイブだけを引く
     print(a.collection_rows)
 
 a = corfs.Archive.open_collection_url("https://example.com/maps/world.corfs.json?sig=...")  # クエリは各アーカイブにも付く
 a = corfs.Archive.open_collection_remote(manifest_bytes, lambda ref: MySource(ref))          # 参照の解決は呼び出し側
 ```
 
-- 行のパスとその祖先はディレクトリ（アーカイブを読まずに答える）。どの行にも覆われないパスは、アーカイブを読まずに「無い」。一覧は持ち主のアーカイブの一覧に、行が作る名前を混ぜる。
+- 行は重ならない（ある行のパスが別の行のパスを覆うマニフェストは、開くときに `CollectionError`）ので、パスの持ち主の行は高々 1 つ。
+  行のパスとその祖先はディレクトリ（アーカイブを読まずに答える）。どの行にも覆われないパスは、アーカイブを読まずに「無い」。
+  行の祖先の一覧は行が作る名前だけで、アーカイブを読まない。行のパスとその配下の一覧は、持ち主のアーカイブの一覧だけ。
+- 大文字・小文字を区別しないコレクションでは、行のパスも小文字に限る（大文字があれば不正）。与えたパスは最初に小文字にしてから引く。
+- アーカイブが自分の行の配下（と行へ至るディレクトリ）の外に項目を持つコレクションは不正（仕様 6 節「アーカイブの範囲」）。読み出しはそれを前提にして調べない。
+  確かめるのは `corfs collection check`（`corfs collection create` も書いた後に確かめる）。
 - 各アーカイブは初めて使うときに開き（同時に使っても 1 回だけ）、行の `size`・`root_crc32c`・大小文字の扱いと照合する。欠けている・合わない・CORFS でないアーカイブは、
   それを使う操作が `CollectionError`（「無い」とは答えない。元の例外は `__cause__`）。失敗は覚えず、次に使うときに開き直す。
 - 開いたままにするアーカイブは `max_open_archives`（既定 128）まで。マニフェストの異なるアーカイブがそれ以下なら、使ったものは閉じるまで開いたまま。
@@ -192,7 +198,7 @@ CRC は偶発的な破損の検出用で、改ざんに対する真正性は保�
 
 ## 制限
 
-- 読み出しだけ。作成・検証（`verify`）・展開・差分は CLI を使う。全件の走査（Rust の `entries()`）も無い（大文字・小文字を区別しないアーカイブで、ディレクトリの表記が配下より後に並ぶため素直に書けず、`list` で辿れば足りる）。
+- 読み出しだけ。作成・検証（`verify`）・展開・差分・コレクションの範囲の確かめは CLI を使う。全件の走査（Rust の `entries()`）も無い（`list` で辿れば足りる）。
 - 非同期 API と再試行は無い（アイドル中に閉じられた接続の張り直しを除く）。
 - 性能は Rust 実装に及ばない。検索 1 回あたり 10 µs 程度（上記の参考値。キャッシュ済み、短いパス）。
 

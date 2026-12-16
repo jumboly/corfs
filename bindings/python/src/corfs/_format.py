@@ -27,7 +27,6 @@ RESTART_INTERVAL = 16
 
 KIND_FILE = 0x00
 KIND_DIR = 0xFF
-NAME_END = 0xFE
 
 _U32 = struct.Struct("<I")
 _U32X2 = struct.Struct("<II")
@@ -252,7 +251,9 @@ def encode_path(path: str) -> bytes | None:
 
 
 def fold(b: bytes) -> bytes:
-    """ASCII lower-casing of bytes ``A``..``Z`` only (section 6.4)."""
+    """ASCII lower-casing of bytes ``A``..``Z`` only (section 6.4). A case-insensitive
+    archive stores only folded paths, so folding the path asked for is all a reader
+    does differently for it."""
     return b.lower()  # bytes.lower() touches exactly the ASCII letters
 
 
@@ -262,31 +263,15 @@ def split_path(p: bytes) -> tuple[bytes, bytes]:
     return p[: i + 1], p[i + 1 :]
 
 
-def entry_key(p: bytes, kind: int, ci: bool) -> bytes:
-    """The key of ``p`` (non-empty) as a file or directory; for a case-insensitive
-    archive the search key ``fold(parent) kind fold(name) FE`` that the stored key begins with."""
+def entry_key(p: bytes, kind: int) -> bytes:
+    """The key of ``p`` (non-empty) as a file or directory (section 6.2)."""
     parent, name = split_path(p)
-    if ci:
-        return fold(parent) + bytes((kind,)) + fold(name) + bytes((NAME_END,))
     return parent + bytes((kind,)) + name
 
 
-def dir_prefix(d: bytes, ci: bool) -> bytes:
+def dir_prefix(d: bytes) -> bytes:
     """What the keys of the children of directory ``d`` begin with, before the kind byte."""
-    if d == b"":
-        return b""
-    return (fold(d) if ci else d) + b"/"
-
-
-def name_of(rest: bytes, ci: bool) -> bytes:
-    """The stored spelling of a name from the part of a key after the kind byte."""
-    if not ci:
-        return rest
-    i = rest.find(bytes((NAME_END,)))
-    if i < 0:
-        raise CorruptError("case-insensitive key without a name terminator")
-    original = rest[i + 1 :]
-    return original if original else rest[:i]
+    return d + b"/" if d else b""
 
 
 def decode_name(b: bytes) -> str:

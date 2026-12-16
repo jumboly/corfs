@@ -66,7 +66,7 @@ def check_fs(fs: Any, t: Tree) -> None:
         assert fs.ls(p, detail=False) == [p]
     for d in ["", *t.dirs]:
         assert fs.isdir(d)
-        want = expected_children(t, d, False)
+        want = expected_children(t, d)
         got = fs.ls(d, detail=True)
         assert [x["name"] for x in got] == [f"{d}/{e.name}" if d else e.name for e in want]
         assert [x["size"] for x in got] == [e.size for e in want]
@@ -116,7 +116,7 @@ def test_chained_urls_and_target_protocol(tmp_path: Path) -> None:
         assert f.read().splitlines() == ["a,b", "1,2", "3,4"]
     fs, inner = fsspec.core.url_to_fs("corfs://d0::memory://store/a.corfs")
     assert isinstance(fs, CorfsFileSystem) and inner == "d0"
-    assert fs.ls("d0", detail=False) == [f"d0/{e.name}" for e in expected_children(t, "d0", False)]
+    assert fs.ls("d0", detail=False) == [f"d0/{e.name}" for e in expected_children(t, "d0")]
 
     fs = CorfsFileSystem(fo="/store/a.corfs", target_protocol="memory")
     check_fs(fs, t)
@@ -146,15 +146,18 @@ def test_reads_by_range_on_a_remote_store(tmp_path: Path) -> None:
 
 
 def test_collection_on_any_store(tmp_path: Path) -> None:
-    t = random_tree(22, files=60)
+    # Rows do not overlap and cover no top-level file (spec/collection.md section 6),
+    # so the collection shows the tree without those; three rows share one archive.
+    t = random_tree(22, files=60).without("top.txt").without("empty.bin")
     root = tmp_path / "c"
     root.mkdir()
-    pack(t.without("d1"), root / "base.corfs")
+    pack(t.without("d1"), root / "rest.corfs")
     (root / "sub").mkdir()
     pack(t.subtree("d1"), root / "sub" / "d1.corfs")
-    run_cli("collection", "create", "w.corfs.json", "=base.corfs", "d1=sub/d1.corfs", cwd=root)
+    rows = ["d0=rest.corfs", "d1=sub/d1.corfs", "d2=rest.corfs", "d3=rest.corfs"]
+    run_cli("collection", "create", "w.corfs.json", *rows, cwd=root)
     mem = fsspec.filesystem("countmem")
-    for name in ["w.corfs.json", "base.corfs", "sub/d1.corfs"]:
+    for name in ["w.corfs.json", "rest.corfs", "sub/d1.corfs"]:
         mem.pipe_file(f"/col/{name}", (root / name).read_bytes())
     for fo in ["countmem://col/w.corfs.json", str(root / "w.corfs.json")]:
         fs = CorfsFileSystem(fo=fo)
@@ -162,7 +165,7 @@ def test_collection_on_any_store(tmp_path: Path) -> None:
         check_fs(fs, t)
         fs.close()
     fs, inner = fsspec.core.url_to_fs("corfs://d1::countmem://col/w.corfs.json")
-    assert fs.ls(inner, detail=False) == [f"d1/{e.name}" for e in expected_children(t, "d1", False)]
+    assert fs.ls(inner, detail=False) == [f"d1/{e.name}" for e in expected_children(t, "d1")]
     with pytest.raises(IsADirectoryError):
         fsspec.open("corfs://d1::countmem://col/w.corfs.json", "rb").open()
 

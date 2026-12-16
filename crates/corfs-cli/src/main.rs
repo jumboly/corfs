@@ -348,7 +348,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             writeln!(out, "index blocks:  {blocks}")?;
             writeln!(out, "index bytes:   {index_bytes}")?;
             let case = if h.case_insensitive {
-                "insensitive (ASCII A-Z; names keep their spelling)"
+                "insensitive (ASCII A-Z; paths stored in lower case)"
             } else {
                 "sensitive"
             };

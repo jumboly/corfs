@@ -9,15 +9,19 @@ from pathlib import Path
 
 import pytest
 from conftest import Opener
-from helpers import Tree, expected_children, pack, random_case, random_tree, sort_key
+from helpers import Tree, expected_children, fold, pack, random_case, random_tree
 
 import corfs
 from corfs import Entry, Kind, ListKinds, Stat
 
 
 def check_archive(a: corfs.Archive, t: Tree, ci: bool, seed: int) -> None:
+    """Compare ``a`` with the tree ``t`` it was made from. With ``ci``, ``a`` holds
+    ``t`` with every path lower-cased, and every path is asked for in a random case."""
     rng = random.Random(seed)
     assert a.case_insensitive == ci
+    if ci:
+        t = t.folded()
     if a.collection_rows is None:
         assert a.file_count == len(t.files)
 
@@ -58,7 +62,7 @@ def check_archive(a: corfs.Archive, t: Tree, ci: bool, seed: int) -> None:
             assert a.get(q) is None
             assert a.open_file(q) is None
             assert a.stored_path(q) == d
-        want = expected_children(t, d, ci)
+        want = expected_children(t, d)
         assert a.read_dir(q) == want, d
         assert list(a.list(q, kinds=ListKinds.FILES)) == [e for e in want if e.kind == Kind.FILE]
         assert list(a.list(q, kinds=ListKinds.DIRS)) == [e for e in want if e.kind == Kind.DIR]
@@ -86,21 +90,22 @@ def check_archive(a: corfs.Archive, t: Tree, ci: bool, seed: int) -> None:
 
     # Resuming after a name that is not there continues from where it would be.
     for d in sorted(t.dirs)[:5]:
-        want = expected_children(t, d, ci)
+        want = expected_children(t, d)
         ghost = ("\U0010ffff-not-there", Kind.FILE)
         assert list(a.list(d, after=ghost)) == [e for e in want if e.kind == Kind.DIR]
-        # The name to resume after must not be empty (spec/format.md 6.5); "" would
-        # mean "everything" here and "nothing" when case is ignored. Other strings are
-        # positions, names or not.
+        # The name to resume after must not be empty (spec/format.md 6.5): no listing
+        # returns one. Other strings are positions, names or not.
         for kind in (Kind.FILE, Kind.DIR):
             with pytest.raises(ValueError):
                 a.list(d, after=("", kind))
         with pytest.raises(ValueError):
             a.list(d, after=("\udc80", Kind.FILE))
-        if not ci:
-            files = [e for e in want if e.kind == Kind.FILE]
-            assert list(a.list(d, kinds=ListKinds.FILES, after=(".", Kind.FILE))) == [
-                e for e in files if e.name.encode() > b"."
+        files = [e for e in want if e.kind == Kind.FILE]
+        for pos in (".", "M", "m"):
+            # In a case-insensitive archive the position is folded like a name.
+            key = fold(pos) if ci else pos
+            assert list(a.list(d, kinds=ListKinds.FILES, after=(pos, Kind.FILE))) == [
+                e for e in files if e.name.encode() > key.encode()
             ]
 
     # Things that are not there.
@@ -178,25 +183,45 @@ def test_edge_shapes(tmp_path: Path, open_archive: Opener, ci: bool) -> None:
     check_archive(open_archive(path), t, ci, 7)
 
 
-def test_case_insensitive_spellings(tmp_path: Path, open_archive: Opener) -> None:
+def test_case_insensitive_paths_are_stored_folded(tmp_path: Path, open_archive: Opener) -> None:
+    """``spec/format.md`` section 6.4: every spelling finds the entry; listings and
+    ``stored_path`` give the lower-cased path, not the spelling packed."""
     t = Tree()
     t.add_file("Map/ROADS.SHP", b"roads")
     t.add_file("Map/rail.shp", b"rail")
+    t.add_file("Map/Ab", b"ab")
+    t.add_file("Map/a", b"a")
     t.add_dir("Map/Old")
     t.add_file("x/日本/Ａ.txt", b"full width")
+    t.add_file("x/É.txt", b"e-acute upper")
     path = pack(t, tmp_path / "ci.corfs", ignore_case=True)
     a = open_archive(path)
-    assert a.get("map/roads.shp") == b"roads"
-    assert a.get("MAP/Roads.Shp") == b"roads"
-    assert a.stored_path("MAP/ROADS.shp") == "Map/ROADS.SHP"
-    assert a.stored_path("mAp/old") == "Map/Old"
-    # Only A-Z fold; full-width letters do not.
+    for q in ("map/roads.shp", "MAP/Roads.Shp", "Map/ROADS.SHP", "mAp/rOaDs.sHp"):
+        assert a.get(q) == b"roads"
+        assert a.stat(q) == Stat(Kind.FILE, 5)
+        assert a.stored_path(q) == "map/roads.shp"
+    assert a.stored_path("mAp/OLD") == "map/old"
+    assert a.stored_path("MAP") == "map"
+    assert a.stored_path("map/nope") is None
+    # Only A-Z fold; full-width and accented letters do not.
     assert a.get("X/日本/Ａ.TXT") == b"full width"
     assert a.get("x/日本/ａ.txt") is None
+    assert a.get("x/É.txt") == b"e-acute upper"
+    assert a.get("x/é.txt") is None
+    assert a.stored_path("X/É.TXT") == "x/É.txt"
+    # By the bytes of the stored (lower-case) names: `a` before `ab`.
     assert a.read_dir("MAP") == [
+        Entry("a", Kind.FILE, 1),
+        Entry("ab", Kind.FILE, 2),
         Entry("rail.shp", Kind.FILE, 4),
-        Entry("ROADS.SHP", Kind.FILE, 5),
-        Entry("Old", Kind.DIR, 0),
+        Entry("roads.shp", Kind.FILE, 5),
+        Entry("old", Kind.DIR, 0),
+    ]
+    assert a.read_dir("") == [Entry("map", Kind.DIR, 0), Entry("x", Kind.DIR, 0)]
+    assert list(a.list("map", after=("AB", Kind.FILE))) == [
+        Entry("rail.shp", Kind.FILE, 4),
+        Entry("roads.shp", Kind.FILE, 5),
+        Entry("old", Kind.DIR, 0),
     ]
 
 
@@ -210,9 +235,3 @@ def test_empty_archive(tmp_path: Path, open_archive: Opener) -> None:
     assert a.get("x") is None
     with pytest.raises(corfs.NotFoundError):
         a.read_dir("x")
-
-
-def test_sort_key_matches_listing_order() -> None:
-    # The model's order (spec 6.4): `ab` before `a` in a case-insensitive archive.
-    assert sort_key("ab", True) < sort_key("a", True)
-    assert sort_key("a", False) < sort_key("ab", False)

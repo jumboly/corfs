@@ -18,7 +18,7 @@ from helpers import (
     CountingSource,
     RangeServer,
     Tree,
-    expected_children,
+    fold,
     pack,
     random_tree,
     run_cli,
@@ -28,7 +28,7 @@ from test_compare import check_archive
 import corfs
 from corfs import Entry, Kind, ListKinds, Stat
 from corfs import _format as F
-from corfs._collection import double_owned, parse_manifest, resolve_url
+from corfs._collection import entries_outside_rows, parse_manifest, resolve_url
 
 COLLECTION_MODES = ["mapped", "unmapped", "http", "remote"]
 
@@ -64,8 +64,8 @@ def open_collection(request: pytest.FixtureRequest, http: RangeServer) -> Iterat
 
 def write_manifest(root: Path, rows: list[tuple[str, str]], ci: bool) -> Path:
     """Write ``root/m.corfs.json`` for ``rows`` directly, without the CLI's check:
-    for tests of the reading rules on collections a check would refuse (the
-    double ownership of section 6, which the reader's rules still answer for)."""
+    for tests of the reading rules on collections the check refuses (archives with
+    entries outside their rows, section 6, which the reading rules still answer for)."""
     out = []
     for p, name in rows:
         data = (root / name).read_bytes()
@@ -102,91 +102,89 @@ def make_collection(
     return write_manifest(root, rows, ci)
 
 
+def union(*trees: Tree) -> Tree:
+    out = Tree()
+    for t in trees:
+        out = out.merged(t)
+    return out
+
+
+def split_rows(t: Tree) -> tuple[Tree, dict[str, Tree], list[tuple[str, str]]]:
+    """Rows over a random tree: a directory below one top-level directory in an
+    archive of its own (the rest of that top is under no row, nor are the top-level
+    files), another top in a second archive, and the remaining tops sharing a third.
+    Returns what the collection shows, the archives and the rows."""
+    tops = [f"d{i}" for i in range(4)]
+    top = next(d for d in tops if any(p.startswith(d + "/") for p in t.dirs))
+    nested = min(p for p in t.dirs if p.startswith(top + "/") and p.count("/") == 1)
+    rest = [d for d in tops if d != top]
+    archives = {
+        "r/nested.corfs": t.subtree(nested),
+        "r/one.corfs": t.subtree(rest[0]),
+        "shared.corfs": union(*(t.subtree(d) for d in rest[1:])),
+    }
+    rows = [(nested, "r/nested.corfs"), (rest[0], "r/one.corfs")]
+    rows += [(d, "shared.corfs") for d in rest[1:]]
+    return union(*archives.values()), archives, rows
+
+
 def test_split_matches_the_whole(tmp_path: Path, open_collection: OpenCollection) -> None:
-    """A tree split over rows (root, sibling, nested) reads like the whole tree."""
-    t = random_tree(11, files=200)
-    rows = [("", "base.corfs"), ("d1", "r/d1.corfs"), ("d2", "r/d2.corfs")]
-    archives = {"base.corfs": t.without("d1").without("d2"), "r/d1.corfs": t.subtree("d1")}
-    nested = sorted(p for p in t.dirs if p.startswith("d2/"))[:1]
-    d2 = t.subtree("d2")
-    for p in nested:
-        rows.append((p, "r/nested.corfs"))
-        archives["r/nested.corfs"] = t.subtree(p)
-        d2 = d2.without(p)
-    archives["r/d2.corfs"] = d2
+    """Rows (siblings, deeper, two sharing an archive) read like the tree they cover."""
+    want, archives, rows = split_rows(random_tree(11, files=200))
     m = make_collection(tmp_path / "c", archives, rows)
     a = open_collection(m)
     assert a.file_count is None and a.archive_size is None
     assert a.collection_rows is not None and len(a.collection_rows) == len(rows)
-    check_archive(a, t, False, 11)
+    check_archive(a, want, False, 11)
 
 
 def test_split_case_insensitive(tmp_path: Path, open_collection: OpenCollection) -> None:
+    """The same over case-insensitive archives: everything shows lower-cased and is
+    found in any case; rows given in mixed case are written lower-cased by the CLI."""
     t = random_tree(12, files=150, ci=True)
-    sub = sorted(p for p in t.dirs if p.startswith("d1/"))[:1]
-    rows = [("", "base.corfs"), ("d1", "d1.corfs")]
-    archives = {"base.corfs": t.without("d1"), "d1.corfs": t.subtree("d1")}
-    for p in sub:
-        rows.append((p, "sub.corfs"))
-        archives["sub.corfs"] = t.subtree(p)
-        archives["d1.corfs"] = archives["d1.corfs"].without(p)
+    want, archives, rows = split_rows(t)
     m = make_collection(tmp_path / "c", archives, rows, ci=True)
     a = open_collection(m)
     assert a.case_insensitive
-    check_archive(a, t, True, 12)
+    assert a.collection_rows is not None
+    assert sorted(r.path for r in a.collection_rows) == sorted(fold(p) for p, _ in rows)
+    check_archive(a, want, True, 12)
 
 
-def test_replacement_rules(tmp_path: Path, open_collection: OpenCollection) -> None:
-    """Section 7.1: the row wins, its subtree comes only from its archive, an empty
-    subtree is an empty directory, a row path that is a file in the base is a directory."""
-    base = Tree()
-    base.add_file("top.txt", b"base top")
-    base.add_file("keep/a", b"keep a")
-    base.add_file("d1/old", b"stale")
-    base.add_file("d1/same", b"old same")
-    base.add_file("d1/sub/deep", b"stale deep")
-    base.add_file("d3/x", b"x")
-    base.add_file("d3/hole/inside", b"hidden by an empty row")
-    new = Tree()
-    new.add_file("d1/same", b"new same")
-    new.add_file("d1/added", b"added")
-    new.add_dir("d1/emptydir")
-    as_dir = Tree()
-    as_dir.add_file("top.txt/inner", b"under a row whose path is a base file")
-    elsewhere = Tree()
-    elsewhere.add_file("other/f", b"outside its row")
-    rows = [
-        ("", "base.corfs"),
-        ("d1", "new.corfs"),
-        ("top.txt", "asdir.corfs"),
-        ("d3/hole", "elsewhere.corfs"),
-    ]
-    archives = {
-        "base.corfs": base,
-        "new.corfs": new,
-        "asdir.corfs": as_dir,
-        "elsewhere.corfs": elsewhere,
-    }
-    # The base holds the rows' subtrees: double ownership (section 6), which a check
-    # refuses. The reading rules still answer for it, so the manifest is written
-    # without the CLI's check.
+def test_reading_rules(tmp_path: Path, open_collection: OpenCollection) -> None:
+    """Section 7.1: a row path and its ancestors are directories, a row's subtree comes
+    only from its archive, an empty subtree is an empty directory. Entries outside
+    the rows (an invalid collection, written unchecked) are never seen."""
+    a_t = Tree()
+    a_t.add_file("a/f", b"a f")
+    a_t.add_file("a/sub/g", b"a g")
+    c_t = Tree()
+    c_t.add_file("c", b"a file at its own row's path")
+    c_t.add_file("a/f", b"under another archive's row")
+    c_t.add_file("z/f", b"under no row")
+    d_t = Tree()
+    d_t.add_file("d/e/f", b"d e f")
+    d_t.add_file("d/x", b"a file in an ancestor of its row")
+    rows = [("a", "a.corfs"), ("b", "b.corfs"), ("c", "c.corfs"), ("d/e", "d.corfs")]
+    archives = {"a.corfs": a_t, "b.corfs": Tree(), "c.corfs": c_t, "d.corfs": d_t}
     m = make_collection(tmp_path / "c", archives, rows, checked=False)
-    want = base.without("d1").without("top.txt").without("d3/hole").merged(new).merged(as_dir)
-    want.add_dir("d3/hole")
     a = open_collection(m)
-    # check_archive's "top.txt is not a directory" probe does not apply here.
-    assert a.read_dir("top.txt") == [
-        Entry("inner", Kind.FILE, len(b"under a row whose path is a base file"))
-    ]
-    for p, data in want.files.items():
-        assert a.get(p) == data, p
-    for d in ["", *want.dirs]:
-        assert a.read_dir(d) == expected_children(want, d, False), d
-    assert a.stat("d1/old") is None
-    assert a.stat("d1/sub") is None
-    assert a.stat("other/f") is None
-    assert a.stat("d3/hole") == Stat(Kind.DIR, 0)
-    assert a.read_dir("d3/hole") == []
+    assert a.read_dir("") == [Entry(n, Kind.DIR, 0) for n in "abcd"]
+    assert a.get("a/f") == b"a f"
+    assert a.get("a/sub/g") == b"a g"
+    assert a.stat("b") == Stat(Kind.DIR, 0)
+    assert a.read_dir("b") == []
+    assert a.stat("c") == Stat(Kind.DIR, 0)
+    assert a.get("c") is None
+    assert a.read_dir("c") == []
+    assert a.stat("z") is None and a.stat("z/f") is None
+    assert a.read_dir("d") == [Entry("e", Kind.DIR, 0)]
+    assert a.stat("d/x") is None
+    assert a.get("d/e/f") == b"d e f"
+    with pytest.raises(corfs.NotFoundError):
+        a.read_dir("z")
+    with pytest.raises(corfs.NotFoundError):
+        a.read_dir("a/nope")
 
 
 def test_no_root_row(tmp_path: Path, open_collection: OpenCollection) -> None:
@@ -194,14 +192,12 @@ def test_no_root_row(tmp_path: Path, open_collection: OpenCollection) -> None:
     rows = [("d0", "a.corfs"), ("d1/x/y", "b.corfs")]
     sub_b = Tree()
     sub_b.add_file("d1/x/y/z", b"z")
-    # a.corfs holds entries under b.corfs's row: double ownership, written unchecked
-    # as in test_replacement_rules.
-    m = make_collection(tmp_path / "c", {"a.corfs": t, "b.corfs": sub_b}, rows, checked=False)
+    m = make_collection(tmp_path / "c", {"a.corfs": t.subtree("d0"), "b.corfs": sub_b}, rows)
     want = t.subtree("d0").merged(sub_b)
     a = open_collection(m)
     assert a.read_dir("") == [Entry("d0", Kind.DIR, 0), Entry("d1", Kind.DIR, 0)]
     assert a.read_dir("d1") == [Entry("x", Kind.DIR, 0)]
-    assert a.stat("top.txt") is None  # in a.corfs, but no row covers it
+    assert a.stat("top.txt") is None  # no row covers it
     assert a.get("top.txt") is None
     for p, data in want.files.items():
         assert a.get(p) == data
@@ -241,14 +237,50 @@ def test_one_archive_many_rows_and_merge(tmp_path: Path, open_collection: OpenCo
     assert rows is not None and rows[0].archive == rows[1].archive == "merged.corfs"
 
 
-def test_same_archive_rows_see_only_what_they_own(
+def test_sixteen_rows_one_archive(tmp_path: Path, open_collection: OpenCollection) -> None:
+    """Section 11.2: 4 x 4 regions at ``tiles/14/<rx>/<ry>`` merged into one archive
+    that 16 rows point to (the regions are not one directory: ``rx`` takes four
+    values), next to a region kept in its own archive. Reads the same as the separate
+    archives, and nothing is outside the rows."""
+    rng = random.Random(16)
+    root = tmp_path / "c"
+    root.mkdir()
+    regions_t: dict[tuple[int, int], Tree] = {}
+    for rx in range(5):
+        for ry in range(4 if rx < 4 else 1):
+            sub = Tree()
+            for k in range(3):
+                sub.add_file(f"tiles/14/{rx}/{ry}/{k}.png", rng.randbytes(rng.randint(10, 200)))
+            regions_t[(rx, ry)] = sub
+            pack(sub, root / f"r-{rx}-{ry}.corfs", block_size=256)
+    merged = [f"r-{rx}-{ry}.corfs" for rx in range(4) for ry in range(4)]
+    run_cli("merge", *merged, "-o", "r-14-v2.corfs", cwd=root)
+    rows = [f"tiles/14/{rx}/{ry}=r-14-v2.corfs" for rx in range(4) for ry in range(4)]
+    run_cli("collection", "create", "m.corfs.json", *rows, "tiles/14/4/0=r-4-0.corfs", cwd=root)
+    a = open_collection(root / "m.corfs.json")
+    got = a.collection_rows
+    assert got is not None and len(got) == 17
+    assert sum(r.archive == "r-14-v2.corfs" for r in got) == 16
+    check_archive(a, union(*regions_t.values()), False, 16)
+    manifest = parse_manifest((root / "m.corfs.json").read_bytes())
+    with (
+        corfs.Archive.open_mapped(root / "r-14-v2.corfs") as m,
+        corfs.Archive.open_mapped(root / "r-4-0.corfs") as r,
+    ):
+        assert entries_outside_rows(manifest, {"r-14-v2.corfs": m, "r-4-0.corfs": r}) == []
+
+
+def test_same_archive_rows_see_only_their_subtree(
     tmp_path: Path, open_collection: OpenCollection
 ) -> None:
+    """Section 7.1: rows that share an archive each read only below their own path;
+    the archive's ``c/f`` is outside its rows (invalid, written unchecked) and unseen."""
     shared = Tree()
     shared.add_file("a/f", b"a")
     shared.add_file("b/f", b"b")
-    shared.add_file("c/f", b"c (no row owns this)")
-    m = make_collection(tmp_path / "c", {"s.corfs": shared}, [("a", "s.corfs"), ("b", "s.corfs")])
+    shared.add_file("c/f", b"c (no row covers this)")
+    rows = [("a", "s.corfs"), ("b", "s.corfs")]
+    m = make_collection(tmp_path / "c", {"s.corfs": shared}, rows, checked=False)
     a = open_collection(m)
     assert a.get("a/f") == b"a"
     assert a.get("b/f") == b"b"
@@ -257,18 +289,15 @@ def test_same_archive_rows_see_only_what_they_own(
 
 
 def test_spec_example_11_1(tmp_path: Path, open_collection: OpenCollection) -> None:
-    # Section 11.1: the base holds nothing under osaka (no double ownership, section
-    # 6); replacing the region is a new osaka archive and a rebuilt base.
-    base = Tree()
-    base.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
-    base.add_file("readme.txt", b"readme")
+    kyoto = Tree()
+    kyoto.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
     osaka = Tree()
     osaka.add_file("map/kinki/osaka/roads.shp", b"new roads")
     osaka.add_file("map/kinki/osaka/rail.shp", b"rail")
     m = make_collection(
         tmp_path / "c",
-        {"base-v1.corfs": base, "osaka-v2.corfs": osaka},
-        [("", "base-v1.corfs"), ("map/kinki/osaka", "osaka-v2.corfs")],
+        {"kyoto-v1.corfs": kyoto, "osaka-v2.corfs": osaka},
+        [("map/kinki/kyoto", "kyoto-v1.corfs"), ("map/kinki/osaka", "osaka-v2.corfs")],
     )
     a = open_collection(m)
     assert a.get("map/kinki/osaka/roads.shp") == b"new roads"
@@ -276,6 +305,7 @@ def test_spec_example_11_1(tmp_path: Path, open_collection: OpenCollection) -> N
     assert a.get("map/kinki/kyoto/roads.shp") == b"kyoto"
     assert a.stat("map/kinki") == Stat(Kind.DIR, 0)
     assert a.stat("map/kinki/osakax") is None
+    assert a.stat("readme.txt") is None
     assert a.read_dir("map/kinki") == [Entry("kyoto", Kind.DIR, 0), Entry("osaka", Kind.DIR, 0)]
     assert a.read_dir("map/kinki/osaka") == [
         Entry("rail.shp", Kind.FILE, 4),
@@ -283,120 +313,172 @@ def test_spec_example_11_1(tmp_path: Path, open_collection: OpenCollection) -> N
     ]
 
 
-def test_double_owned_is_found_by_the_check(tmp_path: Path) -> None:
-    """Section 6: entries another row owns are reported by ``double_owned`` and by
-    ``corfs collection check``; a disjoint collection has none."""
-    base = Tree()
-    base.add_file("map/kinki/osaka/roads.shp", b"old roads")
-    base.add_file("map/kinki/osaka/old.shp", b"old")
-    base.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
-    osaka = Tree()
-    osaka.add_file("map/kinki/osaka/roads.shp", b"new roads")
-    osaka.add_file("map/kinki/osaka/rail.shp", b"rail")
-    rows = [("", "base-v1.corfs"), ("map/kinki/osaka", "osaka-v2.corfs")]
-    root = tmp_path / "c"
-    m = make_collection(root, {"base-v1.corfs": base, "osaka-v2.corfs": osaka}, rows, checked=False)
+def outside(m: Path, limit: int | None = None) -> list[tuple[str, str]]:
     manifest = parse_manifest(m.read_bytes())
-    archives = {
-        name: corfs.Archive.open_mapped(root / name) for name in ("base-v1.corfs", "osaka-v2.corfs")
-    }
+    refs = {r.archive for r in manifest.rows}
+    archives = {ref: corfs.Archive.open_mapped(m.parent / ref) for ref in refs}
     try:
-        found = double_owned(manifest, archives)
+        return entries_outside_rows(manifest, archives, limit)
     finally:
         for a in archives.values():
             a.close()
-    assert sorted(found) == [
-        ("base-v1.corfs", "map/kinki/osaka/old.shp", "map/kinki/osaka"),
-        ("base-v1.corfs", "map/kinki/osaka/roads.shp", "map/kinki/osaka"),
+
+
+def test_entries_outside_rows(tmp_path: Path) -> None:
+    """Section 6 (the archive's range): ``entries_outside_rows`` reports, as
+    ``corfs collection check`` does, every kind of entry the section lists as outside
+    (or an ancestor of it), and nothing for an archive that keeps to its rows."""
+    a_t = Tree()
+    a_t.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
+    a_t.add_file("map/kinki/kobe/x", b"under a row of another archive")
+    a_t.add_file("map/readme", b"a file in an ancestor of a row")
+    a_t.add_dir("map/kinki/nara")  # a directory in an ancestor, leading to no row
+    a_t.add_file("other/f", b"under no row")
+    a_t.add_file("tiles/1/2", b"a file at a row's path")
+    kobe = Tree()
+    kobe.add_file("map/kinki/kobe/y", b"kobe")
+    rows = [
+        ("map/kinki/kyoto", "a.corfs"),
+        ("tiles/1/2", "a.corfs"),
+        ("map/kinki/kobe", "kobe.corfs"),
     ]
-    with pytest.raises(AssertionError, match="double ownership"):
+    root = tmp_path / "c"
+    m = make_collection(root, {"a.corfs": a_t, "kobe.corfs": kobe}, rows, checked=False)
+    found = outside(m)
+    assert sorted(found) == [
+        ("a.corfs", "map/kinki/kobe"),
+        ("a.corfs", "map/kinki/nara"),
+        ("a.corfs", "map/readme"),
+        ("a.corfs", "other"),
+        ("a.corfs", "tiles/1/2"),
+    ]
+    assert len(outside(m, limit=2)) == 2
+    with pytest.raises(AssertionError, match="outside its rows"):
         run_cli("collection", "check", m)
+    # The CLI refuses to make such a manifest at all.
+    with pytest.raises(AssertionError, match="outside its rows"):
+        run_cli("collection", "create", "m2.corfs.json", *[f"{p}={a}" for p, a in rows], cwd=root)
 
-    # The same rows over disjoint archives: nothing is double-owned.
-    clean = Tree()
-    clean.add_file("map/kinki/kyoto/roads.shp", b"kyoto")
-    root2 = tmp_path / "d"
-    m2 = make_collection(root2, {"base-v1.corfs": clean, "osaka-v2.corfs": osaka}, rows)
-    manifest2 = parse_manifest(m2.read_bytes())
-    archives2 = {
-        name: corfs.Archive.open_mapped(root2 / name)
-        for name in ("base-v1.corfs", "osaka-v2.corfs")
-    }
-    try:
-        assert double_owned(manifest2, archives2) == []
-    finally:
-        for a in archives2.values():
-            a.close()
+    # The same rows over archives that keep to them: nothing outside, and the CLI agrees.
+    clean = a_t.subtree("map/kinki/kyoto")
+    clean.add_dir("tiles/1/2")
+    clean.add_file("tiles/1/2/inner", b"below the row")
+    m2 = make_collection(tmp_path / "d", {"a.corfs": clean, "kobe.corfs": kobe}, rows)
+    assert outside(m2) == []
 
 
-def test_case_insensitive_spellings(tmp_path: Path, open_collection: OpenCollection) -> None:
-    """Section 7.4: rows spell the directories they make, the owner's archive the rest;
-    a row's name wins over a differently spelled archive entry (section 7.2)."""
-    base = Tree()
-    base.add_file("Tiles/README", b"base readme")
-    base.add_file("Tiles/Old/x", b"stale")
+def test_entries_outside_rows_reads_only_above_the_rows(tmp_path: Path) -> None:
+    """The procedure of section 6 reads the listings of the rows' ancestors only: for
+    an archive whose index spans many blocks below its rows, a few blocks are read."""
+    t = tiles([(0, 0), (1, 0)], 5)
+    root = tmp_path / "c"
+    m = make_collection(
+        root,
+        {"t.corfs": t},
+        [("tiles/14/0/0", "t.corfs"), ("tiles/14/1/0", "t.corfs")],
+        block_size=256,
+    )
+    log: list[tuple[int, int]] = []
+    source = CountingSource(corfs.FileSource(root / "t.corfs"), log)
+    with corfs.Archive.open_remote(source, prefix_bytes=64) as a:
+        log.clear()
+        assert entries_outside_rows(parse_manifest(m.read_bytes()), {"t.corfs": a}) == []
+        reads = len(log)
+    data = (root / "t.corfs").read_bytes()
+    h = F.parse_header(data[:64], len(data))
+    n_blocks = F.Table(data, h.root.offset, h.root.length).n
+    print(f"\nchecking the range: {reads} reads of an archive of {n_blocks} index blocks")
+    # "", tiles, tiles/14: three listings, each a block or two.
+    assert reads <= 6 < n_blocks, (reads, n_blocks)
+
+
+def test_nested_rows_are_refused(tmp_path: Path) -> None:
+    """Section 6: rows must not overlap; a manifest with nested rows is refused when
+    opened, and the CLI does not write one."""
+    t = Tree()
+    t.add_file("a/b/f", b"f")
+    root = tmp_path / "c"
+    with pytest.raises(AssertionError, match="overlap"):
+        make_collection(root, {"x.corfs": t, "y.corfs": t.subtree("a/b")},
+                        [("a", "x.corfs"), ("a/b", "y.corfs")])  # fmt: skip
+    for rows in ([("", "x.corfs"), ("a/b", "y.corfs")], [("a", "x.corfs"), ("a/b", "y.corfs")]):
+        m = write_manifest(root, rows, False)
+        for opener in (
+            corfs.Archive.open_collection_mapped,
+            corfs.Archive.open_collection_unmapped,
+        ):
+            with pytest.raises(corfs.CollectionError, match="overlap"):
+                opener(m)
+
+
+def test_case_insensitive_collection(tmp_path: Path, open_collection: OpenCollection) -> None:
+    """Sections 6 and 7: rows and archives are lower case; any spelling finds an entry,
+    listings and ``stored_path`` give lower case, resuming folds the name."""
     reg = Tree()
     reg.add_file("TILES/14/A/File.PNG", b"png")
+    reg.add_file("TILES/14/A/b.png", b"b")
     reg.add_dir("TILES/14/A/Empty")
+    other = Tree()
+    other.add_file("Tiles/15/X", b"x")
     m = make_collection(
         tmp_path / "c",
-        {"base.corfs": base, "reg.corfs": reg},
-        [("", "base.corfs"), ("tiles/14", "reg.corfs")],
+        {"reg.corfs": reg, "other.corfs": other},
+        [("Tiles/14", "reg.corfs"), ("TILES/15", "other.corfs")],
         ci=True,
     )
     a = open_collection(m)
-    assert a.stored_path("TILES/14/a/file.png") == "tiles/14/A/File.PNG"
+    assert a.collection_rows is not None
+    assert [r.path for r in a.collection_rows] == ["tiles/14", "tiles/15"]
+    for q in ("TILES/14/a/file.png", "tiles/14/A/File.PNG", "Tiles/14/a/FILE.png"):
+        assert a.get(q) == b"png"
+        assert a.stored_path(q) == "tiles/14/a/file.png"
     assert a.stored_path("Tiles") == "tiles"
-    assert a.stored_path("tiles/readme") == "tiles/README"
-    assert a.stored_path("tiles/14/a/empty") == "tiles/14/A/Empty"
-    assert a.stored_path("tiles/old") == "tiles/Old"
+    assert a.stored_path("TILES/15") == "tiles/15"
+    assert a.stored_path("tiles/14/A/EMPTY") == "tiles/14/a/empty"
     assert a.stored_path("tiles/14/nope") is None
+    assert a.stored_path("tiles/16") is None
     assert a.read_dir("") == [Entry("tiles", Kind.DIR, 0)]
-    assert a.read_dir("TILES") == [
-        Entry("README", Kind.FILE, 11),
-        Entry("14", Kind.DIR, 0),
-        Entry("Old", Kind.DIR, 0),
+    assert a.read_dir("TILES") == [Entry("14", Kind.DIR, 0), Entry("15", Kind.DIR, 0)]
+    assert a.read_dir("TILES/14/A") == [
+        Entry("b.png", Kind.FILE, 1),
+        Entry("file.png", Kind.FILE, 3),
+        Entry("empty", Kind.DIR, 0),
     ]
-    assert list(a.list("tiles", after=("14", Kind.DIR))) == [Entry("Old", Kind.DIR, 0)]
-    assert list(a.list("tiles", kinds=ListKinds.DIRS, after=("readme", Kind.FILE))) == [
-        Entry("14", Kind.DIR, 0),
-        Entry("Old", Kind.DIR, 0),
+    assert list(a.list("tiles/14/a", after=("B.PNG", Kind.FILE))) == [
+        Entry("file.png", Kind.FILE, 3),
+        Entry("empty", Kind.DIR, 0),
     ]
-    assert a.get("tiles/14/a/file.png") == b"png"
+    assert list(a.list("Tiles", after=("14", Kind.DIR))) == [Entry("15", Kind.DIR, 0)]
+    assert a.read_dir("Tiles/15") == [Entry("x", Kind.FILE, 1)]
 
 
-def test_row_names_merge_into_listings(tmp_path: Path, open_collection: OpenCollection) -> None:
-    """Row-made names interleave with the archive's directories in key order, hide a
-    file of the same name, and take part in kinds and resuming."""
-    base = Tree()
-    for n in ["a", "c", "e"]:
-        base.add_dir(f"d/{n}")
-    base.add_file("d/b", b"file b, hidden by row d/b")
-    base.add_file("d/z", b"z")
-    rowt = Tree()
-    rowt.add_file("d/b/in", b"in")
+def test_listing_above_rows_reads_no_archive(tmp_path: Path) -> None:
+    """Section 7.2: the listing of an ancestor of rows is the names the rows make, all
+    directories, and opens no archive; kinds and resuming apply to it."""
+    t = Tree()
+    t.add_file("d/b/in", b"in")
+    t.add_file("d/d/in", b"in")
+    x = Tree()
+    x.add_file("d/a/x/f", b"f")
+    root = tmp_path / "c"
     m = make_collection(
-        tmp_path / "c",
-        {"base.corfs": base, "row.corfs": rowt},
-        [("", "base.corfs"), ("d/b", "row.corfs"), ("d/d", "row.corfs")],
-        checked=False,  # the file at d/b in the base is double ownership (section 6)
+        root,
+        {"row.corfs": t, "x.corfs": x},
+        [("d/b", "row.corfs"), ("d/d", "row.corfs"), ("d/a/x", "x.corfs")],
     )
-    a = open_collection(m)
-    want = [
-        Entry("z", Kind.FILE, 1),
-        Entry("a", Kind.DIR, 0),
-        Entry("b", Kind.DIR, 0),
-        Entry("c", Kind.DIR, 0),
-        Entry("d", Kind.DIR, 0),
-        Entry("e", Kind.DIR, 0),
-    ]
-    assert a.read_dir("d") == want
-    for i, e in enumerate(want):
-        assert list(a.list("d", after=e)) == want[i + 1 :]
-    assert list(a.list("d", kinds=ListKinds.FILES)) == want[:1]
-    assert a.stat("d/b") == Stat(Kind.DIR, 0)
-    assert a.get("d/b") is None
-    assert a.read_dir("d/d") == []  # row.corfs has nothing under d/d
+    opens = _Opens(root)
+    with corfs.Archive.open_collection_remote(m.read_bytes(), opens) as a:
+        want = [Entry("a", Kind.DIR, 0), Entry("b", Kind.DIR, 0), Entry("d", Kind.DIR, 0)]
+        assert a.read_dir("d") == want
+        for i, e in enumerate(want):
+            assert list(a.list("d", after=e)) == want[i + 1 :]
+        assert list(a.list("d", after=("zzz", Kind.FILE))) == want
+        assert list(a.list("d", after=("c", Kind.DIR))) == want[2:]
+        assert list(a.list("d", kinds=ListKinds.FILES)) == []
+        assert a.read_dir("") == [Entry("d", Kind.DIR, 0)]
+        assert a.read_dir("d/a") == [Entry("x", Kind.DIR, 0)]
+        assert opens.counts == {}
+        assert opens.log == []
 
 
 def test_zero_rows(tmp_path: Path) -> None:
@@ -431,6 +513,15 @@ def manifest_with(**changes: object) -> bytes:
         else:
             m[k] = v
     return json.dumps(m).encode()
+
+
+def rows_manifest(paths: list[str], ci: bool = False) -> bytes:
+    """A manifest with a row for each path, each to its own archive."""
+    rows = [
+        {"path": p, "archive": f"a{i}.corfs", "size": 1, "root_crc32c": 1}
+        for i, p in enumerate(paths)
+    ]
+    return json.dumps({**VALID, "case_insensitive": ci, "rows": rows}).encode()
 
 
 ROW = '{"path": "", "archive": "a.corfs", "size": 1, "root_crc32c": 2}'
@@ -482,26 +573,15 @@ INVALID: list[bytes] = [
     json.dumps(
         {**VALID, "rows": [VALID["rows"][0], VALID["rows"][0]]}  # type: ignore[index]
     ).encode(),
-    json.dumps(
-        {
-            **VALID,
-            "case_insensitive": True,
-            "rows": [
-                {"path": "Tiles", "archive": "a.corfs", "size": 1, "root_crc32c": 1},
-                {"path": "tiles", "archive": "b.corfs", "size": 1, "root_crc32c": 1},
-            ],
-        }
-    ).encode(),
-    json.dumps(
-        {
-            **VALID,
-            "case_insensitive": True,
-            "rows": [
-                {"path": "Tiles/a", "archive": "a.corfs", "size": 1, "root_crc32c": 1},
-                {"path": "tiles/b", "archive": "b.corfs", "size": 1, "root_crc32c": 1},
-            ],
-        }
-    ).encode(),
+    # Rows that overlap (section 6): the root and another row, a row and one below it
+    # (in either order), and an upper-case row path in a case-insensitive collection.
+    rows_manifest(["", "tiles/14"]),
+    rows_manifest(["tiles/14", ""]),
+    rows_manifest(["a", "a/b"]),
+    rows_manifest(["a/b/c", "x", "a"]),
+    rows_manifest(["tiles/14/5", "tiles/14/56", "tiles/14/5/1"]),
+    rows_manifest(["Tiles"], ci=True),
+    rows_manifest(["tiles/14/A"], ci=True),
     json.dumps(
         {
             **VALID,
@@ -566,17 +646,42 @@ def test_valid_manifests() -> None:
     m = parse_manifest(text.encode())
     assert m.case_insensitive
     assert m.rows[0] == corfs.Row("a/日", "a/b-c_d.e~f", 2**53 - 1, 0)
-    # The spec's examples.
+    # Rows that do not overlap: covering is by whole components.
+    for paths in (["tiles/14/5", "tiles/14/56"], ["a/b", "a/c"], ["a.b", "a/b", "a-b"]):
+        parse_manifest(rows_manifest(paths))
+    # Upper case is refused only in a case-insensitive collection.
+    parse_manifest(rows_manifest(["Tiles"]))
+    parse_manifest(rows_manifest(["tiles/14/a", "日本/Ａ", "é"], ci=True))
+    # The spec's examples (sections 3 and 11), and 16 rows pointing to one archive.
     for example in [
         {
             **VALID,
             "rows": [
                 {
-                    "path": "",
-                    "archive": "base-v1.corfs",
+                    "path": "map/kinki/kyoto",
+                    "archive": "kyoto-v1.corfs",
                     "size": 812345678901,
                     "root_crc32c": 2882400018,
+                },
+                {
+                    "path": "tiles/14/56/25",
+                    "archive": "r-14-56-25-v2.corfs",
+                    "size": 23456789,
+                    "root_crc32c": 305419896,
+                },
+            ],
+        },
+        {
+            **VALID,
+            "rows": [
+                {
+                    "path": f"tiles/14/{x}/{y}",
+                    "archive": "r-14-v2.corfs",
+                    "size": 45444159,
+                    "root_crc32c": 1592642397,
                 }
+                for x in range(4)
+                for y in range(4)
             ],
         },
     ]:
@@ -608,7 +713,7 @@ def test_bad_archives_fail_on_first_use(tmp_path: Path, open_collection: OpenCol
     putting the archive back makes it work."""
     t = Tree()
     t.add_file("a/f", b"a")
-    t.add_file("b/f", b"b")
+    t.add_file("b/x/f", b"b")
     root = tmp_path / "c"
     m = make_collection(root, {"a.corfs": t.subtree("a"), "b.corfs": t.subtree("b")},
                         [("a", "a.corfs"), ("b/x", "b.corfs")])  # fmt: skip
@@ -745,21 +850,20 @@ def tiles(regions_xy: list[tuple[int, int]], seed: int) -> Tree:
 
 
 def test_collection_request_counts(tmp_path: Path) -> None:
-    """The cases of ``docs/roadmap.md`` section 10 (Rust: 3, 1, 3, 0, 2, 2, 0, 0)."""
-    # The base holds nothing under the region's row (double ownership, section 6);
-    # no measured operation read the base's copies there.
-    base = tiles([(0, 0), (2, 0)], 1)
-    reg = tiles([(1, 0)], 2)
+    """The cases of ``docs/roadmap.md`` section 10: ``tiles/14/56/25`` in an archive of
+    its own, ``tiles/14/55/25`` and ``tiles/14/57/25`` in one archive merged from two
+    (Rust: 0, 3, 1, 3, 0, 2, 0, 0)."""
     root = tmp_path / "c"
-    m = make_collection(
-        root,
-        {"base.corfs": base, "reg.corfs": reg},
-        [("", "base.corfs"), ("tiles/14/1/0", "reg.corfs")],
-        block_size=None,
-    )
+    root.mkdir()
+    pack(tiles([(56, 25)], 1), root / "r-56.corfs")
+    pack(tiles([(55, 25)], 2), root / "r-55.corfs")
+    pack(tiles([(57, 25)], 3), root / "r-57.corfs")
+    run_cli("merge", "r-55.corfs", "r-57.corfs", "-o", "r-55-57.corfs", cwd=root)
+    rows = ["tiles/14/56/25=r-56.corfs", "tiles/14/55/25=r-55-57.corfs"]
+    run_cli("collection", "create", "m.corfs.json", *rows, "tiles/14/57/25=r-55-57.corfs", cwd=root)
+    manifest = (root / "m.corfs.json").read_bytes()
     opens = _Opens(root)
     log = opens.log
-    a = corfs.Archive.open_collection_remote(m.read_bytes(), opens)
     counts: dict[str, tuple[int, int]] = {}
 
     def measure(name: str, op: Callable[[], object]) -> None:
@@ -767,31 +871,35 @@ def test_collection_request_counts(tmp_path: Path) -> None:
         op()
         counts[name] = (len(log), sum(n for _, n in log))
 
+    a = corfs.Archive.open_collection_remote(manifest, opens)
     measure("open", lambda: None)
-    measure("first tile of a new archive", lambda: a.get("tiles/14/1/0/16/0.png"))
-    measure("second tile, same archive", lambda: a.get("tiles/14/1/0/16/1.png"))
-    measure("first tile of the base", lambda: a.get("tiles/14/0/0/0/0.png"))
-    measure("parent listing, owner open", lambda: a.read_dir("tiles/14/0/0/0"))
-    a.close()
-    a = corfs.Archive.open_collection_remote(m.read_bytes(), opens)
-    measure("parent listing, base not open", lambda: a.read_dir("tiles/14/0/0"))
-    measure("region listing, region not open", lambda: a.read_dir("tiles/14/1/0/16"))
-    measure("row-made directory stat", lambda: a.stat("tiles/14/1"))
-    a.close()
-    noroot = make_collection(
-        tmp_path / "n", {"reg.corfs": reg}, [("tiles/14/1/0", "reg.corfs")], block_size=None
+    measure("first tile of a new archive", lambda: a.get("tiles/14/56/25/896/400.png"))
+    measure("second tile, same archive", lambda: a.get("tiles/14/56/25/896/401.png"))
+    measure("first tile of the merged archive", lambda: a.get("tiles/14/57/25/912/400.png"))
+    measure(
+        "listings of the rows' ancestors (archives open)",
+        lambda: (a.read_dir(""), a.read_dir("tiles/14"), a.read_dir("tiles/14/57")),
     )
-    opens2 = _Opens(tmp_path / "n")
-    b = corfs.Archive.open_collection_remote(noroot.read_bytes(), opens2)
-    log2 = opens2.log
-    b.get("tiles/14/5/5/80/80.png")
-    b.read_dir("tiles/14")
-    counts["tile and listing outside every row (no base)"] = (len(log2), sum(n for _, n in log2))
-    b.close()
+    a.close()
+    a = corfs.Archive.open_collection_remote(manifest, opens)
+    measure(
+        "listings of the rows' ancestors (nothing open)",
+        lambda: (a.read_dir(""), a.read_dir("tiles/14"), a.read_dir("tiles/14/57")),
+    )
+    measure("region directory listing, region not open", lambda: a.read_dir("tiles/14/56/25/896"))
+
+    def outside_every_row() -> None:
+        assert a.get("tiles/14/58/25/928/400.png") is None
+        with pytest.raises(corfs.NotFoundError):
+            a.read_dir("tiles/14/58/25/928")
+
+    measure("tile and its parent's listing under no row", outside_every_row)
+    measure("row-made directory stat", lambda: a.stat("tiles/14/56"))
+    a.close()
     print()
     for k, (n, nbytes) in counts.items():
         print(f"{k}: {n} requests, {nbytes} bytes")
-    assert [n for n, _ in counts.values()] == [0, 3, 1, 3, 0, 2, 2, 0, 0]
+    assert [n for n, _ in counts.values()] == [0, 3, 1, 3, 0, 0, 2, 0, 0]
 
 
 def test_collection_url_query_and_requests(tmp_path: Path, http: RangeServer) -> None:
