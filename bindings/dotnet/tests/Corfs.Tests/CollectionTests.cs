@@ -8,8 +8,9 @@ using Xunit;
 namespace Corfs.Tests
 {
     /// <summary>
-    /// <see cref="CorfsArchive.OpenCollectionMapped"/> and <see cref="CorfsArchive.OpenCollectionUnmapped"/>: a
-    /// collection reads like the main archive, plus the second archive's row.
+    /// <see cref="CorfsArchive.OpenCollectionMapped"/> and <see cref="CorfsArchive.OpenCollectionUnmapped"/>: below
+    /// its rows <c>dir</c> and <c>big</c> a collection reads like the main archive, below <c>extra</c> like the
+    /// second archive, and what no row covers is not there.
     /// </summary>
     public class CollectionTests
     {
@@ -26,7 +27,8 @@ namespace Corfs.Tests
             Assert.Null(c.FileCount);
             Assert.Null(c.Length);
             Assert.False(c.IsCaseInsensitive);
-            Assert.Equal("hello", Encoding.UTF8.GetString(c.ReadAllBytes("a.txt")));
+            Assert.Equal("bee", Encoding.UTF8.GetString(c.ReadAllBytes("dir/b.txt")));
+            Assert.Null(c.GetEntry("a.txt"));
             Assert.Equal(TestArchives.CTxt, c.ReadAllBytes("dir/sub/c.txt"));
             Assert.Equal("xx", Encoding.UTF8.GetString(c.ReadAllBytes("extra/x.txt")));
             Assert.Equal(CorfsEntryKind.Directory, c.GetEntry("extra")!.Kind);
@@ -35,7 +37,7 @@ namespace Corfs.Tests
                 m.EnumerateEntries("big").Select(e => e.FullName),
                 c.EnumerateEntries("big").Select(e => e.FullName));
             Assert.Equal(
-                m.EnumerateEntries("").Select(e => e.Name).Append("extra").OrderBy(n => n, StringComparer.Ordinal),
+                new[] { "big", "dir", "extra" },
                 c.EnumerateEntries("").Select(e => e.Name).OrderBy(n => n, StringComparer.Ordinal));
             using var s = c.OpenRead("extra/x.txt");
             Assert.Equal(2, s.Length);
@@ -61,14 +63,14 @@ namespace Corfs.Tests
             var files = new Dictionary<string, byte[]>
             {
                 ["c.corfs.json"] = File.ReadAllBytes(TestArchives.Collection),
-                ["t.corfs"] = File.ReadAllBytes(TestArchives.Main),
+                ["part.corfs"] = File.ReadAllBytes(Path.Combine(TestArchives.Root, "part.corfs")),
                 ["extra.corfs"] = File.ReadAllBytes(Path.Combine(TestArchives.Root, "extra.corfs")),
             };
             using var server = new RangeServer(files);
             using var c = CorfsArchive.OpenCollectionUrl(server.BaseUrl + "c.corfs.json?sig=1#frag");
             Assert.Null(c.FileCount);
             Assert.Null(c.Length);
-            Assert.Equal("hello", Encoding.UTF8.GetString(c.ReadAllBytes("a.txt")));
+            Assert.Equal("bee", Encoding.UTF8.GetString(c.ReadAllBytes("dir/b.txt")));
             Assert.Equal(TestArchives.CTxt, c.ReadAllBytes("dir/sub/c.txt"));
             Assert.Equal("xx", Encoding.UTF8.GetString(c.ReadAllBytes("extra/x.txt")));
             Assert.Equal(CorfsEntryKind.Directory, c.GetEntry("extra")!.Kind);
@@ -78,7 +80,7 @@ namespace Corfs.Tests
             files.Remove("extra.corfs");
             using var without = new RangeServer(files);
             using var broken = CorfsArchive.OpenCollectionUrl(without.BaseUrl + "c.corfs.json");
-            Assert.Equal("hello", Encoding.UTF8.GetString(broken.ReadAllBytes("a.txt")));
+            Assert.Equal("bee", Encoding.UTF8.GetString(broken.ReadAllBytes("dir/b.txt")));
             Assert.Equal(CorfsEntryKind.Directory, broken.GetEntry("extra")!.Kind);
             Assert.Throws<CorfsException>(() => broken.ReadAllBytes("extra/x.txt"));
         }

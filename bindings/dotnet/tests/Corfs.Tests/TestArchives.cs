@@ -37,8 +37,9 @@ namespace Corfs.Tests
         public static string Root => Lazy.Value.Root;
 
         /// <summary>
-        /// A collection manifest: row <c>""</c> is the main archive, row <c>extra</c> an archive holding
-        /// <c>extra/x.txt</c> "xx".
+        /// A collection manifest of rows that do not overlap: rows <c>big</c> and <c>dir</c> name
+        /// <c>part.corfs</c>, which holds those two directories of the main tree (and nothing else, as an
+        /// archive of a collection must), and row <c>extra</c> names an archive holding <c>extra/x.txt</c> "xx".
         /// </summary>
         public static string Collection => Lazy.Value.Collection;
 
@@ -92,6 +93,14 @@ namespace Corfs.Tests
             paths.Japanese = Path.Combine(jaDir, "地図.corfs");
             File.Copy(paths.Main, paths.Japanese);
 
+            string partSrc = Path.Combine(root, "part-src");
+            foreach (string dir in new[] { "dir", "big" })
+            {
+                CopyTree(Path.Combine(src, dir), Path.Combine(partSrc, dir));
+            }
+            string part = Path.Combine(root, "part.corfs");
+            Pack(partSrc, part);
+
             string extraSrc = Path.Combine(root, "extra-src");
             Directory.CreateDirectory(Path.Combine(extraSrc, "extra"));
             File.WriteAllBytes(Path.Combine(extraSrc, "extra", "x.txt"), Encoding.UTF8.GetBytes("xx"));
@@ -99,8 +108,21 @@ namespace Corfs.Tests
             paths.Collection = Path.Combine(root, "c.corfs.json");
             File.WriteAllText(paths.Collection,
                 "{\"format\": \"corfs-collection\", \"version\": 1, \"case_insensitive\": false, \"rows\": ["
-                + Row("", paths.Main) + ", " + Row("extra", Path.Combine(root, "extra.corfs")) + "]}");
+                + Row("big", part) + ", " + Row("dir", part) + ", " + Row("extra", Path.Combine(root, "extra.corfs")) + "]}");
             return paths;
+        }
+
+        private static void CopyTree(string from, string to)
+        {
+            Directory.CreateDirectory(to);
+            foreach (string f in Directory.GetFiles(from))
+            {
+                File.Copy(f, Path.Combine(to, Path.GetFileName(f)));
+            }
+            foreach (string d in Directory.GetDirectories(from))
+            {
+                CopyTree(d, Path.Combine(to, Path.GetFileName(d)));
+            }
         }
 
         /// <summary>A manifest row for the archive at <paramref name="archive"/>, pinned by its header.</summary>

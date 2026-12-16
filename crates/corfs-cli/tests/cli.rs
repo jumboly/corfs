@@ -858,16 +858,16 @@ fn serve_dir(root: std::path::PathBuf) -> String {
     format!("http://{addr}/")
 }
 
-/// spec/collection.md §11.1: a base and a newer region in a subdirectory. The base
-/// holds nothing under the region's path (double ownership, §6).
+/// spec/collection.md §11.1, with regions that do not overlap: `base-v1.corfs` holds
+/// Tokyo and Kyoto (two rows name it), and a newer Osaka lies in a subdirectory.
 fn osaka(t: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let base = t.join("base-v1.corfs");
     pack_tree(
         t,
         &base,
         &[
+            ("map/kanto/tokyo/roads.shp", "tokyo"),
             ("map/kinki/kyoto/roads.shp", "kyoto"),
-            ("readme.txt", "read me"),
         ],
         &[],
         &[],
@@ -887,21 +887,32 @@ fn osaka(t: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     (base, region)
 }
 
+/// The rows of [`osaka`], as `collection create` arguments.
+fn osaka_rows(base: &Path, region: &Path) -> [String; 3] {
+    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
+    [
+        row("map/kinki/osaka", region),
+        row("map/kanto/tokyo", base),
+        row("map/kinki/kyoto", base),
+    ]
+}
+
 #[test]
 fn collection_create_check_and_read() {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let (base, region) = osaka(t);
     let m = t.join("m.corfs.json");
-    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
+    let [r_osaka, r_tokyo, r_kyoto] = osaka_rows(&base, &region);
     let s = ok(corfs(&[
         &"collection",
         &"create",
         &m,
-        &row("map/kinki/osaka", &region),
-        &row("", &base),
+        &r_osaka,
+        &r_tokyo,
+        &r_kyoto,
     ]));
-    assert_eq!(s, "rows:          2\narchives:      2\n");
+    assert_eq!(s, "rows:          3\narchives:      2\n");
     let text = fs::read_to_string(&m).unwrap();
     // The reference into the subdirectory is written with '/' on every OS.
     assert!(
@@ -909,7 +920,7 @@ fn collection_create_check_and_read() {
         "{text}"
     );
     let parsed = corfs::collection::Manifest::parse(text.as_bytes()).unwrap();
-    assert_eq!(parsed.rows[0].path, "", "canonical order");
+    assert_eq!(parsed.rows[0].path, "map/kanto/tokyo", "canonical order");
     assert_eq!(parsed.rows[0].size, fs::metadata(&base).unwrap().len());
     assert_eq!(parsed.to_json(), text);
     // The library opens and reads it.
@@ -930,16 +941,18 @@ fn collection_create_check_and_read() {
         &"collection",
         &"create",
         &m2,
-        &row("", &base),
-        &row("map/kinki/osaka", &region),
+        &r_kyoto,
+        &r_tokyo,
+        &r_osaka,
     ]));
     assert_eq!(fs::read(&m2).unwrap(), text.as_bytes());
     let list = t.join("rows.tsv");
     fs::write(
         &list,
         format!(
-            "map/kinki/osaka\t{}\r\n\r\n\t{}\r\n",
+            "map/kinki/osaka\t{}\r\n\r\nmap/kanto/tokyo\t{}\r\nmap/kinki/kyoto\t{}\n",
             region.display(),
+            base.display(),
             base.display()
         ),
     )
@@ -955,7 +968,11 @@ fn collection_create_check_and_read() {
     assert_eq!(fs::read(&m3).unwrap(), text.as_bytes());
     let out = Command::new(env!("CARGO_BIN_EXE_corfs"))
         .current_dir(t)
-        .args(["collection", "create", "m4.corfs.json", "=base-v1.corfs"])
+        .args(["collection", "create", "m4.corfs.json"])
+        .args([
+            "map/kanto/tokyo=base-v1.corfs",
+            "map/kinki/kyoto=base-v1.corfs",
+        ])
         .args(["--rows-from", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -977,11 +994,13 @@ fn collection_create_check_and_read() {
     let s = ok(corfs(&[&"info", &m]));
     assert_eq!(
         s,
-        "collection:    2 rows, 2 archives\ncase:          sensitive\n\
-         row:           \"\" -> base-v1.corfs\n\
+        "collection:    3 rows, 2 archives\ncase:          sensitive\n\
+         row:           \"map/kanto/tokyo\" -> base-v1.corfs\n\
+         row:           \"map/kinki/kyoto\" -> base-v1.corfs\n\
          row:           \"map/kinki/osaka\" -> sub/osaka-v2.corfs\n"
     );
-    assert_eq!(ok(corfs(&[&"list", &m, &""])), "readme.txt\nmap/\n");
+    assert_eq!(ok(corfs(&[&"list", &m, &""])), "map/\n");
+    assert_eq!(ok(corfs(&[&"list", &m, &"map"])), "kanto/\nkinki/\n");
     assert_eq!(ok(corfs(&[&"list", &m, &"map/kinki"])), "kyoto/\nosaka/\n");
     assert_eq!(
         ok(corfs(&[&"list", &m, &"map/kinki/osaka"])),
@@ -1009,7 +1028,7 @@ fn collection_create_check_and_read() {
     ];
     for (cmd, out) in runs {
         if cmd == "check" {
-            assert_eq!(ok(out), "ok: 2 rows, 2 archives, 4 files verified\n");
+            assert_eq!(ok(out), "ok: 3 rows, 2 archives, 4 files verified\n");
             continue;
         }
         let err = fails_cleanly(out, cmd);
@@ -1018,7 +1037,7 @@ fn collection_create_check_and_read() {
     assert!(!out_dir.exists());
     assert_eq!(
         ok(corfs(&[&"collection", &"check", &m])),
-        "ok: 2 rows, 2 archives\n"
+        "ok: 3 rows, 2 archives\n"
     );
 
     // Over HTTP, with a query string carried to the archives.
@@ -1034,7 +1053,7 @@ fn collection_create_check_and_read() {
     );
     assert_eq!(
         ok(corfs(&[&"collection", &"check", &url])),
-        "ok: 2 rows, 2 archives\n"
+        "ok: 3 rows, 2 archives\n"
     );
     assert!(fail(corfs(&[&"collection", &"check", &url, &"--full"])).contains("local"));
 }
@@ -1067,7 +1086,7 @@ fn collection_create_errors() {
             "not in the manifest's directory",
         ),
         (vec![row("", &spaced)], t, "cannot be written in a manifest"),
-        (vec![row("", &base), row("q", &ci)], t, "--ignore-case"),
+        (vec![row("map", &base), row("q", &ci)], t, "--ignore-case"),
         (vec![row("a//b", &base)], t, "not a valid archive path"),
         (vec![row("/a", &base)], t, "not a valid archive path"),
         (vec![row("", &t.join("missing.corfs"))], t, "missing.corfs"),
@@ -1076,6 +1095,17 @@ fn collection_create_errors() {
         (vec!["x=".into()], t, "PATH=ARCHIVE"),
         (vec![], t, "no rows"),
         (vec![row("a", &base), row("a", &region)], t, "same path"),
+        // Rows that overlap (spec/collection.md §6), the root row included.
+        (
+            vec![row("", &base), row("map/kinki/osaka", &region)],
+            t,
+            "must not overlap",
+        ),
+        (
+            vec![row("map/kinki", &base), row("map/kinki/osaka", &region)],
+            t,
+            "must not overlap",
+        ),
         (
             vec!["--rows-from".into(), tsv.display().to_string()],
             t,
@@ -1101,19 +1131,34 @@ fn collection_create_errors() {
     assert!(err.contains("already exists"), "{err}");
     assert_eq!(fs::read_to_string(&m).unwrap(), "keep");
     // A row whose archive has nothing below it: written, with a warning.
-    let typo = t.join("typo.corfs.json");
+    let empty = t.join("empty.corfs");
+    pack_tree(t, &empty, &[], &[], &[]);
+    let hollow = t.join("hollow.corfs.json");
     let out = corfs(&[
         &"collection",
         &"create",
-        &typo,
-        &row("map/kinki/osak", &region),
+        &hollow,
+        &row("map/kinki/nara", &empty),
     ]);
     let err = stderr_of(&out);
     ok(out);
     assert!(
-        err.contains("warning: row \"map/kinki/osak\"") && err.contains("nothing"),
+        err.contains("warning: row \"map/kinki/nara\"") && err.contains("nothing"),
         "{err}"
     );
+    // A mistyped row path leaves the archive's contents outside its row: refused.
+    let typo = t.join("typo.corfs.json");
+    let err = fail(corfs(&[
+        &"collection",
+        &"create",
+        &typo,
+        &row("map/kinki/osak", &region),
+    ]));
+    assert!(
+        err.contains("outside its rows") && err.contains("\"map/kinki/osaka\""),
+        "{err}"
+    );
+    assert!(!typo.exists());
 }
 
 /// Ignoring case, `collection create` writes the row paths in lower case (a
@@ -1123,9 +1168,9 @@ fn collection_create_errors() {
 fn collection_create_ignoring_case_writes_lower_case_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
-    let (base, region) = (t.join("Base.corfs"), t.join("Region.corfs"));
+    let (kyoto, region) = (t.join("Kyoto.corfs"), t.join("Region.corfs"));
     let ic = ["--ignore-case"];
-    pack_tree(t, &base, &[("README", "r"), ("Map/x", "old")], &[], &ic);
+    pack_tree(t, &kyoto, &[("Map/Kyoto/README", "r")], &[], &ic);
     pack_tree(t, &region, &[("Map/Osaka/Roads.shp", "new")], &[], &ic);
     let m = t.join("m.corfs.json");
     let row = |p: &str, a: &Path| format!("{p}={}", a.display());
@@ -1133,7 +1178,7 @@ fn collection_create_ignoring_case_writes_lower_case_paths() {
         &"collection",
         &"create",
         &m,
-        &row("", &base),
+        &row("MAP/KYOTO", &kyoto),
         &row("MAP/Osaka", &region),
     ]));
     let parsed = corfs::collection::Manifest::parse(&fs::read(&m).unwrap()).unwrap();
@@ -1143,13 +1188,28 @@ fn collection_create_ignoring_case_writes_lower_case_paths() {
         .iter()
         .map(|r| (r.path.as_str(), r.archive.as_str()))
         .collect();
-    assert_eq!(rows, [("", "Base.corfs"), ("map/osaka", "Region.corfs")]);
+    assert_eq!(
+        rows,
+        [("map/kyoto", "Kyoto.corfs"), ("map/osaka", "Region.corfs")]
+    );
     let a = corfs::Archive::open_collection_mapped(&m).unwrap();
     assert_eq!(
         a.get("Map/OSAKA/roads.SHP").unwrap().as_deref(),
         Some(&b"new"[..])
     );
     assert!(ok(corfs(&[&"info", &m])).contains("lower case"));
+    // Rows that overlap only when case is ignored.
+    let err = fails_cleanly(
+        corfs(&[
+            &"collection",
+            &"create",
+            &t.join("m2.corfs.json"),
+            &row("Map", &kyoto),
+            &row("map/osaka", &region),
+        ]),
+        "overlap ignoring case",
+    );
+    assert!(err.contains("must not overlap"), "{err}");
 }
 
 #[test]
@@ -1158,14 +1218,14 @@ fn collection_check_catches_missing_and_mismatched_archives() {
     let t = tmp.path();
     let (base, region) = osaka(t);
     let m = t.join("m.corfs.json");
-    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
+    let [r_osaka, r_tokyo, r_kyoto] = osaka_rows(&base, &region);
     ok(corfs(&[
         &"collection",
         &"create",
         &m,
-        &row("", &base),
-        &row("map/kinki/osaka", &region),
-        &row("map/kinki/kyoto", &base),
+        &r_tokyo,
+        &r_osaka,
+        &r_kyoto,
     ]));
     let text = fs::read_to_string(&m).unwrap();
     let check = |m: &Path| corfs(&[&"collection", &"check", &m]);
@@ -1186,7 +1246,7 @@ fn collection_check_catches_missing_and_mismatched_archives() {
         (
             "\"case_insensitive\": false".into(),
             "\"case_insensitive\": true".into(),
-            "base-v1.corfs (rows \"\", \"map/kinki/kyoto\")",
+            "base-v1.corfs (rows \"map/kanto/tokyo\", \"map/kinki/kyoto\")",
             "case-sensitive, the manifest says case-insensitive",
         ),
     ];
@@ -1217,22 +1277,28 @@ fn collection_check_catches_missing_and_mismatched_archives() {
     let err = fail(check(&m));
     assert!(err.contains("its size is"), "{err}");
     assert!(
-        err.contains("base-v1.corfs (rows \"\", \"map/kinki/kyoto\"): "),
+        err.contains("base-v1.corfs (rows \"map/kanto/tokyo\", \"map/kinki/kyoto\"): "),
         "{err}"
     );
     assert!(err.contains("2 of 2 archives failed the check"), "{err}");
     // A reading command fails on first use of the missing archive, not with "no file".
-    let err = fails_cleanly(corfs(&[&"cat", &m, &"readme.txt"]), "cat missing");
+    let err = fails_cleanly(
+        corfs(&[&"cat", &m, &"map/kinki/kyoto/roads.shp"]),
+        "cat missing",
+    );
     assert!(err.contains("base-v1.corfs"), "{err}");
 }
 
-/// spec/collection.md §6: a base that still holds the region's entries is double
-/// ownership. `create` refuses it (and leaves no manifest), and `check` refuses a
-/// manifest written any other way.
+/// spec/collection.md §6: an archive may hold only what is below the rows that name
+/// it, and the directories leading there. `create` refuses one that holds more (and
+/// leaves no manifest), and `check` refuses a manifest written any other way, naming
+/// at most five entries.
 #[test]
-fn collection_create_and_check_reject_double_ownership() {
+fn collection_create_and_check_reject_entries_outside_their_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
+    // The old way of §11.1: one archive for everything, Osaka's old version included,
+    // with Osaka's row now naming a new archive.
     let base = t.join("base-v1.corfs");
     pack_tree(
         t,
@@ -1241,7 +1307,6 @@ fn collection_create_and_check_reject_double_ownership() {
             ("map/kinki/osaka/roads.shp", "old roads"),
             ("map/kinki/osaka/old.shp", "old"),
             ("map/kinki/kyoto/roads.shp", "kyoto"),
-            ("readme.txt", "read me"),
         ],
         &[],
         &[],
@@ -1263,14 +1328,17 @@ fn collection_create_and_check_reject_double_ownership() {
         &"collection",
         &"create",
         &m,
-        &row("", &base),
+        &row("map/kinki/kyoto", &base),
         &row("map/kinki/osaka", &region),
     ]));
-    assert!(err.contains("double ownership"), "{err}");
-    assert!(err.contains("map/kinki/osaka/old.shp"), "{err}");
+    assert!(
+        err.contains("base-v1.corfs (row \"map/kinki/kyoto\"): it holds entries outside its rows")
+            && err.contains(": \"map/kinki/osaka\"\n"),
+        "{err}"
+    );
     assert!(!m.exists(), "a refused create leaves no manifest");
 
-    // The same rows written by hand: check reports the hidden entries.
+    // The same rows written by hand: check reports the entries outside the rows.
     let row_of = |p: &str, a: &Path| {
         let h = *corfs::Archive::open_mapped(a).unwrap().header().unwrap();
         corfs::collection::Row {
@@ -1280,15 +1348,37 @@ fn collection_create_and_check_reject_double_ownership() {
             root_crc32c: h.root.crc32c,
         }
     };
-    let text = corfs::collection::Manifest {
-        case_insensitive: false,
-        rows: vec![row_of("", &base), row_of("map/kinki/osaka", &region)],
-    }
-    .to_json();
-    fs::write(&m, text).unwrap();
+    let write = |rows: Vec<corfs::collection::Row>| {
+        let text = corfs::collection::Manifest {
+            case_insensitive: false,
+            rows,
+        }
+        .to_json();
+        fs::write(&m, text).unwrap();
+    };
+    write(vec![
+        row_of("map/kinki/kyoto", &base),
+        row_of("map/kinki/osaka", &region),
+    ]);
     let err = fail(corfs(&[&"collection", &"check", &m]));
-    assert!(err.contains("double ownership"), "{err}");
-    assert!(err.contains("map/kinki/osaka/roads.shp"), "{err}");
+    assert!(err.contains("outside its rows"), "{err}");
+    assert!(err.contains("\"map/kinki/osaka\""), "{err}");
+    assert!(err.contains("1 of 2 archives failed the check"), "{err}");
+
+    // Many entries outside: five are named, and the rest is said to exist.
+    let many = t.join("many.corfs");
+    let files: Vec<(String, &str)> = (0..8)
+        .map(|i| (format!("stray{i}.txt"), "x"))
+        .chain([("keep/f".to_owned(), "f")])
+        .collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+    pack_tree(t, &many, &files, &[], &[]);
+    write(vec![row_of("keep", &many)]);
+    let err = fail(corfs(&[&"collection", &"check", &m]));
+    assert!(
+        err.contains("\"stray0.txt\", \"stray1.txt\", \"stray2.txt\", \"stray3.txt\", \"stray4.txt\", and more"),
+        "{err}"
+    );
 }
 
 /// spec/collection.md §11.2: regions made apart, joined by `corfs merge`, the rows

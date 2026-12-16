@@ -63,10 +63,10 @@ enum Cmd {
         #[arg(long, value_enum, value_name = "HOW")]
         tile_compression: Option<tiles::TileCompression>,
         /// Pack as a collection instead of one archive: ARCHIVE is an output
-        /// directory (new or empty), every directory at this depth below SRC_DIR
-        /// becomes its own archive and row, the files above that depth go into an
-        /// archive of the root row, and the manifest (collection.corfs.json) is
-        /// written with them. Depth 0 packs the whole tree as the root row only
+        /// directory (new or empty), every directory at this depth (1 or more) below
+        /// SRC_DIR becomes its own archive and row, and the manifest
+        /// (collection.corfs.json) is written with them. Files above that depth are
+        /// left out, with their count on stderr
         #[arg(long, value_name = "DEPTH")]
         split_depth: Option<usize>,
     },
@@ -163,7 +163,8 @@ enum CollectionCmd {
         rows_from: Option<PathBuf>,
     },
     /// Check that every archive of a manifest (a local file or an http(s):// URL) is
-    /// there and is the version its rows name (size, root CRC, case mode). Each
+    /// there, is the version its rows name (size, root CRC, case mode) and holds
+    /// nothing outside its rows (only the directories above the rows are read). Each
     /// problem is reported with its archive and rows; rows whose archive has nothing
     /// below their path are warned about.
     Check {

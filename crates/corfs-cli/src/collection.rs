@@ -13,6 +13,9 @@ use std::path::{Component, Path, PathBuf};
 /// Longest archive reference (spec/collection.md §4).
 const MAX_REFERENCE_LEN: usize = 4095;
 
+/// How many entries outside an archive's rows `check` names.
+const SHOWN: usize = 5;
+
 /// Whether a path or URL names a collection manifest rather than an archive: it ends
 /// in `.json`, ASCII case ignored; a URL (anything with `://`) is looked at before its
 /// first `?` or `#`, while in a file path those are plain characters. The rule of
@@ -126,8 +129,8 @@ pub struct Checked {
 
 /// Opens every archive of the manifest and checks it against its rows (spec/collection.md
 /// §5: size, root CRC, case mode; opening also checks the archive's header and root),
-/// scans every entry for double ownership (§6: an entry another row owns, and so
-/// hides), and with `full` verifies it as `corfs verify` does. Each problem is
+/// looks for entries outside its rows (§6, the archive's extent; only the directories
+/// above the rows are listed), and with `full` verifies it as `corfs verify` does. Each problem is
 /// reported on stderr with its archive and rows, and fails the check at the end, so
 /// that one run shows them all. Rows whose archive has nothing below their path are
 /// reported as warnings only: a row may stand for a subtree that is empty for now.
@@ -204,28 +207,23 @@ fn check_archive(
     if !why.is_empty() {
         return Err(Error::Collection(why.join("; ")));
     }
-    let hidden = m.double_owned(&row.archive, &a)?;
-    if !hidden.is_empty() {
-        let shown: Vec<String> = hidden
+    // One more than is shown, to tell whether there are more without reading on.
+    let outside = m.out_of_place(&row.archive, &a, SHOWN + 1)?;
+    if !outside.is_empty() {
+        let shown: Vec<String> = outside
             .iter()
-            .take(5)
-            .map(|h| format!("{:?} (row {:?})", h.path, h.owner))
+            .take(SHOWN)
+            .map(|p| format!("{p:?}"))
             .collect();
-        let more = hidden.len() - shown.len();
         return Err(Error::Collection(format!(
-            "it holds {} {} another row owns and so hides (double ownership, \
-             spec/collection.md §6): {}{}",
-            hidden.len(),
-            if hidden.len() == 1 {
-                "entry"
-            } else {
-                "entries"
-            },
+            "it holds entries outside its rows (spec/collection.md §6: an archive holds \
+             only what is below the rows that name it, and the directories leading \
+             there): {}{}",
             shown.join(", "),
-            if more > 0 {
-                format!(", and {more} more")
+            if outside.len() > SHOWN {
+                ", and more"
             } else {
-                String::new()
+                ""
             }
         )));
     }
@@ -256,7 +254,9 @@ fn hollow(a: &Archive, path: &str) -> Result<Option<&'static str>> {
                 "only an empty directory at the row's path"
             })
         }
-        Some(Stat::File(_)) => Some("a file at the row's path, which the row hides"),
+        // Refused above as an entry outside the rows; kept so that the match needs no
+        // reasoning about the order of the checks.
+        Some(Stat::File(_)) => Some("a file at the row's path"),
         None => Some("nothing at or below the row's path"),
     })
 }

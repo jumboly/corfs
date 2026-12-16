@@ -41,10 +41,24 @@ pub fn build(root: &Path, name: &str) -> PathBuf {
     dst
 }
 
-/// A collection over the archive `name` built by [`build`] (the root row) and a second
-/// archive `extra.corfs` for row `extra` (holding `extra/x.txt` = "xx"), with its
-/// manifest written to `root/c.corfs.json`; returns the manifest's path.
-pub fn build_collection(root: &Path, name: &str) -> PathBuf {
+/// A collection of three rows that do not overlap, with its manifest written to
+/// `root/c.corfs.json`; returns the manifest's path. Rows `big` and `dir` both name
+/// `part.corfs`, which holds those two directories of the tree [`build`] makes (and
+/// nothing else, as an archive of a collection must), and row `extra` names
+/// `extra.corfs`, which holds `extra/x.txt` = "xx".
+pub fn build_collection(root: &Path) -> PathBuf {
+    let part = root.join("part-src");
+    let w = |p: &str, data: &[u8]| {
+        let p = part.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    };
+    w("dir/b.txt", b"bee");
+    w("dir/sub/c.txt", &c_txt());
+    for i in 0..BIG {
+        w(&format!("big/f{i:04}.txt"), format!("{i}").as_bytes());
+    }
+    pack_dir(&part, &root.join("part.corfs"), WriteOptions::default()).unwrap();
     let src = root.join("extra-src/extra");
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("x.txt"), b"xx").unwrap();
@@ -63,8 +77,9 @@ pub fn build_collection(root: &Path, name: &str) -> PathBuf {
         )
     };
     let text = format!(
-        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [{}, {}]}}"#,
-        row("", name),
+        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [{}, {}, {}]}}"#,
+        row("big", "part.corfs"),
+        row("dir", "part.corfs"),
         row("extra", "extra.corfs")
     );
     let m = root.join("c.corfs.json");

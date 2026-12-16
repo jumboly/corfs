@@ -24,7 +24,7 @@ fn run_smoke(std: Std) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     common::build(dir, "test.corfs");
-    common::build_collection(dir, "test.corfs");
+    common::build_collection(dir);
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c/smoke.c");
     let exe = common::compile(dir, &src, std, &[]);
 
@@ -55,9 +55,7 @@ fn run_smoke(std: Std) {
          after a.txt: empty.bin\n\
          D big 0\n\
          D dir 0\n\
-         D emptydir 0\n\
          D extra 0\n\
-         D 日本語 0\n\
          collection ok\n\
          ok\n"
     );

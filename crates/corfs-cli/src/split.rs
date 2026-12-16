@@ -1,21 +1,23 @@
 //! `corfs pack --split-depth`: packing a tree as a collection (spec/collection.md) in
 //! one run — every directory at one depth becomes its own archive and its own row,
-//! the files above that depth go into an archive of the root row, and the manifest
-//! that binds them is written last, by the same code as `corfs collection create`.
+//! and the manifest that binds them is written last, by the same code as `corfs
+//! collection create`. Files above that depth (and directories that do not reach it)
+//! are left out, with a count on stderr: rows do not overlap (spec §6), so there is
+//! no root row to hold them.
 //!
 //! An archive holds complete paths (spec/collection.md §7: a row's path is not
 //! stripped), so a split directory is not packed on its own: each archive is packed
-//! by walking the whole source tree through a [`PackSource`] that keeps only what
-//! belongs to that archive. The walk of `corfs::pack_source` owns the order and the
-//! errors, as it does for a plain directory.
+//! by walking the whole source tree through a [`PackSource`] that keeps only the path
+//! down to its directory and everything below it. The walk of `corfs::pack_source`
+//! owns the order and the errors, as it does for a plain directory.
 //!
 //! Everything that can be refused is refused before anything is written: the output
-//! directory must be new or empty, every archive name must be one a manifest can
-//! refer to (§4), and the planned rows must parse as a manifest. A failure while
-//! packing leaves the archives already written under the output directory and no
-//! manifest; a note on stderr says so, and removing them is left to the caller
-//! (the next run refuses the non-empty directory, so they cannot be mixed into a
-//! second attempt by accident).
+//! directory must be new or empty, there must be a directory at the depth, every
+//! archive name must be one a manifest can refer to (§4), and the planned rows must
+//! parse as a manifest. A failure while packing leaves the archives already written
+//! under the output directory and no manifest; a note on stderr says so, and removing
+//! them is left to the caller (the next run refuses the non-empty directory, so they
+//! cannot be mixed into a second attempt by accident).
 
 use crate::collection;
 use corfs::collection::{Manifest, Row};
@@ -27,9 +29,6 @@ use std::path::{Path, PathBuf};
 
 /// The manifest written into the output directory.
 const MANIFEST_NAME: &str = "collection.corfs.json";
-/// The archive of the root row: the files above the split depth. A split directory
-/// named `root` at depth 1 would plan the same file; the plan refuses that (below).
-const ROOT_ARCHIVE: &str = "root.corfs";
 
 fn io_at(path: &Path, e: io::Error) -> Error {
     Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display())))
@@ -39,32 +38,23 @@ fn invalid(what: impl Into<String>) -> Error {
     Error::InvalidInput(what.into())
 }
 
-/// Which part of the tree one archive holds.
-enum Part {
-    /// The subtree at this path (its components), reached from the root: the walk
-    /// keeps only the one child that leads there, then everything below it. An empty
-    /// path is the whole tree (depth 0).
-    Subtree(Vec<String>),
-    /// Everything except the subtrees rooted at this depth: files and directories
-    /// above them.
-    Above(usize),
-}
-
-/// A [`DirSource`] pruned to one [`Part`] of the tree. Node paths are the source's,
-/// so a node's depth is its path below the source root.
+/// A [`DirSource`] pruned to one subtree, reached from the root: the walk keeps only
+/// the one child that leads there, then everything below it. Node paths are the
+/// source's, so a node's depth is its path below the source root.
 struct Pruned {
     inner: DirSource,
     src: PathBuf,
-    part: Part,
+    /// The subtree's path, by components.
+    target: Vec<String>,
 }
 
 impl Pruned {
-    fn new(src: &Path, dst: &Path, part: Part) -> Result<Pruned> {
+    fn new(src: &Path, dst: &Path, target: Vec<String>) -> Result<Pruned> {
         Ok(Pruned {
             // `DirSource::new` refuses a `dst` inside `src`, as a plain pack does.
             inner: DirSource::new(src, dst)?,
             src: src.to_path_buf(),
-            part,
+            target,
         })
     }
 
@@ -86,20 +76,8 @@ impl PackSource for Pruned {
     fn list(&mut self, dir: &PathBuf, out: &mut Vec<PackEntry<PathBuf>>) -> Result<()> {
         let mut all = Vec::new();
         self.inner.list(dir, &mut all)?;
-        let depth = self.depth(dir);
-        match &self.part {
-            Part::Subtree(target) => {
-                if depth < target.len() {
-                    let next = &target[depth];
-                    all.retain(|e| e.is_dir && &e.name == next);
-                }
-            }
-            Part::Above(split) => {
-                // A child directory at the split depth starts another archive.
-                if depth + 1 >= *split {
-                    all.retain(|e| !e.is_dir);
-                }
-            }
+        if let Some(next) = self.target.get(self.depth(dir)) {
+            all.retain(|e| e.is_dir && &e.name == next);
         }
         out.append(&mut all);
         Ok(())
@@ -114,12 +92,13 @@ impl PackSource for Pruned {
     }
 }
 
-/// One planned row: its path, the archive to write and the part of the tree it holds.
+/// One planned row: its path, the archive to write and the subtree it holds.
 struct Planned {
     path: String,
     archive: PathBuf,
     reference: String,
-    part: Part,
+    /// The row's path as found in the source (the row's may be folded), by components.
+    target: Vec<String>,
 }
 
 /// What a finished run made, for the caller to report.
@@ -132,13 +111,12 @@ pub struct Done {
 }
 
 /// Finds the directories at exactly `depth` below `src` (their paths, sorted) and
-/// how many entries the root row's archive would hold: every file above the split
-/// depth and every directory above it (a directory at the split depth is a row, not
-/// an entry of the root archive). Only directories above the split depth are read;
-/// what is inside a split directory is its own pack's business.
+/// how many files lie above that depth, outside them: those are left out. Only
+/// directories above the split depth are read; what is inside a split directory is
+/// its own pack's business.
 fn discover(src: &Path, depth: usize) -> Result<(Vec<String>, u64)> {
     let mut split = Vec::new();
-    let mut above = 0u64;
+    let mut left_out = 0u64;
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(src.to_path_buf(), String::new(), 0)];
     while let Some((dir, rel, d)) = stack.pop() {
         if d == depth {
@@ -152,9 +130,6 @@ fn discover(src: &Path, depth: usize) -> Result<(Vec<String>, u64)> {
                 Error::InvalidInput(format!("{}: file name is not UTF-8", dir.join(n).display()))
             })?;
             if ft.is_dir() {
-                if d + 1 < depth {
-                    above += 1;
-                }
                 let rel = if rel.is_empty() {
                     name
                 } else {
@@ -162,14 +137,14 @@ fn discover(src: &Path, depth: usize) -> Result<(Vec<String>, u64)> {
                 };
                 stack.push((e.path(), rel, d + 1));
             } else {
-                // A file above the split depth — or something a pack will refuse
-                // (a symlink, say), which the root archive's pack then reports.
-                above += 1;
+                // Anything but a directory (a symbolic link too, which a pack would
+                // refuse) is left out here and only counted.
+                left_out += 1;
             }
         }
     }
     split.sort();
-    Ok((split, above))
+    Ok((split, left_out))
 }
 
 /// Whether `name` can be one component of a manifest reference (spec/collection.md
@@ -194,58 +169,35 @@ fn check_name(shown: &Path, name: &str) -> Result<()> {
 }
 
 /// Plans the rows of the split of `src` at `depth` into `out_dir`, refusing anything
-/// the run could not finish before an archive is written.
-fn plan(src: &Path, out_dir: &Path, depth: usize, case_insensitive: bool) -> Result<Vec<Planned>> {
-    let (dirs, above) = discover(src, depth)?;
-    let mut planned: Vec<Planned> = Vec::new();
-    if depth == 0 {
-        // The root itself is the one split directory; nothing is above it.
-        planned.push(Planned {
-            path: String::new(),
-            archive: out_dir.join(ROOT_ARCHIVE),
-            reference: ROOT_ARCHIVE.to_owned(),
-            part: Part::Subtree(Vec::new()),
-        });
-    } else {
-        for p in &dirs {
-            let comps: Vec<String> = p.split('/').map(str::to_owned).collect();
-            for c in &comps {
-                check_name(&src.join(p), c)?;
-            }
-            planned.push(Planned {
-                path: p.clone(),
-                archive: out_dir.join(format!("{p}.corfs")),
-                reference: format!("{p}.corfs"),
-                part: Part::Subtree(comps),
-            });
-        }
-        if above > 0 {
-            planned.push(Planned {
-                path: String::new(),
-                archive: out_dir.join(ROOT_ARCHIVE),
-                reference: ROOT_ARCHIVE.to_owned(),
-                part: Part::Above(depth),
-            });
-        }
-    }
-    if planned.is_empty() {
+/// the run could not finish before an archive is written. Also returns how many files
+/// are left out (above the depth).
+fn plan(
+    src: &Path,
+    out_dir: &Path,
+    depth: usize,
+    case_insensitive: bool,
+) -> Result<(Vec<Planned>, u64)> {
+    let (dirs, left_out) = discover(src, depth)?;
+    if dirs.is_empty() {
+        // A collection without rows is valid, but writing one silently would hide
+        // that nothing of the tree went in.
         return Err(invalid(format!(
-            "{}: nothing at depth {depth} and nothing above it: nothing to pack",
+            "{}: no directory at depth {depth}: nothing to pack",
             src.display()
         )));
     }
-    // Two rows planning the same file (a split directory `root` at depth 1 meets the
-    // root row's archive) cannot be told apart once written.
-    for (i, a) in planned.iter().enumerate() {
-        if planned[i + 1..].iter().any(|b| b.archive == a.archive) {
-            return Err(invalid(format!(
-                "{}: rows {:?} and another row would both be written to {}; \
-                 rename the directory",
-                src.display(),
-                a.path,
-                a.archive.display()
-            )));
+    let mut planned: Vec<Planned> = Vec::new();
+    for p in &dirs {
+        let comps: Vec<String> = p.split('/').map(str::to_owned).collect();
+        for c in &comps {
+            check_name(&src.join(p), c)?;
         }
+        planned.push(Planned {
+            path: p.clone(),
+            archive: out_dir.join(format!("{p}.corfs")),
+            reference: format!("{p}.corfs"),
+            target: comps,
+        });
     }
     if case_insensitive {
         // The row paths as the manifest will hold them (spec/collection.md §6): in
@@ -256,9 +208,10 @@ fn plan(src: &Path, out_dir: &Path, depth: usize, case_insensitive: bool) -> Res
         }
     }
     planned.sort_by(|a, b| a.path.cmp(&b.path));
-    // The rules between rows (duplicates, which after folding include paths equal
-    // ignoring case) are the manifest parser's; the planned rows must pass it before
-    // anything is written, as `collection create` checks the rows it is given.
+    // The rules between rows (paths equal ignoring case, after folding) are the
+    // manifest parser's; the planned rows must pass it before anything is written, as
+    // `collection create` checks the rows it is given. Rows at one depth never overlap
+    // otherwise.
     let m = Manifest {
         case_insensitive,
         rows: planned
@@ -273,7 +226,7 @@ fn plan(src: &Path, out_dir: &Path, depth: usize, case_insensitive: bool) -> Res
     };
     Manifest::parse(m.to_json().as_bytes())
         .map_err(|e| invalid(format!("the rows do not make a valid manifest: {e}")))?;
-    Ok(planned)
+    Ok((planned, left_out))
 }
 
 /// Packs `src` as a collection in `out_dir`, split at `depth`, and writes the
@@ -286,6 +239,11 @@ pub fn run(
     opts: WriteOptions,
     progress: &mut dyn FnMut(&Progress<'_>) -> ControlFlow<()>,
 ) -> Result<Done> {
+    if depth == 0 {
+        return Err(invalid(
+            "--split-depth 0 would not split: give 1 or more, or pack without --split-depth",
+        ));
+    }
     // The output directory is created by this run or must be empty: what a failed
     // run left behind is never mixed into another attempt.
     match fs::read_dir(out_dir) {
@@ -319,7 +277,15 @@ pub fn run(
             out_dir.display()
         )));
     }
-    let planned = plan(src, out_dir, depth, opts.case_insensitive)?;
+    let (planned, left_out) = plan(src, out_dir, depth, opts.case_insensitive)?;
+    if left_out > 0 {
+        // Not an error: the files above the depth are often a readme or an index that
+        // is not meant to be split; one line says they are not in the collection.
+        eprintln!(
+            "corfs: warning: {left_out} file(s) above depth {depth} left out: only the \
+             directories at depth {depth} are packed"
+        );
+    }
     fs::create_dir_all(out_dir).map_err(|e| io_at(out_dir, e))?;
 
     let mut stats = Vec::with_capacity(planned.len());
@@ -329,10 +295,7 @@ pub fn run(
             if let Some(d) = p.archive.parent() {
                 fs::create_dir_all(d).map_err(|e| io_at(d, e))?;
             }
-            let mut source = match &p.part {
-                Part::Subtree(comps) => Pruned::new(src, &p.archive, Part::Subtree(comps.clone()))?,
-                Part::Above(d) => Pruned::new(src, &p.archive, Part::Above(*d))?,
-            };
+            let mut source = Pruned::new(src, &p.archive, p.target.clone())?;
             let s = corfs::pack_source(&mut source, &p.archive, opts, &mut *progress)?;
             written += 1;
             stats.push((p.path.clone(), p.archive.clone(), s));
