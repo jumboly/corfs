@@ -118,9 +118,7 @@ pub async fn pick_archive(
             .dialog()
             .file()
             .set_parent(&window)
-            // `.json`: a collection manifest (`name.corfs.json`; a filter cannot name a
-            // double extension).
-            .add_filter("CORFS", &["corfs", "json"])
+            .add_filter("CORFS", &["corfs"])
             .blocking_pick_file();
         let Some(p) = picked else { return Ok(None) };
         let p = p

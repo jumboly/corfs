@@ -236,8 +236,7 @@ pub fn child(a: &corfs::Archive, dir: &str, name: &str) -> AppResult<Option<Item
 
 /// What `path` is, with its stored path. `stored_path` repeats the lookup of `stat`,
 /// so its blocks come from the cache: a remote archive makes no extra request. The
-/// library is asked rather than folding here, so the rule stays in one place (an
-/// archive and a collection alike).
+/// library is asked rather than folding here, so the rule stays in one place.
 fn stat_stored(a: &corfs::Archive, path: &str) -> AppResult<Option<(corfs::Stat, String)>> {
     let Some(s) = a.stat(path)? else {
         return Ok(None);
@@ -347,9 +346,9 @@ mod tests {
         let p = write_entries(dir.path(), "big.corfs", &f, &d, ci, 256);
         let raw = Archive::open_mapped(&p).unwrap();
         assert!(
-            raw.block_count().unwrap_or_default() > 20,
+            raw.block_count() > 20,
             "test needs many blocks, got {}",
-            raw.block_count().unwrap_or_default()
+            raw.block_count()
         );
         let expect = expected(&raw, "big");
         let a = raw;

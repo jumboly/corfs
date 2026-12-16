@@ -16,28 +16,20 @@ pub type ArchiveId = u32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveInfo {
-    /// The file path, or the URL of a remote archive (fragment dropped); for a
-    /// collection, of its manifest.
+    /// The file path, or the URL of a remote archive (fragment dropped).
     pub path: String,
     /// Opened by URL: browsing works, whole-archive scans (verify, extract, search) do not.
     pub remote: bool,
-    /// Whether the whole-archive scans are available: a single local archive only (not
-    /// remote, not a collection).
-    pub scannable: bool,
-    /// The manifest's row count for a collection (spec/collection.md); `None` for a
-    /// single archive. The header facts below are `None` for a collection: counting
-    /// them would open every archive.
-    pub collection_rows: Option<usize>,
-    pub file_count: Option<u64>,
-    pub archive_length: Option<u64>,
-    pub block_count: Option<usize>,
+    pub file_count: u64,
+    pub archive_length: u64,
+    pub block_count: usize,
     pub case_insensitive: bool,
     /// The root table's extent: where it sits shows whether a remote reader can open
     /// the archive with one request (right after the header) or needs two.
-    pub root_offset: Option<u64>,
-    pub root_length: Option<u64>,
+    pub root_offset: u64,
+    pub root_length: u64,
     /// Root table plus every index block.
-    pub index_bytes: Option<u64>,
+    pub index_bytes: u64,
     /// Identity of what was opened, so the UI can tell at the next launch whether the
     /// same archive is still there: `len:mtime` of a file, `remote:len:root CRC` of a
     /// URL (both known without an extra request).
@@ -65,19 +57,14 @@ enum Origin {
     /// Not watched for changes: the library checks the server's ETag and length on
     /// every response instead, and a check would cost a request.
     Url { stats: Arc<Stats> },
-    /// A collection. Not watched either: the manifest was read whole at open and is
-    /// not read again (spec/collection.md §9), and its archives are immutable by the
-    /// same rule and checked against the manifest when first used. `stats` for one
-    /// opened by URL.
-    Collection { stats: Option<Arc<Stats>> },
 }
 
 impl Opened {
-    /// Requests and bytes so far; `None` for a local archive or collection.
+    /// Requests and bytes so far; `None` for a local archive.
     pub fn stats(&self) -> Option<StatsView> {
         match &self.origin {
-            Origin::File { .. } | Origin::Collection { stats: None } => None,
-            Origin::Url { stats } | Origin::Collection { stats: Some(stats) } => Some(stats.view()),
+            Origin::File { .. } => None,
+            Origin::Url { stats } => Some(stats.view()),
         }
     }
 }
@@ -110,22 +97,19 @@ impl Stamp {
 fn info(
     archive: &corfs::Archive,
     path: String,
-    remote: bool,
     fingerprint: String,
     gdal: Option<String>,
 ) -> ArchiveInfo {
     let h = archive.header();
     ArchiveInfo {
         path,
-        remote,
-        scannable: archive.can_scan(),
-        collection_rows: archive.collection_rows(),
+        remote: !archive.can_scan(),
         file_count: archive.file_count(),
-        archive_length: h.map(|h| h.archive_length),
+        archive_length: h.archive_length,
         block_count: archive.block_count(),
-        case_insensitive: archive.is_case_insensitive(),
-        root_offset: h.map(|h| h.root.offset),
-        root_length: h.map(|h| h.root.length),
+        case_insensitive: h.case_insensitive,
+        root_offset: h.root.offset,
+        root_length: h.root.length,
         index_bytes: archive.index_bytes(),
         fingerprint,
         gdal_prefix: gdal,
@@ -175,24 +159,11 @@ impl Registry {
                 path.display().to_string(),
             ));
         }
-        let shown = path.display().to_string();
-        // A manifest opens as a collection, its archives mapped as a single archive is
-        // (docs/viewer-plan.md: collections). No GDAL path names a collection.
-        if crate::remote::is_manifest(&shown) {
-            let archive = Archive::open_collection_mapped(path)?;
-            let info = info(&archive, shown, false, stamp.fingerprint(), None);
-            let id = self.insert(Opened {
-                archive,
-                origin: Origin::Collection { stats: None },
-                snapshots: SnapshotCache::default(),
-            })?;
-            return Ok((id, info));
-        }
         let archive = Archive::open_mapped(path)?;
+        let shown = path.display().to_string();
         let info = info(
             &archive,
             shown.clone(),
-            false,
             stamp.fingerprint(),
             crate::gdal::prefix(&shown),
         );
@@ -212,27 +183,9 @@ impl Registry {
     /// Blocks for the first request (or two).
     pub fn open_url(&self, url: &str, expect: Option<&str>) -> AppResult<(ArchiveId, ArchiveInfo)> {
         let url = crate::remote::normalize(url)?;
-        if crate::remote::is_manifest(&url) {
-            let (archive, stats, fingerprint) = crate::remote::open_collection(&url)?;
-            if expect.is_some_and(|e| e != fingerprint) {
-                return Err(AppError::new(
-                    ErrorKind::Changed,
-                    "the collection manifest at the URL is not the same",
-                ));
-            }
-            let info = info(&archive, url, true, fingerprint, None);
-            let id = self.insert(Opened {
-                archive,
-                origin: Origin::Collection { stats: Some(stats) },
-                snapshots: SnapshotCache::default(),
-            })?;
-            return Ok((id, info));
-        }
         let (remote, stats) = crate::remote::open(&url)?;
-        let fingerprint = match remote.header() {
-            Some(h) => format!("remote:{}:{:08x}", h.archive_length, h.root.crc32c),
-            None => String::new(),
-        };
+        let h = remote.header();
+        let fingerprint = format!("remote:{}:{:08x}", h.archive_length, h.root.crc32c);
         if expect.is_some_and(|e| e != fingerprint) {
             return Err(AppError::new(
                 ErrorKind::Changed,
@@ -241,7 +194,7 @@ impl Registry {
         }
         let archive = remote;
         let gdal = crate::gdal::prefix(&format!("/vsicurl/{url}"));
-        let info = info(&archive, url, true, fingerprint, gdal);
+        let info = info(&archive, url, fingerprint, gdal);
         let id = self.insert(Opened {
             archive,
             origin: Origin::Url { stats },
@@ -302,12 +255,9 @@ mod tests {
         let p = pack(dir.path(), "a.corfs", &[("x/a.txt", b"hello")], false);
         let r = Registry::default();
         let (id, info) = r.open(&p, None).unwrap();
-        assert_eq!(info.file_count, Some(1));
-        assert!(!info.case_insensitive && info.scannable && info.collection_rows.is_none());
-        assert_eq!(
-            info.archive_length,
-            Some(std::fs::metadata(&p).unwrap().len())
-        );
+        assert_eq!(info.file_count, 1);
+        assert!(!info.case_insensitive && !info.remote);
+        assert_eq!(info.archive_length, std::fs::metadata(&p).unwrap().len());
         assert_eq!(
             r.get(id)
                 .unwrap()
@@ -350,7 +300,7 @@ mod tests {
         let mut bytes = std::fs::read(&p).unwrap();
         let (id, info) = r.open(&p, None).unwrap();
         r.close(id);
-        bytes[info.root_offset.unwrap() as usize] ^= 0xFF;
+        bytes[info.root_offset as usize] ^= 0xFF;
         std::fs::write(&p, &bytes).unwrap();
         assert_eq!(r.open(&p, None).unwrap_err().kind, ErrorKind::Corrupt);
     }
@@ -364,7 +314,6 @@ mod tests {
         let a = &r.get(id).unwrap().archive;
         assert_eq!(info.index_bytes, a.index_bytes());
         assert!(info.index_bytes >= info.root_length);
-        assert!(info.index_bytes.is_some());
         assert_eq!(
             info.gdal_prefix.as_deref(),
             Some(format!("/vsicorfs/{}", p.display()).as_str())
@@ -388,93 +337,6 @@ mod tests {
             r.open(&p, Some(&info.fingerprint)).unwrap_err().kind,
             ErrorKind::NotFound
         );
-    }
-
-    /// A `.json` file opens as a collection: browsing works, scans are refused as for a
-    /// remote archive, header facts are absent, and the manifest is its identity.
-    #[test]
-    fn a_manifest_opens_as_a_collection() {
-        let dir = tempfile::tempdir().unwrap();
-        // Rows do not overlap (spec/collection.md): each archive owns one subtree.
-        let x = pack(dir.path(), "x.corfs", &[("x/a.txt", b"xa")], false);
-        let y = pack(
-            dir.path(),
-            "y.corfs",
-            &[("y/b.txt", b"yb"), ("y/sub/c.txt", b"yc")],
-            false,
-        );
-        let m =
-            crate::testutil::manifest(dir.path(), "m.corfs.json", &[("x", &x), ("y", &y)], false);
-        let r = Registry::default();
-        let (id, info) = r.open(&m, None).unwrap();
-        assert_eq!(info.collection_rows, Some(2));
-        assert!(!info.remote && !info.scannable);
-        assert_eq!(
-            (
-                info.file_count,
-                info.archive_length,
-                info.block_count,
-                info.index_bytes
-            ),
-            (None, None, None, None)
-        );
-        assert_eq!(info.gdal_prefix, None);
-        let o = r.get(id).unwrap();
-        assert_eq!(
-            o.archive.get("x/a.txt").unwrap().as_deref(),
-            Some(&b"xa"[..])
-        );
-        assert_eq!(
-            o.archive.get("y/sub/c.txt").unwrap().as_deref(),
-            Some(&b"yc"[..])
-        );
-        assert!(o.archive.is_mapped());
-        assert!(o.stats().is_none());
-        assert_eq!(
-            crate::source::local(&o.archive).err().unwrap().kind,
-            ErrorKind::NotForRemote
-        );
-        // Above the rows the listing is the rows' names; below, the owner's listing.
-        let names = |d: &str| -> Vec<String> {
-            crate::listing::list_dir(&o.archive, d, None, 100, false)
-                .unwrap()
-                .entries
-                .into_iter()
-                .map(|e| e.name)
-                .collect()
-        };
-        assert_eq!(names(""), ["x", "y"]);
-        assert_eq!(names("y"), ["sub", "b.txt"]);
-        assert_eq!(names("y/sub"), ["c.txt"]);
-        // Reopening checks the manifest's fingerprint.
-        r.open(&m, Some(&info.fingerprint)).unwrap();
-        assert_eq!(
-            r.open(&m, Some("1:2")).unwrap_err().kind,
-            ErrorKind::Changed
-        );
-        // A broken collection opens (only the manifest is read) and fails where it is
-        // used, as damaged data.
-        std::fs::remove_file(&x).unwrap();
-        let (id, _) = r.open(&m, None).unwrap();
-        let e: AppError = r
-            .get(id)
-            .unwrap()
-            .archive
-            .stat("x/a.txt")
-            .unwrap_err()
-            .into();
-        assert_eq!(e.kind, ErrorKind::Corrupt);
-        let bad = dir.path().join("bad.json");
-        std::fs::write(&bad, "{}").unwrap();
-        assert_eq!(r.open(&bad, None).unwrap_err().kind, ErrorKind::Corrupt);
-        // A row covering another row's path is refused when the manifest is read.
-        let overlap = crate::testutil::manifest(
-            dir.path(),
-            "overlap.corfs.json",
-            &[("", &y), ("y", &y)],
-            false,
-        );
-        assert_eq!(r.open(&overlap, None).unwrap_err().kind, ErrorKind::Corrupt);
     }
 
     #[test]
