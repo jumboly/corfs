@@ -240,7 +240,7 @@ pub async fn locate(
 #[derive(Serialize)]
 pub struct FileInfo {
     kind: Kind,
-    /// As stored (a case-insensitive archive may have been asked in another spelling).
+    /// As stored: folded in a case-insensitive archive, whatever case was asked.
     path: String,
     len: Option<u64>,
     offset: Option<u64>,

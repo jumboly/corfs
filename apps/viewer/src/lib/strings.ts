@@ -71,7 +71,7 @@ export const ja = {
   typeAheadMiss: (q: string) => `「${q}」で始まる名前はありません`,
 
   caseInsensitive: '大文字・小文字を区別しない',
-  caseInsensitiveHint: 'このアーカイブはパスの大文字・小文字を区別しません（ASCII のみ）。表示は格納された表記です。',
+  caseInsensitiveHint: 'このアーカイブはパスの大文字・小文字を区別しません（ASCII のみ）。名前は小文字にして格納されているため、小文字で表示します。',
 
   noSelection: 'ファイルを選ぶと、ここに内容を表示します',
   noDetails: '選んだ項目の詳細をここに表示します',
@@ -178,7 +178,7 @@ export const ja = {
   } satisfies Record<DedupChoice, { label: string; hint: string }>,
   packCi: '大文字・小文字を区別しない',
   packCiHint:
-    'パスを ASCII の大文字・小文字を区別せずに引けるようにします。元の表記はそのまま保存されます。大文字・小文字だけが違う名前があると作成できません。',
+    'パスを ASCII の大文字・小文字を区別せずに引けるようにします。パスは小文字にして格納し、元の表記は保存しません。大文字・小文字だけが違う名前があると作成できません。',
   packStart: '作成',
   packDone: 'アーカイブを作成しました',
   packOpenAsk: '作成したアーカイブを開きますか？',

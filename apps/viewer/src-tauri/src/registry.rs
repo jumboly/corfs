@@ -395,15 +395,16 @@ mod tests {
     #[test]
     fn a_manifest_opens_as_a_collection() {
         let dir = tempfile::tempdir().unwrap();
-        let base = pack(
+        // Rows do not overlap (spec/collection.md): each archive owns one subtree.
+        let x = pack(dir.path(), "x.corfs", &[("x/a.txt", b"xa")], false);
+        let y = pack(
             dir.path(),
-            "base.corfs",
-            &[("x/a.txt", b"old"), ("r.txt", b"r")],
+            "y.corfs",
+            &[("y/b.txt", b"yb"), ("y/sub/c.txt", b"yc")],
             false,
         );
-        let x = pack(dir.path(), "x-v2.corfs", &[("x/a.txt", b"new")], false);
         let m =
-            crate::testutil::manifest(dir.path(), "m.corfs.json", &[("", &base), ("x", &x)], false);
+            crate::testutil::manifest(dir.path(), "m.corfs.json", &[("x", &x), ("y", &y)], false);
         let r = Registry::default();
         let (id, info) = r.open(&m, None).unwrap();
         assert_eq!(info.collection_rows, Some(2));
@@ -421,7 +422,11 @@ mod tests {
         let o = r.get(id).unwrap();
         assert_eq!(
             o.archive.get("x/a.txt").unwrap().as_deref(),
-            Some(&b"new"[..])
+            Some(&b"xa"[..])
+        );
+        assert_eq!(
+            o.archive.get("y/sub/c.txt").unwrap().as_deref(),
+            Some(&b"yc"[..])
         );
         assert!(o.archive.is_mapped());
         assert!(o.stats().is_none());
@@ -429,8 +434,18 @@ mod tests {
             crate::source::local(&o.archive).err().unwrap().kind,
             ErrorKind::NotForRemote
         );
-        let page = crate::listing::list_dir(&o.archive, "", None, 100, false).unwrap();
-        assert_eq!(page.entries.len(), 2);
+        // Above the rows the listing is the rows' names; below, the owner's listing.
+        let names = |d: &str| -> Vec<String> {
+            crate::listing::list_dir(&o.archive, d, None, 100, false)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| e.name)
+                .collect()
+        };
+        assert_eq!(names(""), ["x", "y"]);
+        assert_eq!(names("y"), ["sub", "b.txt"]);
+        assert_eq!(names("y/sub"), ["c.txt"]);
         // Reopening checks the manifest's fingerprint.
         r.open(&m, Some(&info.fingerprint)).unwrap();
         assert_eq!(
@@ -452,6 +467,14 @@ mod tests {
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, "{}").unwrap();
         assert_eq!(r.open(&bad, None).unwrap_err().kind, ErrorKind::Corrupt);
+        // A row covering another row's path is refused when the manifest is read.
+        let overlap = crate::testutil::manifest(
+            dir.path(),
+            "overlap.corfs.json",
+            &[("", &y), ("y", &y)],
+            false,
+        );
+        assert_eq!(r.open(&overlap, None).unwrap_err().kind, ErrorKind::Corrupt);
     }
 
     #[test]

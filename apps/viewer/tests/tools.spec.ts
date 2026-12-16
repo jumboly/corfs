@@ -256,7 +256,7 @@ test('search: substring, wildcard, scope, navigate to a result, Esc restores', a
   await expect(page.getByTestId('search-count')).toHaveText('3 件');
   await expect(page.getByTestId('scope-here')).toHaveAttribute('aria-checked', 'true');
   const folders = await page.getByTestId('search-row').locator('.c-folder').allTextContents();
-  expect(folders.sort()).toEqual(['photos/Album1', 'photos/album10', 'photos/album2']);
+  expect(folders.sort()).toEqual(['photos/album1', 'photos/album10', 'photos/album2']);
 
   // Wildcards: a whole-name glob.
   await page.getByTestId('search-input').fill('img?.png');
@@ -288,7 +288,7 @@ test('search: substring, wildcard, scope, navigate to a result, Esc restores', a
   await page.keyboard.press('Enter');
   await expect(page.getByTestId('search-results')).toBeHidden();
   await expect(page.locator('[data-testid="file-row"][aria-selected="true"]')).toContainText('leaf.txt');
-  await expect(page.getByTestId('crumb').last()).toHaveText('L12');
+  await expect(page.getByTestId('crumb').last()).toHaveText('l12');
 });
 
 test('search: the cap notice, navigating into a huge folder, stop', async ({ page }) => {

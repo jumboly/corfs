@@ -1,7 +1,8 @@
 // In-memory fake archive for browser tests and design review (`vite --mode mock`).
 // It mimics the real backend's contract: key order with folders first, cursor paging
 // capped at MAX_PAGE, sorted listings of directories up to SORT_LIMIT entries, prefix
-// seeks, typed errors, case-insensitive lookups that return the stored spelling, and
+// seeks, typed errors, a case-insensitive archive (names stored folded to lower case,
+// found in any case; spec/format.md 6.4), and
 // settings that survive a reload (localStorage stands in for the config file).
 import type {
   Api,
@@ -43,7 +44,7 @@ const COLLECTION_ID = 3;
 
 interface Dir {
   path: string;
-  /** In key order of a case-insensitive archive. */
+  /** Folded (as a case-insensitive archive stores them), in key order. */
   files: string[];
   dirs: string[];
   len: (name: string) => number;
@@ -53,7 +54,7 @@ const LOGO_PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAGAAAABACAYAAADlNHIOAAABIUlEQVR42u3bwQ3CMAwFUMZhCGbizExMwiSsAQu0oilN6tivUq6O+p8CauJcrvfnq2VcGh/1BQRAfQEBUF9AANQXEAD1BQRA/Qlf4P24fVrHFACRwfaEvjasmIb6Rwa/ZVUA+POnpidCKYAR4bcilAAYGXwrRHqAM8PfggAAQL8JIoT/CyEtQKTwp/pwO2KCiOGvIQAAcOwEkcNfQuiez+hP8xkAUu+GAkiyuzkKAQAAAAAAAAAAAAAAAAAAZAMYCTYTQMrdUAAAagM4DwAAAIAzYYfyAPQF1e4L0hmnN1RvKICT+oKWRpQWlLR3vraOSMGXBBiFUOrS3Z76UcIvC9DjD9pNeTfl5wbIWl9AAAAICAAAAZ0FIFArRn0BAShb/wvVVbJpCLvNwgAAAABJRU5ErkJggg==';
 
 const TEXTS: Record<string, string> = {
-  'README.txt':
+  'readme.txt':
     'CORFS サンプルアーカイブ\n========================\n\nこれはブラウザーテスト用の架空のアーカイブです。\n' +
     'tiles/ には 200,000 個のファイル（並べ替えない大きなフォルダー）、many/ には 5,000 個のフォルダー、\n' +
     'photos/ には並べ替えられる画像、text/ には Shift_JIS・EUC-JP のテキストがあります。\n\n' +
@@ -66,7 +67,7 @@ const TEXTS: Record<string, string> = {
   '読んでね.md': '# 読んでね\n\n- 日本語のファイル名\n- 日本語の本文\n',
   'leaf.txt': '一番深いところにあるファイルです。\n',
   'info.txt': 'subdirectory marker\n',
-  'ReadMe.TXT': 'Stored as ReadMe.TXT; any case finds it in this archive.\n',
+  'hello.txt': 'Written as MixedCase/Hello.TXT, stored as mixedcase/hello.txt; any case finds it.\n',
   'empty.txt': '',
   'utf8-bom.txt': '﻿BOM 付きの UTF-8 です。\n',
 };
@@ -100,18 +101,17 @@ const ENCODING: Record<string, TextEncoding> = {
 
 const enc = new TextEncoder();
 const fold = foldAscii;
-/** Key order of a case-insensitive archive: folded name, then the 0xFE terminator,
- *  which sorts after any character (so `ab` comes before `a`). */
-const keyOf = (n: string) => fold(n) + '￿';
-const byKey = (a: string, b: string) => (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : 0);
+/** Key order: the stored (folded) names compared as they are. */
+const byKey = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 function build(): Map<string, Dir> {
   const dirs = new Map<string, Dir>();
+  // Paths are written in any case below and stored folded, as the real writer does.
   const add = (path: string, files: string[], sub: string[], len?: (n: string) => number) => {
     dirs.set(fold(path), {
-      path,
-      files: [...files].sort(byKey),
-      dirs: [...sub].sort(byKey),
+      path: fold(path),
+      files: files.map(fold).sort(byKey),
+      dirs: sub.map(fold).sort(byKey),
       len:
         len ??
         ((n) =>
@@ -146,12 +146,12 @@ function build(): Map<string, Dir> {
   add(deep, ['leaf.txt'], []);
   add('日本語', ['大阪府.json', '読んでね.md'], ['東京都']);
   add('日本語/東京都', ['地図.txt'], []);
-  add('MixedCase', ['ReadMe.TXT'], []);
-  // Sortable: natural order (img2 before img10) differs from key order, mixed case.
+  add('MixedCase', ['Hello.TXT'], []);
+  // Sortable: natural order (img2 before img10) differs from key order.
   const photos = Array.from({ length: 120 }, (_, i) => `img${i + 1}.png`);
   photos.push('Alpha.png', 'beta.PNG', 'notes.txt', 'Zeta.bin');
   add('photos', photos, ['album10', 'album2', 'Album1'], (n) =>
-    n === 'notes.txt' ? 12 : n === 'Zeta.bin' ? 99_999 : logoBytes().length + (n.length % 7) * 1000,
+    n === 'notes.txt' ? 12 : n === 'zeta.bin' ? 99_999 : logoBytes().length + (n.length % 7) * 1000,
   );
   for (const a of ['album10', 'album2', 'Album1']) add(`photos/${a}`, ['cover.png'], []);
   add('text', ['sjis.txt', 'euc-jp.txt', 'long-sjis.txt', 'utf8-bom.txt'], []);
@@ -199,7 +199,7 @@ function checkPath(path: string) {
 function findFile(path: string): { path: string; len: number } | null {
   const d = dirsOf().get(fold(parent(path)));
   if (!d) return null;
-  const name = d.files.find((f) => fold(f) === fold(basename(path)));
+  const name = d.files.find((f) => f === fold(basename(path)));
   return name ? { path: join(d.path, name), len: d.len(name) } : null;
 }
 
@@ -209,12 +209,17 @@ function lowerBound(names: string[], key: string): number {
   let hi = names.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (keyOf(names[mid]) < key) lo = mid + 1;
+    if (names[mid] < key) lo = mid + 1;
     else hi = mid;
   }
   return lo;
 }
-const after = (names: string[], name: string) => lowerBound(names, keyOf(name) + '￿');
+/** Index of the first name after `name` (folded first, as the real reader does). */
+function after(names: string[], name: string): number {
+  const k = fold(name);
+  const i = lowerBound(names, k);
+  return names[i] === k ? i + 1 : i;
+}
 
 /** The natural order of src-tauri/src/natural.rs, for the fake sorted listings. */
 function natural(a: string, b: string): number {
@@ -420,8 +425,8 @@ function locateKey(d: Dir, query: string, exact: boolean, limit: number): Locate
   let hit: Entry | null = null;
   const q = fold(query);
   if (exact) {
-    const dn = d.dirs.find((n) => fold(n) === q);
-    const fn = d.files.find((n) => fold(n) === q);
+    const dn = d.dirs.find((n) => n === q);
+    const fn = d.files.find((n) => n === q);
     if (dn) hit = { name: dn, kind: 'dir', len: null };
     else if (fn) hit = { name: fn, kind: 'file', len: d.len(fn) };
   } else {
@@ -430,7 +435,7 @@ function locateKey(d: Dir, query: string, exact: boolean, limit: number): Locate
       [d.files, 'file'],
     ] as const) {
       const name = names[lowerBound(names, q)];
-      if (name !== undefined && fold(name).startsWith(q)) {
+      if (name !== undefined && name.startsWith(q)) {
         hit = { name, kind, len: kind === 'dir' ? null : d.len(name) };
         break;
       }
