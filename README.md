@@ -77,7 +77,7 @@ PMTiles wins on two counts: its index is about 18 times smaller, and with one th
 
 | Component | What it is | Docs (in Japanese) |
 |---|---|---|
-| CLI (`corfs`) | Pack, list, read, verify, extract, diff, merge; collections | [`docs/cli.md`](docs/cli.md) |
+| CLI (`corfs`) | Pack, list, read, verify, extract, diff, merge; split into several archives | [`docs/cli.md`](docs/cli.md) |
 | Rust (`corfs` crate) | Writer and reader: memory map, positioned reads, HTTP (feature `http`) | `cargo doc -p corfs --open` |
 | C ABI | Shared library and header `corfs.h` | [`bindings/c`](bindings/c/README.md) |
 | C++ | Header-only C++17 wrapper | [`bindings/cpp`](bindings/cpp/README.md) |
@@ -111,13 +111,9 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # or corfs.Archive.open_
         print(e.name, e.size)
 ```
 
-## Collections
-
-A collection is a small JSON manifest that lets several archives read as one tree, so you can rebuild or replace one region without touching the rest. Specification: [`spec/collection.md`](spec/collection.md); commands: [`docs/cli.md`](docs/cli.md).
-
 ## Documentation (in Japanese)
 
-- Format: [`spec/format.md`](spec/format.md), collections: [`spec/collection.md`](spec/collection.md)
+- Format: [`spec/format.md`](spec/format.md)
 - Design and decisions: [`docs/design.md`](docs/design.md); operating assumptions: [`docs/operations.md`](docs/operations.md)
 - Measurements: [`docs/benchmark.md`](docs/benchmark.md), [`docs/benchmark-compare.md`](docs/benchmark-compare.md)
 - Plans and status: [`docs/roadmap.md`](docs/roadmap.md)
