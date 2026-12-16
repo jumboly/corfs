@@ -128,12 +128,7 @@ fn reports_count_everything_and_show_large_files() {
             ControlFlow::Continue(())
         })
         .unwrap();
-        check_events(
-            &ev,
-            Some(a.file_count().unwrap()),
-            a.file_count().unwrap(),
-            data_bytes(&t),
-        );
+        check_events(&ev, Some(a.file_count()), a.file_count(), data_bytes(&t));
         check_mid_file(&ev, true);
 
         let out = tmp.path().join("out");
@@ -143,7 +138,7 @@ fn reports_count_everything_and_show_large_files() {
             ControlFlow::Continue(())
         })
         .unwrap();
-        assert_eq!(n, a.file_count().unwrap());
+        assert_eq!(n, a.file_count());
         check_events(&ev, Some(n), n, data_bytes(&t));
         check_mid_file(&ev, true);
         assert_eq!(read_tree(&out), stored(&t, ci));
@@ -243,7 +238,7 @@ fn cancel_at_first_middle_and_last_entry() {
 
     // verify: the archive is untouched and still verifies.
     let n = count_calls(|f| a.verify_with_progress(f).unwrap());
-    assert!(n as u64 > a.file_count().unwrap());
+    assert!(n as u64 > a.file_count());
     for stop in [1, n / 2, n] {
         stop_at(stop, |f| a.verify_with_progress(f));
     }

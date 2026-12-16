@@ -30,8 +30,7 @@ const BACKOFF: Duration = Duration::from_millis(200);
 /// anything else, including a validation failure, fails at once.
 ///
 /// All sources in the process share one connection pool, so connections are kept open
-/// and reused across requests, across the archives of a collection and across sources
-/// made and dropped (an idle connection is closed after 15 s).
+/// and reused across requests, across archives and across sources made and dropped (an idle connection is closed after 15 s).
 pub struct HttpSource {
     url: Uri,
     connect: Duration,
@@ -48,9 +47,9 @@ pub struct HttpSource {
 const IDLE_PER_HOST: usize = 16;
 const IDLE_TOTAL: usize = 32;
 
-/// The agent every source uses. One per source would give each its own pool: a
-/// collection would open a connection (and a TLS handshake) per archive, again whenever
-/// a closed archive is reopened, and keep idle ones per archive.
+/// The agent every source uses. One per source would give each its own pool: every
+/// archive opened would open a connection (and a TLS handshake) of its own, and keep
+/// idle ones per archive.
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -113,35 +112,6 @@ impl HttpSource {
             .timeout_connect(Some(self.connect))
             .timeout_global(Some(self.request))
             .build()
-    }
-
-    /// The whole object by a plain GET (no `Range`), cut at `max_len` bytes: for a
-    /// collection manifest, which is always read whole, so that it is served also where
-    /// an archive could not be, by a server that answers 200 to every GET (one that
-    /// ignores `Range`, or compresses its responses). Pass one more byte than the largest
-    /// valid length, so that a longer object is refused by its parser without being read
-    /// to its end. Retried as range reads are; no version is remembered, as one response
-    /// is all there is to compare.
-    pub fn get_all(&self, max_len: u64) -> Result<Vec<u8>> {
-        Self::retrying("whole object", || self.attempt_all(max_len))
-    }
-
-    fn attempt_all(&self, max_len: u64) -> std::result::Result<Vec<u8>, Failure> {
-        use Failure::{Fatal, Transient};
-        let resp = self.get().call().map_err(|e| Transient(e.to_string()))?;
-        match resp.status().as_u16() {
-            200..=299 => {}
-            s @ (429 | 500..=599) => return Err(Transient(format!("HTTP {s}"))),
-            s => return Err(Fatal(format!("HTTP {s}"))),
-        }
-        // `take` bounds what is buffered whatever the server sends or claims.
-        let mut body = Vec::new();
-        resp.into_body()
-            .into_reader()
-            .take(max_len)
-            .read_to_end(&mut body)
-            .map_err(|e| Transient(e.to_string()))?;
-        Ok(body)
     }
 
     /// One request for `bytes=offset-last`. With `prefix` (only at offset 0) the server

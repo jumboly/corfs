@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -10,38 +9,27 @@ using System.Threading.Tasks;
 namespace Corfs.Tests
 {
     /// <summary>
-    /// A minimal HTTP/1.1 server for one object at <c>/t.corfs</c>, or for named objects, with Range support
-    /// (200 with the whole object without Range), one request per connection, counting requests. Query
-    /// strings are ignored (as by a store that takes a token there). Raw sockets rather than HttpListener:
-    /// no URL reservation on Windows and the same behaviour on every runtime.
+    /// A minimal HTTP/1.1 server for one object at <c>/t.corfs</c> with Range support, one request per
+    /// connection, counting requests. Raw sockets rather than HttpListener: no URL reservation on
+    /// Windows and the same behaviour on every runtime.
     /// </summary>
     internal sealed class RangeServer : IDisposable
     {
         private readonly TcpListener _listener;
-        private readonly IDictionary<string, byte[]> _files;
+        private readonly byte[] _data;
         private int _requests;
 
-        public RangeServer(byte[] data) : this(new Dictionary<string, byte[]> { ["t.corfs"] = data })
+        public RangeServer(byte[] data)
         {
-        }
-
-        /// <param name="files">Objects by name: <c>name</c> is served at <c>/name</c>.</param>
-        public RangeServer(IDictionary<string, byte[]> files)
-        {
-            _files = files;
+            _data = data;
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            BaseUrl = $"http://127.0.0.1:{port}/";
-            Url = BaseUrl + "t.corfs";
+            Url = $"http://127.0.0.1:{port}/t.corfs";
             new Thread(Accept) { IsBackground = true }.Start();
         }
 
-        /// <summary>The URL of <c>t.corfs</c>.</summary>
         public string Url { get; }
-
-        /// <summary>The URL every object's name follows.</summary>
-        public string BaseUrl { get; }
 
         public int Requests => Volatile.Read(ref _requests);
 
@@ -86,18 +74,10 @@ namespace Corfs.Tests
                             range = line.Substring(colon + 1).Trim();
                         }
                     }
-                    int query = path.IndexOf('?');
-                    string name = (query < 0 ? path : path.Substring(0, query)).TrimStart('/');
-                    if (!_files.TryGetValue(name, out byte[]? data))
+                    long total = _data.Length;
+                    if (path != "/t.corfs")
                     {
                         Send(stream, "404 Not Found", "Content-Length: 0", null, 0, 0);
-                        return;
-                    }
-                    long total = data.Length;
-                    if (range == null)
-                    {
-                        // A plain GET (a collection manifest's) is answered whole, as any server does.
-                        Send(stream, "200 OK", $"Content-Length: {total}", data, 0, data.Length);
                         return;
                     }
                     long start = -1, end = -1;
@@ -115,7 +95,7 @@ namespace Corfs.Tests
                         return;
                     }
                     int len = (int)(end - start + 1);
-                    Send(stream, "206 Partial Content", $"Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}", data, (int)start, len);
+                    Send(stream, "206 Partial Content", $"Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}", _data, (int)start, len);
                 }
                 catch (IOException)
                 {

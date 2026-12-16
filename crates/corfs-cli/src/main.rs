@@ -1,4 +1,3 @@
-mod collection;
 mod expand;
 #[cfg(feature = "mbtiles")]
 mod mbtiles;
@@ -62,10 +61,10 @@ enum Cmd {
         /// default; header.json says how they are compressed), or gzip decompressed
         #[arg(long, value_enum, value_name = "HOW")]
         tile_compression: Option<tiles::TileCompression>,
-        /// Pack as a collection instead of one archive: ARCHIVE is an output
-        /// directory (new or empty), every directory at this depth (1 or more) below
-        /// SRC_DIR becomes its own archive and row, and the manifest
-        /// (collection.corfs.json) is written with them. Files above that depth are
+        /// Pack several archives instead of one: ARCHIVE is an output directory (new
+        /// or empty), and every directory at this depth (1 or more) below SRC_DIR
+        /// becomes its own archive there, named after it (tiles/14 becomes
+        /// tiles/14.corfs) and holding its complete paths. Files above that depth are
         /// left out, with their count on stderr
         #[arg(long, value_name = "DEPTH")]
         split_depth: Option<usize>,
@@ -91,18 +90,15 @@ enum Cmd {
         #[arg(long)]
         progress: bool,
     },
-    /// Show archive summary, or a collection manifest's rows (ARCHIVE may be an
-    /// http(s):// URL; a name ending in .json is a collection manifest)
+    /// Show archive summary (ARCHIVE may be an http(s):// URL)
     Info { archive: PathBuf },
     /// List every file path, or the immediate children of DIR (files first, then
-    /// directories ending with '/'); ARCHIVE may be an http(s):// URL or a collection
-    /// manifest (*.json), which needs DIR ("" for the root)
+    /// directories ending with '/'); ARCHIVE may be an http(s):// URL
     List {
         archive: PathBuf,
         dir: Option<String>,
     },
-    /// Write one file's bytes to stdout (ARCHIVE may be an http(s):// URL or a
-    /// collection manifest, *.json)
+    /// Write one file's bytes to stdout (ARCHIVE may be an http(s):// URL)
     Cat { archive: PathBuf, path: String },
     /// Extract into a new or empty directory; with DIR, only what is below that
     /// directory of the archive, with paths relative to it
@@ -134,46 +130,6 @@ enum Cmd {
         /// proof (different contents can share a CRC-32C)
         #[arg(long)]
         exact: bool,
-    },
-    /// Make or check a collection manifest: several archives read as one, each row
-    /// saying which archive holds everything at or below a path (spec/collection.md)
-    Collection {
-        #[command(subcommand)]
-        cmd: CollectionCmd,
-    },
-}
-
-#[derive(Subcommand)]
-enum CollectionCmd {
-    /// Write a new manifest (MANIFEST must not exist; name.corfs.json is the
-    /// convention) with one row per PATH=ARCHIVE: everything at or below PATH (empty
-    /// for the root) is read from ARCHIVE, a local archive in MANIFEST's directory or
-    /// below it. Sizes and root CRCs are read from the archives, which must all be
-    /// packed with --ignore-case or all without (with it, the paths are written in
-    /// lower case). Rows are written in path order, so the same rows give the same
-    /// bytes. The new manifest is then checked as `check`
-    /// does.
-    Create {
-        manifest: PathBuf,
-        #[arg(value_name = "PATH=ARCHIVE")]
-        rows: Vec<String>,
-        /// Read more rows from FILE ('-' for stdin): one per line, PATH, a tab, ARCHIVE
-        /// (ARCHIVE relative to the working directory, as in arguments)
-        #[arg(long, value_name = "FILE")]
-        rows_from: Option<PathBuf>,
-    },
-    /// Check that every archive of a manifest (a local file or an http(s):// URL) is
-    /// there, is the version its rows name (size, root CRC, case mode) and holds
-    /// nothing outside its rows (only the directories above the rows are read). Each
-    /// problem is reported with its archive and rows; rows whose archive has nothing
-    /// below their path are warned about.
-    Check {
-        manifest: PathBuf,
-        /// Also verify every archive as `corfs verify` does (local manifests only). This
-        /// checks each archive's own consistency, not that it is the archive that was
-        /// published: compare a hash of the whole file (sha256sum) for that
-        #[arg(long)]
-        full: bool,
     },
 }
 
@@ -266,19 +222,17 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 }
                 let done =
                     with_progress(progress, |p| split::run(&src_dir, &archive, depth, opts, p))?;
-                for (row, file, s) in &done.stats {
+                for (file, s) in &done {
                     writeln!(
                         out,
-                        "archive: {} (row {row:?}): {} files, {} bytes",
+                        "archive: {}: {} files, {} bytes",
                         file.display(),
                         s.files,
                         s.archive_bytes
                     )?;
                     warn_root(s);
                 }
-                writeln!(out, "manifest: {}", done.manifest.display())?;
-                writeln!(out, "rows:          {}", done.rows)?;
-                writeln!(out, "archives:      {}", done.archives)?;
+                writeln!(out, "archives:      {}", done.len())?;
                 out.flush()?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -313,23 +267,15 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 // reservation itself.
                 ..WriteOptions::default()
             };
-            for i in &inputs {
-                single(i, "merge", "")?;
-            }
             let s = with_progress(progress, |p| corfs::merge(&inputs, &output, opts, p))?;
             print_stats(&mut out, &s)?;
             warn_root(&s);
         }
-        Cmd::Info { archive } if collection::is_manifest(&archive.to_string_lossy()) => {
-            collection::info(&archive, &mut out)?;
-        }
         Cmd::Info { archive } => {
             let a = open(&archive)?;
-            // `open` opens single archives only, which always have these.
-            let no_header = || Error::Unsupported("not a single archive");
-            let h = *a.header().ok_or_else(no_header)?;
-            let blocks = a.block_count().unwrap_or_default();
-            let index_bytes = a.index_bytes().unwrap_or_default();
+            let h = *a.header();
+            let blocks = a.block_count();
+            let index_bytes = a.index_bytes();
             writeln!(out, "files:         {}", h.file_count)?;
             writeln!(out, "archive bytes: {}", h.archive_length)?;
             writeln!(out, "root bytes:    {}", h.root.length)?;
@@ -356,15 +302,6 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         }
         Cmd::List { archive, dir: None } => {
             let a = open(&archive)?;
-            if a.collection_rows().is_some() {
-                // Every file of a collection means opening every archive and walking
-                // all of them, which collections do not offer (spec/collection.md §10).
-                return Err(Error::InvalidInput(format!(
-                    "{}: a collection manifest; list one directory at a time \
-                     (`corfs list MANIFEST \"\"` for the root), or every file of each archive",
-                    archive.display()
-                )));
-            }
             if a.can_scan() {
                 let mut entries = a.entries()?;
                 while let Some(e) = entries.next()? {
@@ -409,7 +346,6 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             dir,
             progress,
         } => {
-            single(&archive, "extract", "")?;
             let a = Archive::open_mapped(&archive)?;
             let dir = dir.as_deref().unwrap_or("").trim_end_matches('/');
             let n = if progress {
@@ -423,11 +359,6 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             writeln!(out, "extracted {n} files")?;
         }
         Cmd::Verify { archive, progress } => {
-            single(
-                &archive,
-                "verify",
-                "; `corfs collection check --full` verifies them all",
-            )?;
             let a = Archive::open_mapped(&archive)?;
             if progress {
                 let mut m = Meter::new();
@@ -437,11 +368,9 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             } else {
                 a.verify()?
             }
-            writeln!(out, "ok: {} files", a.file_count().unwrap_or_default())?;
+            writeln!(out, "ok: {} files", a.file_count())?;
         }
         Cmd::Diff { old, new, exact } => {
-            single(&old, "diff", "")?;
-            single(&new, "diff", "")?;
             let n = diff(
                 &Archive::open_mapped(&old)?,
                 &Archive::open_mapped(&new)?,
@@ -457,33 +386,6 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             };
             eprintln!("{summary}");
             return Ok(ExitCode::from(u8::from(n != [0; 3])));
-        }
-        Cmd::Collection {
-            cmd:
-                CollectionCmd::Create {
-                    manifest,
-                    rows,
-                    rows_from,
-                },
-        } => {
-            let c = collection::create(&manifest, &rows, rows_from.as_deref())?;
-            writeln!(out, "rows:          {}", c.rows)?;
-            writeln!(out, "archives:      {}", c.archives)?;
-        }
-        Cmd::Collection {
-            cmd: CollectionCmd::Check { manifest, full },
-        } => {
-            let c = collection::check(&manifest, full)?;
-            let verified = if full {
-                format!(", {} files verified", c.files)
-            } else {
-                String::new()
-            };
-            writeln!(
-                out,
-                "ok: {} rows, {} archives{verified}",
-                c.rows, c.archives
-            )?;
         }
     }
     out.flush()?;
@@ -519,8 +421,8 @@ fn root_warning(root_bytes: u64, limit: u64) -> Option<String> {
              that readers accept by default over HTTP or with positioned reads (memory \
              mapping has no limit); opened that way with default settings, the archive \
              will be refused. Pack again with a larger --block-size (the root shrinks about \
-             in proportion), split the files into several archives read as one collection \
-             (`corfs collection create`), or raise the reader's limit \
+             in proportion), split the files into several archives (`--split-depth`), \
+             or raise the reader's limit \
              (RemoteOptions::max_root_bytes)"
         )
     })
@@ -674,30 +576,14 @@ fn short_path(path: &str) -> String {
     format!("{head}...{tail}")
 }
 
-/// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL and a
-/// collection manifest (told by its name, as the viewer does).
+/// The archive behind `info`/`list`/`cat`, which also accept an http(s):// URL.
 fn open(archive: &Path) -> Result<Archive> {
-    let manifest = collection::is_manifest(&archive.to_string_lossy());
-    match collection::as_url(archive) {
-        Some(url) if manifest => Archive::open_collection_url(url),
-        Some(url) => Archive::open_remote(HttpSource::new(url)?, RemoteOptions::default()),
-        None if manifest => Archive::open_collection_mapped(archive),
-        None => Archive::open_mapped(archive),
+    match archive.to_str() {
+        Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+            Archive::open_remote(HttpSource::new(url)?, RemoteOptions::default())
+        }
+        _ => Archive::open_mapped(archive),
     }
-}
-
-/// Refuses a collection manifest where a command reads a whole single archive: walking
-/// every archive of a collection is not offered (spec/collection.md §10), and without
-/// this the manifest would fail as "not a CORFS archive", which hides the reason.
-fn single(path: &Path, cmd: &str, hint: &str) -> Result<()> {
-    if collection::is_manifest(&path.to_string_lossy()) {
-        return Err(Error::InvalidInput(format!(
-            "{}: a collection manifest; `corfs {cmd}` reads a single archive \
-             (run it on each archive of the collection{hint})",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 /// Every file path in key order, as `list` prints a local archive: a directory's files,
@@ -740,7 +626,7 @@ mod tests {
         let w = root_warning(101, 100).unwrap();
         assert!(w.contains("101 bytes") && w.contains("100 bytes"), "{w}");
         assert!(
-            w.contains("--block-size") && w.contains("collection"),
+            w.contains("--block-size") && w.contains("--split-depth"),
             "{w}"
         );
     }

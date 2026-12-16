@@ -67,7 +67,7 @@ pub fn extract_dir_with_progress(
     }
     // Before `out_dir` is touched: a remote archive fails here with `Unsupported`.
     let mut entries = archive.entries_in(dir)?;
-    let total = archive.file_count().filter(|_| dir.is_empty());
+    let total = dir.is_empty().then(|| archive.file_count());
     let mut rep = Reporter::new(progress, total);
     // Paths below `dir` start with it (folded, in a case-insensitive archive: folding
     // keeps lengths) and a '/'.

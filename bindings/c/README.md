@@ -95,20 +95,12 @@ int main(void) {
     通信障害はプロセスの異常終了ではなく `CORFS_IO_ERROR` になる。読み方は URL と同じ（インデックスブロックは 64 MiB のキャッシュ、`corfs_file_read_at` は 1 回の読み出し、
     `corfs_file_data` は `CORFS_UNSUPPORTED`）。URL 対応なしのビルドでも使える。
 
-- **コレクション**（`spec/collection.md`、複数のアーカイブを 1 つとして読む）: `corfs_collection_open_mapped` / `_unmapped` / `_url` で
-  マニフェストを開くと、同じ `corfs_archive` が返り、ほかの関数はそのまま使える。アーカイブは初めて使うときに開いて行と照合し、
-  欠けている・合わないアーカイブはその呼び出しが `CORFS_CORRUPT`（`CORFS_NOT_FOUND` にはしない）。不正なマニフェストは開く時点で `CORFS_CORRUPT`、
-  版の違うマニフェストは `CORFS_UNSUPPORTED_VERSION`。`corfs_archive_info` はファイル数と大きさに `CORFS_UNKNOWN`（`UINT64_MAX`）を返す
-  （数えるには全アーカイブを開く必要があるため）。新しい情報取得の関数は足していない（コレクションかどうかはこの値で分かる）。
-  異なるアーカイブが 128 個以下なら使ったものを開いたまま持ち、それより多ければ開いたままにするのは 128 個までで、最近使っていないものから閉じ、次に使うときに開き直して照合する
-  （既定値のまま。変える関数は無い）。
-  `corfs_file` は自分のアーカイブを開いたまま保つので、`corfs_file_data` のポインタはコレクションが閉じた後もその `corfs_file` を閉じるまで有効。
-
 ## ABI の互換方針
 
 `CORFS_ABI_VERSION`（= `corfs_abi_version()`）は互換でない変更のときだけ上げる: 関数の削除、引数・意味の変更、定数の付け替え、上の規則の緩和。
 関数や定数（エラーコードを含む）の追加では上げない。利用側は読み込み時に `corfs_abi_version() == CORFS_ABI_VERSION` を確かめる。
 版 1 は最初に公開する時点の形であり、それまでの変更（開く関数の改名など）では上げていない。
+版 2 でコレクションの関数（`corfs_collection_open_*`）と `CORFS_UNKNOWN` を削除した。
 
 ## 入れていないもの
 

@@ -651,7 +651,7 @@ mod tests {
         let a = pack(&mut src, &tmp.path().join("t.corfs"), bytes);
         let reserve = root_reserve(entries, WriteOptions::default().block_size);
         assert_eq!(data_start(&a, &src), HEADER_LEN as u64 + reserve);
-        assert_eq!(a.header().unwrap().root.offset, HEADER_LEN as u64);
+        assert_eq!(a.header().root.offset, HEADER_LEN as u64);
     }
 
     #[test]
@@ -663,7 +663,7 @@ mod tests {
         let bytes = src.held_bytes();
         let a = pack(&mut src, &tmp.path().join("a.corfs"), bytes - 1);
         assert_eq!(data_start(&a, &src), front);
-        assert_eq!(a.header().unwrap().root.offset, HEADER_LEN as u64);
+        assert_eq!(a.header().root.offset, HEADER_LEN as u64);
         // A file far larger than the limit, read past it once writing has started.
         let big: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
         for limit in [0, 1, 20, 1_000] {

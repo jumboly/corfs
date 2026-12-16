@@ -21,18 +21,17 @@ fuzz_target!(|data: &[u8]| {
         max_root_bytes: 1 << 20,
         merge_gap_bytes: 64,
         // Bit 2 makes open fetch only the header first, so the root always takes the
-        // second request (the path a small collection prefix takes for larger roots).
+        // second request (the path a small prefix takes for larger roots).
         open_prefix_bytes: if mode & 4 != 0 { 64 } else { 64 << 10 },
-        ..RemoteOptions::default()
     };
     let Ok(ar) = Archive::open_remote(MemSource(bytes), opts) else {
         return;
     };
     let _ = (
         ar.header(),
-        ar.file_count().unwrap(),
-        ar.block_count().unwrap(),
-        ar.index_bytes().unwrap(),
+        ar.file_count(),
+        ar.block_count(),
+        ar.index_bytes(),
     );
     let path = input_path(data);
     crawl(&ar, &[&path]);

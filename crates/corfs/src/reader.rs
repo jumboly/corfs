@@ -1,7 +1,6 @@
-use crate::collection::{Collection, DEFAULT_MAX_OPEN_ARCHIVES};
 use crate::index::{self, Index};
 use crate::progress::{CHUNK, Progress, Reporter};
-use crate::remote::{BlockCache, FileSource, RangeSource, Remote, RemoteOptions};
+use crate::remote::{FileSource, RangeSource, Remote, RemoteOptions};
 use crate::tree::{Closed, DirTracker, join};
 use crate::{DirEntry, Error, Result, Stat, io_at};
 use corfs_core::{
@@ -17,13 +16,12 @@ use std::sync::Arc;
 
 /// An open archive: a local file read through one shared read-only memory mapping
 /// ([`open_mapped`](Self::open_mapped)), or an object read through byte-range requests
-/// ([`open_remote`](Self::open_remote)); or a collection of archives read as one
-/// ([`open_collection_mapped`](Self::open_collection_mapped) and its siblings).
+/// ([`open_remote`](Self::open_remote)).
 ///
 /// `Clone` is cheap (an `Arc`), and the value is `Send + Sync`, so threads can share it.
-/// Lookups, listings and reads work the same way on all of them; whole-archive scans
+/// Lookups, listings and reads work the same way on both; whole-archive scans
 /// ([`entries`](Self::entries), [`verify`](Self::verify), extraction, diff) need a
-/// single memory-mapped archive ([`can_scan`](Self::can_scan)) and fail with
+/// memory-mapped archive ([`can_scan`](Self::can_scan)) and fail with
 /// [`Error::Unsupported`] otherwise.
 ///
 /// **Local:** lookups take no locks and check no CRCs; call [`verify`](Self::verify)
@@ -42,16 +40,6 @@ use std::sync::Arc;
 /// [`open_unmapped`](Self::open_unmapped) is for network file systems (NFS, SMB, ...):
 /// a mapping that cannot be read there kills the process, positioned reads return an
 /// error. The caller chooses; nothing is guessed from the path.
-///
-/// **Collections** (`spec/collection.md`): the manifest routes each path to one
-/// archive, which is opened on first use and checked against its row (size, root
-/// CRC-32C, case mode); an archive that is missing or does not match fails the
-/// operation that first needs it with [`Error::Collection`]. Paths the manifest
-/// answers by itself (the directories its rows make, paths no row covers) read no
-/// archive. Each archive is read as one opened the same way would be; the remote
-/// ones share one block cache ([`RemoteOptions::block_cache_bytes`]). Opened archives
-/// stay open as long as the collection: at most one per distinct archive of the
-/// manifest (unmapped, each holds a file handle).
 #[derive(Clone)]
 pub struct Archive {
     backend: Backend,
@@ -61,14 +49,12 @@ pub struct Archive {
 enum Backend {
     Local(Arc<Local>),
     Remote(Arc<Remote>),
-    Collection(Arc<Collection>),
 }
 
-/// Runs `$body` with `$ix` bound to the backend's [`Index`], or `$coll` with `$c`
-/// bound to the collection: one match per call, and the body is compiled for each
-/// backend, so the local path keeps its borrowed blocks.
+/// Runs `$body` with `$ix` bound to the backend's [`Index`]: one match per call, and
+/// the body is compiled for each backend, so the local path keeps its borrowed blocks.
 macro_rules! with_index {
-    ($archive:expr, $ix:ident => $body:expr, $c:ident => $coll:expr) => {
+    ($archive:expr, $ix:ident => $body:expr) => {
         match &$archive.backend {
             Backend::Local($ix) => {
                 let $ix = &**$ix;
@@ -78,7 +64,6 @@ macro_rules! with_index {
                 let $ix = &**$ix;
                 $body
             }
-            Backend::Collection($c) => $coll,
         }
     };
 }
@@ -115,190 +100,44 @@ impl Archive {
         })
     }
 
-    /// [`open_remote`](Self::open_remote) with the index blocks kept in a cache shared
-    /// with other archives (those of a collection), under `cache_id`.
-    pub(crate) fn open_remote_in(
-        source: Box<dyn RangeSource>,
-        opts: RemoteOptions,
-        cache: Arc<BlockCache>,
-        cache_id: usize,
-    ) -> Result<Archive> {
-        Ok(Archive {
-            backend: Backend::Remote(Arc::new(Remote::open_in(source, opts, cache, cache_id)?)),
-        })
-    }
-
-    /// Opens the collection whose manifest is the local file `manifest`, reading each
-    /// of its archives through a memory mapping as [`open_mapped`](Self::open_mapped)
-    /// does. Reads and checks the manifest (spec/collection.md §3); the archives are
-    /// opened on first use. References are relative to the manifest's directory.
-    pub fn open_collection_mapped(manifest: &Path) -> Result<Archive> {
-        Self::open_collection_mapped_with(manifest, DEFAULT_MAX_OPEN_ARCHIVES)
-    }
-
-    /// As [`open_collection_mapped`](Self::open_collection_mapped), keeping at most
-    /// `max_open_archives` archives open (see [`RemoteOptions::max_open_archives`]).
-    pub fn open_collection_mapped_with(
-        manifest: &Path,
-        max_open_archives: usize,
-    ) -> Result<Archive> {
-        let c = Collection::open_mapped(manifest, max_open_archives)?;
-        Ok(Self::from_collection(c))
-    }
-
-    /// As [`open_collection_mapped`](Self::open_collection_mapped), but reads each
-    /// archive with positioned reads as [`open_unmapped`](Self::open_unmapped) does,
-    /// with [`RemoteOptions::for_collection`] (one block cache for all of them).
-    pub fn open_collection_unmapped(manifest: &Path) -> Result<Archive> {
-        Self::open_collection_unmapped_with(manifest, RemoteOptions::for_collection())
-    }
-
-    /// As [`open_collection_unmapped`](Self::open_collection_unmapped), with `opts`
-    /// for every archive (including how many stay open,
-    /// [`RemoteOptions::max_open_archives`]).
-    pub fn open_collection_unmapped_with(manifest: &Path, opts: RemoteOptions) -> Result<Archive> {
-        let c = Collection::open_unmapped(manifest, opts)?;
-        Ok(Self::from_collection(c))
-    }
-
-    /// Opens the collection whose manifest is `manifest` (its bytes), reading each
-    /// archive through the [`RangeSource`] that `open` returns for the archive's
-    /// reference as the manifest writes it (relative to the manifest's location, which
-    /// `open` resolves: see spec/collection.md §4 and
-    /// [`collection::resolve_url`](crate::collection::resolve_url)). `open` is called
-    /// once per archive, on its first use (again after it was closed, with more
-    /// archives than `max_open_archives`). `opts` applies to every archive,
-    /// `block_cache_bytes` bounds their cached index blocks together, and
-    /// `max_open_archives` how many stay open; [`RemoteOptions::for_collection`] is a
-    /// suitable default.
-    pub fn open_collection_remote<S, F>(
-        manifest: &[u8],
-        open: F,
-        opts: RemoteOptions,
-    ) -> Result<Archive>
-    where
-        S: RangeSource + 'static,
-        F: Fn(&str) -> Result<S> + Send + Sync + 'static,
-    {
-        let open =
-            Box::new(move |r: &str| -> Result<Box<dyn RangeSource>> { Ok(Box::new(open(r)?)) });
-        Ok(Self::from_collection(Collection::open_remote(
-            manifest, open, opts,
-        )?))
-    }
-
-    /// Opens the collection whose manifest is at `url` (one plain GET for the manifest,
-    /// so a server that answers it with 200 serves it; HTTP(S) Range requests for each
-    /// archive, as for [`open_remote`](Self::open_remote)), with each archive at the URL
-    /// its reference resolves to
-    /// ([`collection::resolve_url`](crate::collection::resolve_url)) and
-    /// [`RemoteOptions::for_collection`].
-    #[cfg(feature = "http")]
-    pub fn open_collection_url(url: &str) -> Result<Archive> {
-        use crate::collection::{MAX_MANIFEST_LEN, resolve_url};
-        use crate::remote::HttpSource;
-        // A fragment is never sent (and not accepted by the HTTP client).
-        let fetched = url.split('#').next().unwrap_or_default();
-        // One more byte than the largest valid manifest, so a larger one is refused.
-        let text = HttpSource::new(fetched)?.get_all(MAX_MANIFEST_LEN + 1)?;
-        let base = url.to_owned();
-        Self::open_collection_remote(
-            &text,
-            move |r| HttpSource::new(&resolve_url(&base, r)),
-            RemoteOptions::for_collection(),
-        )
-    }
-
-    fn from_collection(c: Collection) -> Archive {
-        Archive {
-            backend: Backend::Collection(Arc::new(c)),
-        }
-    }
-
-    /// Whether file bytes are read from memory mappings: [`File::as_bytes`] then gives
-    /// them without copying. True for an archive or a collection opened by
-    /// `open_mapped` / `open_collection_mapped`. Whether [`get`](Self::get) lends them
-    /// too is [`get_borrows`](Self::get_borrows) (not for a collection that closes
-    /// archives).
-    pub fn is_mapped(&self) -> bool {
-        match &self.backend {
-            Backend::Local(_) => true,
-            Backend::Remote(_) => false,
-            Backend::Collection(c) => c.is_mapped(),
-        }
-    }
-
-    /// Whether the whole-archive operations are available ([`entries`](Self::entries),
-    /// [`verify`](Self::verify), extraction, diff, merge): only for a single archive
-    /// opened by [`open_mapped`](Self::open_mapped). They read every index block, which
-    /// through range requests would cost a request per block; a collection does not
-    /// offer them (run them on each of its archives).
+    /// Whether the archive was opened by [`open_mapped`](Self::open_mapped): then the
+    /// whole-archive operations are available ([`entries`](Self::entries),
+    /// [`verify`](Self::verify), extraction, diff, merge), and [`get`](Self::get) and
+    /// [`File::as_bytes`] lend the mapped bytes without copying. The scans read every
+    /// index block, which through range requests would cost a request per block.
     pub fn can_scan(&self) -> bool {
         matches!(self.backend, Backend::Local(_))
     }
 
-    /// The number of rows of the manifest, for a collection; `None` for a single
-    /// archive.
-    pub fn collection_rows(&self) -> Option<usize> {
-        match &self.backend {
-            Backend::Collection(c) => Some(c.rows()),
-            _ => None,
-        }
-    }
-
-    /// Whether [`get`](Self::get) and [`get_many`](Self::get_many) lend the bytes of a
-    /// memory mapping instead of copying them: a single archive opened by
-    /// [`open_mapped`](Self::open_mapped), or a collection opened mapped whose archives
-    /// are all kept open (no more distinct archives than
-    /// [`RemoteOptions::max_open_archives`]). A mapped collection with more closes
-    /// archives and so copies in `get`, while [`File::as_bytes`] still lends (see
-    /// [`is_mapped`](Self::is_mapped)). The bytes read are the same either way.
-    pub fn get_borrows(&self) -> bool {
-        match &self.backend {
-            Backend::Local(_) => true,
-            Backend::Remote(_) => false,
-            Backend::Collection(c) => c.is_mapped() && c.keeps_all_open(),
-        }
-    }
-
-    /// The header of a single archive; `None` for a collection, which has none.
-    pub fn header(&self) -> Option<&Header> {
-        with_index!(self, ix => Some(ix.header()), _c => None)
+    pub fn header(&self) -> &Header {
+        with_index!(self, ix => ix.header())
     }
 
     /// Whether paths are stored in ASCII lower case and looked up ignoring ASCII case
-    /// (spec/format.md §6.4); for a collection, its manifest's `case_insensitive`,
-    /// which all its archives share.
+    /// (spec/format.md §6.4).
     pub fn is_case_insensitive(&self) -> bool {
-        with_index!(self, ix => ix.header().case_insensitive, c => c.case_insensitive())
+        self.header().case_insensitive
     }
 
-    /// The header's file count; `None` for a collection (counting would open every
-    /// archive).
-    pub fn file_count(&self) -> Option<u64> {
-        self.header().map(|h| h.file_count)
+    pub fn file_count(&self) -> u64 {
+        self.header().file_count
     }
 
-    /// Number of index blocks (root table entries); `None` for a collection.
-    pub fn block_count(&self) -> Option<usize> {
-        with_index!(self, ix => Some(ix.root().map_or(0, |r| r.len())), _c => None)
+    /// Number of index blocks (root table entries).
+    pub fn block_count(&self) -> usize {
+        with_index!(self, ix => ix.root().map_or(0, |r| r.len()))
     }
 
     /// Bytes of the whole index: the root table plus every index block. Summed from the
     /// block extents in the root, so it costs one step per block and reads no block
-    /// (and makes no request). `None` for a collection.
-    pub fn index_bytes(&self) -> Option<u64> {
-        with_index!(self, ix => Some(index::index_bytes(ix)), _c => None)
+    /// (and makes no request).
+    pub fn index_bytes(&self) -> u64 {
+        with_index!(self, ix => index::index_bytes(ix))
     }
 
     /// Whole file contents; `None` if `path` is not a file. Local: a slice of the
     /// mapping, without copying. Remote: one request, CRC-checked against the index
-    /// entry. Collection: as its archives are read, except that a collection with more
-    /// archives than it keeps open ([`RemoteOptions::max_open_archives`]) returns
-    /// copies even when mapped, since the archive may be closed afterwards
-    /// ([`get_borrows`](Self::get_borrows) tells); for mapped bytes without a copy
-    /// there, use [`open_file`](Self::open_file) and [`File::as_bytes`], since a
-    /// `File` keeps its archive open.
+    /// entry.
     pub fn get(&self, path: &str) -> Result<Option<Cow<'_, [u8]>>> {
         match &self.backend {
             Backend::Local(l) => match index::file(&**l, path)? {
@@ -306,7 +145,6 @@ impl Archive {
                 None => Ok(None),
             },
             Backend::Remote(r) => Ok(r.get(path)?.map(Cow::Owned)),
-            Backend::Collection(c) => c.get(path),
         }
     }
 
@@ -331,7 +169,6 @@ impl Archive {
                 .into_iter()
                 .map(|d| d.map(Cow::Owned))
                 .collect()),
-            Backend::Collection(c) => c.get_many(paths),
         }
     }
 
@@ -339,7 +176,7 @@ impl Archive {
     /// directory. Remote: a file costs at most one block fetch (shared with a
     /// following `get`/`open_file`), a directory at most two.
     pub fn stat(&self, path: &str) -> Result<Option<Stat>> {
-        with_index!(self, ix => index::stat(ix, path), c => c.stat(path))
+        with_index!(self, ix => index::stat(ix, path))
     }
 
     /// The path of the entry at `path` as stored in the archive, `None` if there is
@@ -347,7 +184,7 @@ impl Archive {
     /// (such an archive keeps no other spelling, spec §6.4). `""` is the root
     /// directory. Costs what [`stat`](Self::stat) costs.
     pub fn stored_path(&self, path: &str) -> Result<Option<String>> {
-        with_index!(self, ix => index::stored_path(ix, path), c => c.stored_path(path))
+        with_index!(self, ix => index::stored_path(ix, path))
     }
 
     /// Immediate children of `dir`: its files, then its subdirectories, each group in
@@ -363,7 +200,7 @@ impl Archive {
     /// spec asks (an empty answer would hide a mistyped path). An invalid `dir`
     /// (neither `""` nor a valid path) is an error.
     pub fn read_dir(&self, dir: &str) -> Result<Vec<DirEntry>> {
-        with_index!(self, ix => index::read_dir(ix, dir), c => c.read_dir(dir))
+        with_index!(self, ix => index::read_dir(ix, dir))
     }
 
     /// Streams the children of `dir` in [`read_dir`](Self::read_dir) order without
@@ -388,28 +225,12 @@ impl Archive {
         after: Option<(&str, Kind)>,
         f: impl FnMut(&str, Stat) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>> {
-        with_index!(self, ix => index::list(ix, dir, kinds, after, f), c => c.list(dir, kinds, after, f))
-    }
-
-    /// [`list`](Self::list) of a single archive. A collection lists through its
-    /// archives with this, so that `list` is not instantiated within itself.
-    pub(crate) fn list_single<B>(
-        &self,
-        dir: &str,
-        kinds: Option<Kind>,
-        after: Option<(&str, Kind)>,
-        f: impl FnMut(&str, Stat) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>> {
-        with_index!(self, ix => index::list(ix, dir, kinds, after, f), _c => Err(Error::Collection(
-            "a collection's archive is itself a collection".into(),
-        )))
+        with_index!(self, ix => index::list(ix, dir, kinds, after, f))
     }
 
     /// Opens file `path` for reading at any position (see [`File`]).
     pub fn open_file(&self, path: &str) -> Result<Option<File>> {
-        let Some(e) =
-            with_index!(self, ix => index::file(ix, path), c => return c.open_file(path))?
-        else {
+        let Some(e) = with_index!(self, ix => index::file(ix, path))? else {
             return Ok(None);
         };
         match &self.backend {
@@ -417,8 +238,6 @@ impl Archive {
             // mapping without failing.
             Backend::Local(l) => drop(range(&e, l.header.archive_length)?),
             Backend::Remote(r) => e.check_within(Index::header(&**r).archive_length)?,
-            // Returned above: a collection's file is a file of one of its archives.
-            Backend::Collection(_) => return Ok(None),
         }
         Ok(Some(File {
             archive: self.clone(),
@@ -482,16 +301,12 @@ impl Archive {
     }
 
     /// The local backend, or [`Error::Unsupported`]: whole-archive scans read every
-    /// index block, which through range requests would cost a request per block, and
-    /// a collection would have to open every archive.
+    /// index block, which through range requests would cost a request per block.
     pub(crate) fn local(&self) -> Result<&Local> {
         match &self.backend {
             Backend::Local(l) => Ok(l),
             Backend::Remote(_) => Err(Error::Unsupported(
                 "this operation needs a local archive, not one read through range requests",
-            )),
-            Backend::Collection(_) => Err(Error::Unsupported(
-                "this operation needs a single archive, not a collection (run it on each of its archives)",
             )),
         }
     }
@@ -912,8 +727,7 @@ impl File {
                         .unwrap_or_default(),
                 )
             }
-            // A collection's `File` holds the archive it is in, never the collection.
-            Backend::Remote(_) | Backend::Collection(_) => None,
+            Backend::Remote(_) => None,
         }
     }
 
@@ -936,9 +750,6 @@ impl File {
             }
             // Cannot overflow: start + len was checked against archive_length at open_file.
             Backend::Remote(r) => r.read_into(self.start + offset, dst)?,
-            Backend::Collection(_) => {
-                return Err(Error::Unsupported("a file is read from its own archive"));
-            }
         }
         Ok(n)
     }

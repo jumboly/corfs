@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{BIG, build, build_collection, build_empty, c_txt, last_error, s};
+use common::{BIG, build, build_empty, c_txt, last_error, s};
 use corfs::{Archive, File};
 use corfs_c::*;
 use std::ffi::c_char;
@@ -598,118 +598,6 @@ fn unmapped_archive() {
     );
 }
 
-fn open_collection(path: &Path, mapped: bool) -> Result<*mut Archive, i32> {
-    let p = path.to_str().unwrap();
-    let mut a = null_mut();
-    let st = unsafe {
-        if mapped {
-            corfs_collection_open_mapped(s(p).0, s(p).1, &mut a)
-        } else {
-            corfs_collection_open_unmapped(s(p).0, s(p).1, &mut a)
-        }
-    };
-    if st == CORFS_OK {
-        Ok(a)
-    } else {
-        assert!(a.is_null());
-        Err(st)
-    }
-}
-
-/// `corfs_collection_open_*`: the same handle type and functions; what the rows say,
-/// the info of a collection, and broken collections as CORFS_CORRUPT, not NOT_FOUND.
-#[test]
-fn collections() {
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = build(tmp.path(), "t.corfs");
-    let m = build_collection(tmp.path());
-    let single = open(&archive);
-    for mapped in [true, false] {
-        let a = open_collection(&m, mapped).unwrap();
-        let (mut files, mut size, mut ci) = (0, 0, -1);
-        assert_eq!(
-            unsafe { corfs_archive_info(a, &mut files, &mut size, &mut ci) },
-            CORFS_OK
-        );
-        assert_eq!((files, size, ci), (CORFS_UNKNOWN, CORFS_UNKNOWN, 0));
-        // Below the rows `dir` and `big`, the collection reads as the tree it came from.
-        for q in [
-            "dir",
-            "dir/b.txt",
-            "dir/sub/c.txt",
-            "dir/nope",
-            "big/f2499.txt",
-            "",
-        ] {
-            assert_eq!(stat(a, q), stat(single, q), "{q}");
-        }
-        // What no row covers is not there.
-        assert_eq!(stat(a, "a.txt"), Err(CORFS_NOT_FOUND));
-        assert_eq!(stat(a, "extra"), Ok((CORFS_KIND_DIR, 0)));
-        assert_eq!(stat(a, "extra/x.txt"), Ok((CORFS_KIND_FILE, 2)));
-        assert_eq!(
-            list(a, "big", CORFS_LIST_ALL, None),
-            list(single, "big", CORFS_LIST_ALL, None)
-        );
-        let root: Vec<_> = ["big", "dir", "extra"]
-            .map(|n| (CORFS_KIND_DIR, n.to_owned(), 0))
-            .into();
-        assert_eq!(list(a, "", CORFS_LIST_ALL, None).unwrap(), root);
-        let after = list(a, "", CORFS_LIST_DIRS, Some(("dir", CORFS_KIND_DIR))).unwrap();
-        assert_eq!(after[0].1, "extra");
-        let f = file(a, "dir/sub/c.txt").unwrap();
-        assert_eq!(read_all(f), c_txt());
-        let (mut data, mut len) = (null(), 0);
-        let st = unsafe { corfs_file_data(f, &mut data, &mut len) };
-        assert_eq!(st, if mapped { CORFS_OK } else { CORFS_UNSUPPORTED });
-        unsafe {
-            corfs_archive_close(a);
-            corfs_file_close(f);
-        }
-    }
-    unsafe { corfs_archive_close(single) };
-
-    // A missing archive: the rows still answer; its own paths fail as corrupt.
-    std::fs::rename(
-        tmp.path().join("extra.corfs"),
-        tmp.path().join("gone.corfs"),
-    )
-    .unwrap();
-    let a = open_collection(&m, true).unwrap();
-    assert_eq!(stat(a, "extra"), Ok((CORFS_KIND_DIR, 0)));
-    assert_eq!(stat(a, "extra/x.txt"), Err(CORFS_CORRUPT));
-    assert!(last_error().contains("extra.corfs"), "{}", last_error());
-    unsafe { corfs_archive_close(a) };
-
-    let text = std::fs::read_to_string(&m).unwrap();
-    let write = |name: &str, t: &str| {
-        let p = tmp.path().join(name);
-        std::fs::write(&p, t).unwrap();
-        p
-    };
-    let bad = write("bad.corfs.json", &text.replace("\"rows\"", "\"row\""));
-    assert_eq!(open_collection(&bad, true), Err(CORFS_CORRUPT));
-    assert!(!last_error().is_empty());
-    let v2 = write(
-        "v2.corfs.json",
-        &text.replace("\"version\": 1", "\"version\": 2"),
-    );
-    assert_eq!(open_collection(&v2, false), Err(CORFS_UNSUPPORTED_VERSION));
-    assert_eq!(
-        open_collection(&tmp.path().join("none.json"), true),
-        Err(CORFS_NOT_FOUND)
-    );
-    let mut a = null_mut();
-    assert_eq!(
-        unsafe { corfs_collection_open_mapped(null(), 0, &mut a) },
-        CORFS_INVALID_ARGUMENT
-    );
-    assert_eq!(
-        unsafe { corfs_collection_open_unmapped(s("x").0, 1, null_mut()) },
-        CORFS_INVALID_ARGUMENT
-    );
-}
-
 #[cfg(not(feature = "http"))]
 #[test]
 fn url_unsupported_without_http() {
@@ -719,9 +607,6 @@ fn url_unsupported_without_http() {
     assert_eq!(st, CORFS_UNSUPPORTED);
     assert!(a.is_null());
     assert!(!last_error().is_empty());
-    let st = unsafe { corfs_collection_open_url(s(url).0, s(url).1, &mut a) };
-    assert_eq!(st, CORFS_UNSUPPORTED);
-    assert!(a.is_null());
 }
 
 #[cfg(feature = "http")]
@@ -740,26 +625,6 @@ mod remote {
                 Err(e)
             }
         }
-    }
-
-    /// The URL entry point is wired up: what the test server returns for any path is
-    /// an archive, which is not a manifest.
-    #[test]
-    fn collection_url_reads_the_manifest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bytes = std::fs::read(build(tmp.path(), "t.corfs")).unwrap();
-        let (url, count) = serve(bytes);
-        let mut a = null_mut();
-        let st = unsafe { corfs_collection_open_url(s(&url).0, s(&url).1, &mut a) };
-        assert_eq!(st, CORFS_CORRUPT, "{}", last_error());
-        assert!(a.is_null());
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            1,
-            "one request for the manifest"
-        );
-        let st = unsafe { corfs_collection_open_url(s("ftp://x").0, 7, &mut a) };
-        assert_eq!(st, CORFS_INVALID_ARGUMENT);
     }
 
     #[test]
@@ -825,66 +690,5 @@ mod remote {
         // Served, but not an archive.
         let (url, _) = serve(vec![b'x'; 300]);
         assert_eq!(open_url(&url), Err(CORFS_CORRUPT));
-    }
-}
-
-/// A file's zero-copy bytes stay valid after the collection closes its archive: with
-/// more distinct archives than the 128 kept open by default, using 129 others closes
-/// the first.
-#[test]
-fn file_data_outlives_a_closed_archive() {
-    use corfs::collection::{DEFAULT_MAX_OPEN_ARCHIVES, Manifest, Row};
-    use corfs::{WriteOptions, pack_dir};
-    use std::fs;
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    let n = DEFAULT_MAX_OPEN_ARCHIVES + 2;
-    let pack = |i: usize, body: &[u8], name: &str| {
-        let src = d.join(format!("src-{name}"));
-        fs::create_dir_all(src.join(format!("r{i}"))).unwrap();
-        fs::write(src.join(format!("r{i}/f")), body).unwrap();
-        pack_dir(&src, &d.join(name), WriteOptions::default()).unwrap();
-        let h = *corfs::Archive::open_mapped(&d.join(name))
-            .unwrap()
-            .header()
-            .unwrap();
-        Row {
-            path: format!("r{i}"),
-            archive: name.to_owned(),
-            size: h.archive_length,
-            root_crc32c: h.root.crc32c,
-        }
-    };
-    let rows = (0..n)
-        .map(|i| pack(i, format!("data of {i}").as_bytes(), &format!("r{i}.corfs")))
-        .collect();
-    let m = d.join("m.corfs.json");
-    let text = Manifest {
-        case_insensitive: false,
-        rows,
-    }
-    .to_json();
-    fs::write(&m, text).unwrap();
-    let a = open_collection(&m, true).unwrap();
-    let f = file(a, "r0/f").unwrap();
-    let (mut data, mut len) = (null(), 0);
-    assert_eq!(unsafe { corfs_file_data(f, &mut data, &mut len) }, CORFS_OK);
-    for i in 1..n {
-        let len = format!("data of {i}").len() as u64;
-        assert_eq!(stat(a, &format!("r{i}/f")), Ok((CORFS_KIND_FILE, len)));
-    }
-    // Opened in order, so the collection closed r0.corfs and then r1.corfs. r1.corfs,
-    // replaced now, no longer matches its row when the collection opens it again (r0
-    // is not replaced: Windows does not let a mapped file be replaced).
-    pack(1, b"another version", "other.corfs");
-    fs::rename(d.join("other.corfs"), d.join("r1.corfs")).unwrap();
-    assert_eq!(stat(a, "r1/f"), Err(CORFS_CORRUPT));
-    // The file still holds the old archive: the pointer still shows its bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    assert_eq!(bytes, b"data of 0");
-    assert_eq!(read_all(f), b"data of 0");
-    unsafe {
-        corfs_archive_close(a);
-        corfs_file_close(f);
     }
 }

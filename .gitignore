@@ -10,7 +10,6 @@ fuzz/corpus/verify/
 # Agent worktrees
 .claude/
 fuzz/corpus/plan_ranges/
-fuzz/corpus/manifest/
 
 # Viewer (Tauri) outputs; re-created by `npm ci` and the builds
 apps/viewer/node_modules/

@@ -364,7 +364,7 @@ fn remote_archive_over_http() {
     // Smaller than the first request, so that one request has the whole archive, and
     // nothing else is requested.
     assert_eq!(srv.take_log(), [(Some("bytes=0-65535".into()), None)]);
-    assert_eq!(a.file_count().unwrap(), 30);
+    assert_eq!(a.file_count(), 30);
     for (p, d) in &files {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
     }
@@ -492,13 +492,8 @@ struct KeepAlive {
 }
 
 impl KeepAlive {
-    /// Serves the files directly below `root`: a ranged GET with 206, a plain GET (or,
-    /// with `ignore_range`, every GET) with 200 and the whole file.
+    /// Serves the files directly below `root` to ranged GETs, with 206.
     fn start(root: PathBuf) -> KeepAlive {
-        Self::start_with(root, false)
-    }
-
-    fn start_with(root: PathBuf, ignore_range: bool) -> KeepAlive {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -508,7 +503,7 @@ impl KeepAlive {
             for stream in listener.incoming().flatten() {
                 count.fetch_add(1, Ordering::SeqCst);
                 let root = root.clone();
-                std::thread::spawn(move || serve_persistent(stream, &root, ignore_range));
+                std::thread::spawn(move || serve_persistent(stream, &root));
             }
         });
         KeepAlive { addr, connections }
@@ -524,7 +519,7 @@ impl KeepAlive {
 }
 
 /// Answers requests on one connection until the client closes it.
-fn serve_persistent(stream: TcpStream, root: &Path, ignore_range: bool) {
+fn serve_persistent(stream: TcpStream, root: &Path) {
     let mut r = BufReader::new(stream.try_clone().unwrap());
     let mut w = stream;
     let mut line = String::new();
@@ -556,13 +551,6 @@ fn serve_persistent(stream: TcpStream, root: &Path, ignore_range: bool) {
             let _ = w.write_all(b"HTTP/1.1 404 X\r\nContent-Length: 0\r\n\r\n");
             continue;
         };
-        if ignore_range || range.is_none() {
-            let head = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n", data.len());
-            if w.write_all(head.as_bytes()).is_err() || w.write_all(&data).is_err() {
-                return;
-            }
-            continue;
-        }
         let parsed = range.as_deref().and_then(|r| {
             let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
             Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
@@ -637,102 +625,4 @@ fn concurrent_reads_keep_their_connections() {
         w.join().unwrap();
     }
     assert!(srv.connections() <= THREADS, "{}", srv.connections());
-}
-
-#[test]
-fn a_collection_by_url_shares_connections() {
-    const ARCHIVES: usize = 6;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut rows = Vec::new();
-    for i in 0..ARCHIVES {
-        let path = tmp.path().join(format!("a{i}.corfs"));
-        let mut w = ArchiveWriter::create(&path, WriteOptions::default()).unwrap();
-        w.add(&format!("a{i}/f"), &mut format!("{i}").as_bytes())
-            .unwrap();
-        w.finish().unwrap();
-        let h = *Archive::open_mapped(&path).unwrap().header().unwrap();
-        rows.push(format!(
-            r#"{{"path": "a{i}", "archive": "a{i}.corfs", "size": {}, "root_crc32c": {}}}"#,
-            h.archive_length, h.root.crc32c
-        ));
-    }
-    let manifest = format!(
-        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [{}]}}"#,
-        rows.join(", ")
-    );
-    std::fs::write(tmp.path().join("m.corfs.json"), manifest).unwrap();
-    let srv = KeepAlive::start(tmp.path().to_owned());
-    let a = Archive::open_collection_url(&srv.url("m.corfs.json")).unwrap();
-    for i in 0..ARCHIVES {
-        let got = a.get(&format!("a{i}/f")).unwrap().map(|c| c.into_owned());
-        assert_eq!(got, Some(format!("{i}").into_bytes()));
-    }
-    assert_eq!(srv.connections(), 1);
-}
-
-// ---- Manifests by plain GET ---------------------------------------------------------------
-
-/// A manifest is read whole by a plain GET, so a server answering 200 serves it, while
-/// each archive still needs proper 206 responses.
-#[test]
-fn a_manifest_is_fetched_whole_but_archives_need_ranges() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("a.corfs");
-    let mut w = ArchiveWriter::create(&path, WriteOptions::default()).unwrap();
-    w.add("a/f", &mut &b"x"[..]).unwrap();
-    w.finish().unwrap();
-    let h = *Archive::open_mapped(&path).unwrap().header().unwrap();
-    let manifest = format!(
-        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [{{"path": "a", "archive": "a.corfs", "size": {}, "root_crc32c": {}}}]}}"#,
-        h.archive_length, h.root.crc32c
-    );
-    std::fs::write(tmp.path().join("m.corfs.json"), manifest).unwrap();
-
-    let srv = KeepAlive::start(tmp.path().to_owned());
-    let a = Archive::open_collection_url(&srv.url("m.corfs.json")).unwrap();
-    assert_eq!(a.get("a/f").unwrap().as_deref(), Some(&b"x"[..]));
-
-    // A server that ignores Range everywhere: the manifest opens, the archive does not.
-    let srv = KeepAlive::start_with(tmp.path().to_owned(), true);
-    let a = Archive::open_collection_url(&srv.url("m.corfs.json")).unwrap();
-    match a.get("a/f") {
-        Err(Error::Remote(why)) => assert!(why.contains("HTTP 200"), "{why}"),
-        other => panic!("expected Error::Remote, got {other:?}"),
-    }
-    assert!(Archive::open_collection_url(&srv.url("none.json")).is_err());
-}
-
-#[test]
-fn a_manifest_over_the_limit_is_refused() {
-    use corfs::collection::MAX_MANIFEST_LEN;
-    // Valid JSON up to its size, so only the size can be the reason.
-    let mut big = b"{\"format\": \"corfs-collection\"".to_vec();
-    big.resize(MAX_MANIFEST_LEN as usize, b' ');
-    big.push(b'}');
-    let srv = Server::start(big, None);
-    let err = Archive::open_collection_url(&srv.url()).err().unwrap();
-    assert!(
-        matches!(&err, Error::Collection(s) if s.contains("16 MiB")),
-        "{err:?}"
-    );
-    assert_eq!(srv.take_log(), [(None, None)], "one plain GET");
-    // `get_all` cuts the body at its limit, and retries as range reads do.
-    let srv = Server::start(data(100), None);
-    assert_eq!(srv.source().get_all(10).unwrap(), data(100)[..10]);
-    srv.set(|st| {
-        st.fault = Fault::Status {
-            status: 503,
-            times: 1,
-        }
-    });
-    assert_eq!(srv.source().get_all(1000).unwrap(), data(100));
-    srv.set(|st| {
-        st.fault = Fault::Status {
-            status: 404,
-            times: u32::MAX,
-        }
-    });
-    srv.take_log();
-    assert!(remote_err(srv.source().get_all(1000)).contains("404"));
-    assert_eq!(srv.take_log().len(), 1, "404 is not retried");
 }

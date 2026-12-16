@@ -86,13 +86,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "manifest"
-path = "fuzz_targets/manifest.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "zip"
 path = "fuzz_targets/zip.rs"
 test = false

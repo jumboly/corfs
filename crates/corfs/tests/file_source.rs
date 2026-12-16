@@ -54,7 +54,7 @@ fn assert_agrees(t: &Tree, case_insensitive: bool) {
     let a = open_unmapped(&p.path).unwrap();
     assert!(mapped.can_scan() && !a.can_scan());
     assert_eq!(a.header(), mapped.header());
-    assert_eq!(a.block_count().unwrap(), mapped.block_count().unwrap());
+    assert_eq!(a.block_count(), mapped.block_count());
     for (path, data) in t {
         let mut asked = vec![path.clone()];
         if case_insensitive {
@@ -353,7 +353,7 @@ fn read_counts() {
     assert_eq!(n(), 1, "open + get of an archive read whole");
 
     // A first read of the header and the front root only: then blocks and data are read.
-    let root_end = a.header().unwrap().root.end().unwrap();
+    let root_end = a.header().root.end().unwrap();
     let opts = RemoteOptions {
         open_prefix_bytes: root_end,
         ..RemoteOptions::default()

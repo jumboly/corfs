@@ -57,11 +57,7 @@ pub fn merge(
             with(!ci)
         )));
     }
-    let expected: u64 = source
-        .inputs
-        .iter()
-        .filter_map(|i| i.archive.file_count())
-        .sum();
+    let expected: u64 = source.inputs.iter().map(|i| i.archive.file_count()).sum();
     let opts = WriteOptions {
         case_insensitive: ci,
         ..opts
