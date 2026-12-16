@@ -357,13 +357,6 @@ class HttpSource:
         with self._lock:
             return self._size
 
-    def get_all(self, limit: int) -> bytes:
-        """The whole object with a plain GET, refusing more than ``limit`` bytes (for manifests)."""
-        status, reason, _, body = self._request(self._headers, limit + 1)
-        if not 200 <= status < 300:
-            raise RemoteError(f"{self.url}: HTTP {status} {reason}", status)
-        return body
-
     def close(self) -> None:
         """Closes the idle connections; a request after this opens and closes its own."""
         with self._lock:

@@ -22,7 +22,6 @@ from ._source import RangeSource
 
 DEFAULT_CACHE_BYTES = 64 * 2**20
 DEFAULT_PREFIX_BYTES = 64 * 1024
-COLLECTION_PREFIX_BYTES = 16 * 1024
 # The spec sets no limit on the root table, but lets readers set one (section 4.5);
 # a reader that is not mapped holds the root in memory while open, and the limit stops
 # a damaged header from asking for an absurd allocation. The same default as the Rust
@@ -32,23 +31,16 @@ DEFAULT_MAX_ROOT_BYTES = 256 * 2**20
 
 
 class BlockCache:
-    """Index blocks of one or more archives, bounded by their total size, least
+    """Index blocks of an archive by number, bounded by their total size, least
     recently used evicted first. Thread-safe."""
 
     def __init__(self, max_bytes: int = DEFAULT_CACHE_BYTES) -> None:
         self.max_bytes = max_bytes
-        self._items: OrderedDict[tuple[int, int], tuple[F.Table, int]] = OrderedDict()
+        self._items: OrderedDict[int, tuple[F.Table, int]] = OrderedDict()
         self._bytes = 0
         self._lock = threading.Lock()
-        self._next_id = 0
 
-    def new_id(self) -> int:
-        """A key prefix for one archive; reopening a collection's archive reuses its id."""
-        with self._lock:
-            self._next_id += 1
-            return self._next_id
-
-    def get(self, key: tuple[int, int]) -> F.Table | None:
+    def get(self, key: int) -> F.Table | None:
         with self._lock:
             item = self._items.get(key)
             if item is None:
@@ -56,7 +48,7 @@ class BlockCache:
             self._items.move_to_end(key)
             return item[0]
 
-    def put(self, key: tuple[int, int], table: F.Table, size: int) -> None:
+    def put(self, key: int, table: F.Table, size: int) -> None:
         with self._lock:
             if key in self._items or size > self.max_bytes:
                 return
@@ -68,8 +60,8 @@ class BlockCache:
 
 
 class Core:
-    """An opened archive. Shared by the :class:`Archive` that opened it, the files
-    opened from it and (in a collection) the slot that holds it; the underlying file,
+    """An opened archive. Shared by the :class:`Archive` that opened it and the files
+    opened from it; the underlying file,
     mapping or source is closed when the last of them lets go (reference counted, so
     that closing an archive never pulls the bytes from under another thread or an
     open file)."""
@@ -82,7 +74,6 @@ class Core:
         mm: mmap.mmap | None,
         source: RangeSource | None,
         cache: BlockCache | None,
-        cache_id: int,
         verify_files: bool,
         whole: bytes | None = None,
     ) -> None:
@@ -91,7 +82,6 @@ class Core:
         self.mm = mm
         self.source = source
         self.cache = cache
-        self.cache_id = cache_id
         self.verify_files = verify_files
         # The whole archive when the open's first read returned all of it (at most
         # ``prefix_bytes``): later reads come from here instead of the source, with the
@@ -162,13 +152,12 @@ class Core:
         if self.mm is not None:
             return F.Table(self.mm, ext.offset, ext.length)
         assert self.cache is not None and self.source is not None
-        key = (self.cache_id, j)
-        table = self.cache.get(key)
+        table = self.cache.get(j)
         if table is None:
             data = self._fetch(ext.offset, ext.length)
             F.check_crc(data, ext.crc32c, "index block")
             table = F.Table(data, 0, ext.length)
-            self.cache.put(key, table, ext.length)
+            self.cache.put(j, table, ext.length)
         return table
 
     def find_exact(self, q: bytes) -> tuple[F.Table, int] | None:
@@ -221,7 +210,7 @@ class Core:
             blk, i = self.block(bj), 0
 
 
-def open_mapped(path: str | os.PathLike[str], *, verify_files: bool, cache_id: int = 0) -> Core:
+def open_mapped(path: str | os.PathLike[str], *, verify_files: bool) -> Core:
     p = os.fspath(path)
     try:
         with open(p, "rb") as f:
@@ -245,9 +234,7 @@ def open_mapped(path: str | os.PathLike[str], *, verify_files: bool, cache_id: i
     except BaseException:
         mm.close()
         raise
-    return Core(
-        header, root, mm=mm, source=None, cache=None, cache_id=cache_id, verify_files=verify_files
-    )
+    return Core(header, root, mm=mm, source=None, cache=None, verify_files=verify_files)
 
 
 def open_source(
@@ -256,7 +243,6 @@ def open_source(
     prefix_bytes: int,
     max_root_bytes: int,
     cache: BlockCache,
-    cache_id: int,
     verify_files: bool,
 ) -> Core:
     """Open with one read of the first ``prefix_bytes`` (header, and the root too when
@@ -297,7 +283,6 @@ def open_source(
         mm=None,
         source=source,
         cache=cache,
-        cache_id=cache_id,
         verify_files=verify_files,
         whole=whole,
     )

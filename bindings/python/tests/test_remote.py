@@ -295,12 +295,10 @@ def test_max_root_bytes_default() -> None:
     # crates/corfs/src/remote.rs (256 << 20), which `corfs pack` warns about.
     assert _core.DEFAULT_MAX_ROOT_BYTES == 256 * 2**20
     A = corfs.Archive
-    for f in (A.open_unmapped, A.open_url, A.open_remote, A.open_collection_unmapped,
-              A.open_collection_url, A.open_collection_remote):  # fmt: skip
+    for f in (A.open_unmapped, A.open_url, A.open_remote):
         assert inspect.signature(f).parameters["max_root_bytes"].default == 256 * 2**20
     # A mapping holds no copy of the root, so it has no limit to set.
-    for m in (A.open_mapped, A.open_collection_mapped):
-        assert "max_root_bytes" not in inspect.signature(m).parameters
+    assert "max_root_bytes" not in inspect.signature(A.open_mapped).parameters
 
 
 @pytest.mark.parametrize("mode", ["unmapped", "http", "remote"])
