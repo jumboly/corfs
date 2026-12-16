@@ -79,7 +79,7 @@ pub fn info(manifest: &Path, out: &mut impl Write) -> Result<()> {
         m.rows.len()
     )?;
     let case = if m.case_insensitive {
-        "insensitive (ASCII A-Z; names keep their spelling)"
+        "insensitive (ASCII A-Z; paths stored in lower case)"
     } else {
         "sensitive"
     };
@@ -433,13 +433,21 @@ pub fn create(out: &Path, args: &[String], rows_from: Option<&Path>) -> Result<C
             root_crc32c: crc,
         });
     }
+    let case_insensitive = first.is_some_and(|(_, ci)| ci);
+    if case_insensitive {
+        // A case-insensitive manifest holds its row paths in lower case, as its
+        // archives hold theirs (spec/collection.md §6); any spelling may be given.
+        for r in &mut rows {
+            r.path.make_ascii_lowercase();
+        }
+    }
     let m = Manifest {
-        case_insensitive: first.is_some_and(|(_, ci)| ci),
+        case_insensitive,
         rows,
     };
     let text = m.to_json();
-    // The rules between rows (duplicates, spellings) are the parser's; nothing is
-    // written unless it accepts the text.
+    // The rules between rows (duplicates, also of paths equal ignoring case) are the
+    // parser's; nothing is written unless it accepts the text.
     Manifest::parse(text.as_bytes())
         .map_err(|e| invalid(format!("the rows do not make a valid manifest: {e}")))?;
     let mut f = fs::OpenOptions::new()

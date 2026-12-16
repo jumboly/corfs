@@ -135,7 +135,7 @@ GDAL は `GDAL_DRIVER_PATH` の各ディレクトリ（区切りは Unix が `:`
 - `/vsicorfs/a.corfs` と `/vsicorfs/a.corfs/` はアーカイブのルートディレクトリ。
 - 逆向きの入れ子も GDAL の側でそのまま使える: アーカイブ内の ZIP を `/vsizip//vsicorfs/a.corfs/x.zip/inner.shp` で開ける
   （HTTP 上のアーカイブでも確認した）。
-- `pack --ignore-case` で作ったアーカイブは、どの表記でも開ける（一覧は格納時の表記）。
+- `pack --ignore-case` で作ったアーカイブは、どの表記でも開ける（一覧の名前は小文字。元の表記は保存されない）。
 - `\` は区切りとして扱わない（アーカイブ内の名前に `\` を含められるため）。
 - **Windows のパス**: `/` で区切って書く。`/vsicorfs/C:/data/a.corfs/dir/x.shp`、`{}` を使うなら `/vsicorfs/{C:/data/archive}/dir/x.shp`。
   `.corfs` で終わる要素までがアーカイブなので、アーカイブ部分だけなら `\` でも通る（`/vsicorfs/C:\data\a.corfs/dir/x.shp`、`/vsicorfs/{C:\data\archive}/dir/x.shp`）が、

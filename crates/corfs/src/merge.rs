@@ -13,8 +13,8 @@ use std::path::Path;
 /// one input is an error naming both, even with equal contents, as is a path that is a
 /// file in one input and a directory in another: an input is never silently preferred.
 /// All inputs must have the same case mode (`--ignore-case` or not), which the output
-/// gets too (`opts.case_insensitive` is ignored); in a case-insensitive merge, two
-/// spellings of one path are an error as in [`pack_dir`](crate::pack_dir).
+/// gets too (`opts.case_insensitive` is ignored); case-insensitive inputs hold their
+/// paths in lower case, so paths that differ only in case meet as the same path.
 ///
 /// The output is built by the walk of [`pack_source`](crate::pack_source), so it is the
 /// archive [`pack_dir`](crate::pack_dir) would make from a directory holding the union,

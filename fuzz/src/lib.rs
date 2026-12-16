@@ -181,7 +181,8 @@ fn extent_range(a: &[u8], at: usize) -> Option<Range<usize>> {
 /// root → root CRC and length in the header → header CRC) so that mutations reach
 /// the table parsers instead of dying at a checksum comparison. Best effort:
 /// overlapping extents can still leave a mismatch, which is fine. `toggle_ci` flips
-/// the case-insensitive header flag (spec §6.4) so both lookup modes are reached.
+/// the case-insensitive header flag (spec §6.4) so that folded lookups and the check
+/// for upper case in a flagged archive are reached.
 pub fn fix_crcs(a: &mut [u8], toggle_ci: bool) {
     if a.len() < HEADER_LEN {
         return;

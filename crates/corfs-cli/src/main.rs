@@ -39,7 +39,9 @@ enum Cmd {
         /// Target size of an index block in bytes
         #[arg(long, default_value_t = WriteOptions::default().block_size)]
         block_size: usize,
-        /// Look paths up ignoring ASCII case (A-Z only); names keep their spelling
+        /// Look paths up ignoring ASCII case (A-Z only): every path is stored in lower
+        /// case, so the original spelling is not kept, and two names equal ignoring
+        /// case are an error
         #[arg(long)]
         ignore_case: bool,
         /// Show progress on stderr
@@ -121,9 +123,8 @@ enum Cmd {
     },
     /// Compare two local archives (not URLs) by their indexes
     ///
-    /// One line per change: `+ path` added, `- path` removed, `M path` modified,
-    /// `R old -> new` respelled (--ignore-case archives only); directories end with
-    /// '/'. A summary goes to stderr. Both archives must be packed with --ignore-case,
+    /// One line per change: `+ path` added, `- path` removed, `M path` modified;
+    /// directories end with '/'. A summary goes to stderr. Both archives must be packed with --ignore-case,
     /// or both without. Exit status 0: no differences, 1: differences, 2: trouble.
     Diff {
         old: PathBuf,
@@ -148,8 +149,9 @@ enum CollectionCmd {
     /// convention) with one row per PATH=ARCHIVE: everything at or below PATH (empty
     /// for the root) is read from ARCHIVE, a local archive in MANIFEST's directory or
     /// below it. Sizes and root CRCs are read from the archives, which must all be
-    /// packed with --ignore-case or all without. Rows are written in path order, so
-    /// the same rows give the same bytes. The new manifest is then checked as `check`
+    /// packed with --ignore-case or all without (with it, the paths are written in
+    /// lower case). Rows are written in path order, so the same rows give the same
+    /// bytes. The new manifest is then checked as `check`
     /// does.
     Create {
         manifest: PathBuf,
@@ -446,14 +448,14 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 &mut out,
             )?;
             out.flush()?;
-            let summary = if n == [0; 4] {
+            let summary = if n == [0; 3] {
                 "identical".to_owned()
             } else {
-                let [a, r, m, s] = n;
-                format!("{a} added, {r} removed, {m} modified, {s} respelled")
+                let [a, r, m] = n;
+                format!("{a} added, {r} removed, {m} modified")
             };
             eprintln!("{summary}");
-            return Ok(ExitCode::from(u8::from(n != [0; 4])));
+            return Ok(ExitCode::from(u8::from(n != [0; 3])));
         }
         Cmd::Collection {
             cmd:
@@ -537,10 +539,10 @@ fn with_progress<T>(
     r
 }
 
-/// Prints each change of `corfs diff`; returns the counts of added, removed, modified
-/// and respelled entries.
-fn diff(old: &Archive, new: &Archive, exact: bool, out: &mut impl Write) -> Result<[u64; 4]> {
-    let mut n = [0u64; 4];
+/// Prints each change of `corfs diff`; returns the counts of added, removed and
+/// modified entries.
+fn diff(old: &Archive, new: &Archive, exact: bool, out: &mut impl Write) -> Result<[u64; 3]> {
+    let mut n = [0u64; 3];
     let slash = |s| if s == Stat::Dir { "/" } else { "" };
     let flow = corfs::diff::diff(old, new, exact, |c| {
         let r = match c {
@@ -555,11 +557,6 @@ fn diff(old: &Archive, new: &Archive, exact: bool, out: &mut impl Write) -> Resu
             Change::Modified { path, .. } => {
                 n[2] += 1;
                 writeln!(out, "M {path}")
-            }
-            Change::Respelled { old, new, stat } => {
-                n[3] += 1;
-                let s = slash(stat);
-                writeln!(out, "R {old}{s} -> {new}{s}")
             }
         };
         match r {
@@ -703,10 +700,9 @@ fn single(path: &Path, cmd: &str, hint: &str) -> Result<()> {
 }
 
 /// Every file path in key order, as `list` prints a local archive: a directory's files,
-/// then its subtrees ordered by `name/`, folded in a case-insensitive archive (spec
-/// §6.2, §6.4), without an all-blocks iterator in the remote API.
+/// then its subtrees ordered by `name/` (spec §6.2), without an all-blocks iterator in
+/// the remote API. `dir` is as stored (names from `read_dir` are).
 fn list_remote(a: &Archive, dir: &str, out: &mut impl Write) -> Result<()> {
-    let ci = a.is_case_insensitive();
     let join = |name: &str| {
         if dir.is_empty() {
             name.to_owned()
@@ -721,13 +717,12 @@ fn list_remote(a: &Archive, dir: &str, out: &mut impl Write) -> Result<()> {
             Stat::Dir => subdirs.push(e.name),
         }
     }
-    // Every key of a subtree starts with `dir/` + `name/` (the name folded when the
-    // archive ignores case), so sorting by that order puts the subtrees in key order,
-    // as a local scan reads them; the library's `listing_prefix` gives it (with a
-    // kind byte after the `/`, the same for all, which does not change the order).
-    subdirs.sort_by_cached_key(|n| {
-        corfs_core::listing_prefix(corfs_core::Kind::File, n.as_bytes(), ci)
-    });
+    // Every key of a subtree starts with `dir/` + `name/`, so sorting by that order
+    // puts the subtrees in key order, as a local scan reads them; the library's
+    // `listing_prefix` gives it (with a kind byte after the `/`, the same for all,
+    // which does not change the order).
+    subdirs
+        .sort_by_cached_key(|n| corfs_core::listing_prefix(corfs_core::Kind::File, n.as_bytes()));
     for d in subdirs {
         list_remote(a, &join(&d), out)?;
     }

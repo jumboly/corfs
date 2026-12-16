@@ -57,7 +57,7 @@ fn read_tree_and_dirs(root: &Path) -> (Model, BTreeSet<String>) {
 /// The model's files in the writer's order (by entry key, spec §6.2).
 fn in_key_order(model: &Model) -> Vec<(&String, &Vec<u8>)> {
     let mut v: Vec<_> = model.iter().collect();
-    v.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
+    v.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes()));
     v
 }
 

@@ -191,7 +191,8 @@ corfs_status corfs_collection_open_url(const char *url, size_t url_len, corfs_ar
 void corfs_archive_close(corfs_archive *archive);
 
 /* Basic facts from the header. Each output may be NULL if not wanted.
- * case_insensitive: 1 if paths are looked up ignoring ASCII case, else 0.
+ * case_insensitive: 1 if paths are stored in ASCII lower case and looked up ignoring
+ * ASCII case, else 0.
  * For a collection, file_count and archive_size are CORFS_UNKNOWN (counting would
  * open every archive) and case_insensitive is the manifest's. */
 corfs_status corfs_archive_info(const corfs_archive *archive, uint64_t *file_count,
@@ -231,9 +232,8 @@ corfs_status corfs_file_data(const corfs_file *file, const uint8_t **data, size_
 /* ---- Directory listings ------------------------------------------------------ */
 
 /* Starts listing the immediate children of directory `dir` ("" = root): its files,
- * then its subdirectories, each group in the archive's key order (by name bytes; in
- * a case-insensitive archive by name with ASCII letters lowered). Memory stays
- * bounded for directories of any size.
+ * then its subdirectories, each group in the archive's key order (by name bytes).
+ * Memory stays bounded for directories of any size.
  * `kinds`: CORFS_LIST_FILES, CORFS_LIST_DIRS or CORFS_LIST_ALL. Asking for one kind
  * reads only that part of the index.
  * Resuming: with after_kind = CORFS_KIND_FILE or CORFS_KIND_DIR, the listing starts
@@ -249,7 +249,8 @@ corfs_status corfs_dir_open(const corfs_archive *archive, const char *dir, size_
                             int32_t after_kind, corfs_dir **out);
 
 /* The next entry: *kind = CORFS_KIND_FILE or CORFS_KIND_DIR, *name / *name_len its
- * name (as spelled in the archive; (*name)[*name_len] is NUL), *size the file length
+ * name (as stored: in ASCII lower case in a case-insensitive archive;
+ * (*name)[*name_len] is NUL), *size the file length
  * (0 for a directory). At the end: CORFS_OK with *kind = CORFS_KIND_NONE, *name =
  * NULL, *name_len = 0. The name stays valid until the next corfs_dir_next or
  * corfs_dir_close on this iterator. `kind` is required; the other outputs may be NULL. */

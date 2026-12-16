@@ -433,11 +433,11 @@ fn ignore_case_pack_and_info() {
     ok(corfs(&[&"pack", &src, &ar, &"--ignore-case"]));
     assert!(ok(corfs(&[&"info", &ar])).contains("case:          insensitive"));
     assert_eq!(ok(corfs(&[&"cat", &ar, &"MAP/osaka/roads.shp"])), "shp");
-    // Names keep their spelling.
-    assert_eq!(ok(corfs(&[&"list", &ar, &"MAP"])), "Osaka/\n");
-    assert_eq!(ok(corfs(&[&"list", &ar])), "Map/Osaka/ROADS.SHP\n");
+    // Paths are stored in lower case: the original spelling is not kept.
+    assert_eq!(ok(corfs(&[&"list", &ar, &"MAP"])), "osaka/\n");
+    assert_eq!(ok(corfs(&[&"list", &ar])), "map/osaka/roads.shp\n");
     let url = serve(fs::read(&ar).unwrap());
-    assert_eq!(ok(corfs(&[&"list", &url])), "Map/Osaka/ROADS.SHP\n");
+    assert_eq!(ok(corfs(&[&"list", &url])), "map/osaka/roads.shp\n");
     assert_eq!(ok(corfs(&[&"cat", &url, &"map/OSAKA/roads.shp"])), "shp");
     let out = tmp.path().join("out");
     ok(corfs(&[&"extract", &ar, &out]));
@@ -445,7 +445,7 @@ fn ignore_case_pack_and_info() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(names, ["Map"]);
+    assert_eq!(names, ["map"]);
     let plain = tmp.path().join("p.corfs");
     ok(corfs(&[&"pack", &src, &plain]));
     assert!(ok(corfs(&[&"info", &plain])).contains("case:          sensitive"));
@@ -453,6 +453,61 @@ fn ignore_case_pack_and_info() {
         corfs(&[&"cat", &plain, &"map/osaka/roads.shp"]),
         "cat folded",
     );
+}
+
+/// `--ignore-case` writes what a case-sensitive pack of the same folder with its names
+/// in lower case writes, but for the header's flags and its CRC: the paths are
+/// folded, and nothing else differs (spec/format.md 6.4).
+#[test]
+fn ignore_case_is_the_lower_case_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = [
+        ("Map/Osaka/ROADS.SHP", "shp"),
+        ("Map/Osaka/roads.dbf", "dbf"),
+        ("Map/Kyoto/Roads.shp", "shp"),
+        ("README.md", "readme"),
+        ("a-B/C.txt", "c"),
+        ("Ａ全角/É.txt", "non-ASCII letters stay as they are"),
+        ("aB0/x", ""),
+    ];
+    let (mixed, lower) = (tmp.path().join("mixed"), tmp.path().join("lower"));
+    for (root, fold) in [(&mixed, false), (&lower, true)] {
+        for (p, d) in files {
+            let p = if fold {
+                p.to_ascii_lowercase()
+            } else {
+                p.into()
+            };
+            let p = root.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, d).unwrap();
+        }
+        fs::create_dir_all(root.join(if fold { "empty/dir" } else { "Empty/DIR" })).unwrap();
+    }
+    let (ci, cs) = (tmp.path().join("ci.corfs"), tmp.path().join("cs.corfs"));
+    let small = ["--block-size", "64"];
+    ok(corfs(&[
+        &"pack",
+        &mixed,
+        &ci,
+        &"--ignore-case",
+        &small[0],
+        &small[1],
+    ]));
+    ok(corfs(&[&"pack", &lower, &cs, &small[0], &small[1]]));
+    let (ci, cs) = (fs::read(&ci).unwrap(), fs::read(&cs).unwrap());
+    assert_eq!(ci.len(), cs.len());
+    // Header bytes 12..16 are the flags (bit 0: case-insensitive), 60..64 its CRC.
+    let differ: Vec<usize> = (0..ci.len()).filter(|&i| ci[i] != cs[i]).collect();
+    assert!(!differ.is_empty());
+    assert!(
+        differ
+            .iter()
+            .all(|i| (12..16).contains(i) || (60..64).contains(i)),
+        "{differ:?}"
+    );
+    assert_eq!(ci[12] & 1, 1);
+    assert_eq!(cs[12] & 1, 0);
 }
 
 /// Packs `files` (path, contents) and `dirs` into a new archive at `ar`, with `extra`
@@ -497,7 +552,7 @@ fn diff_output_summary_and_exit_status() {
     );
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
-        "4 added, 3 removed, 1 modified, 0 respelled\n"
+        "4 added, 3 removed, 1 modified\n"
     );
 
     // The same contents in another layout: identical.
@@ -511,22 +566,25 @@ fn diff_output_summary_and_exit_status() {
 }
 
 #[test]
-fn diff_ignore_case_respelled_and_mixed_modes() {
+fn diff_ignore_case_spellings_and_mixed_modes() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
     let ic = ["--ignore-case"];
     pack_tree(tmp.path(), &a, &[("Map/ROADS.SHP", "s")], &[], &ic);
     pack_tree(tmp.path(), &b, &[("Map/roads.shp", "s")], &[], &ic);
+    // Both store `map/roads.shp`: another spelling of the input is no change.
     let out = corfs(&[&"diff", &a, &b]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "identical\n");
+    let c = tmp.path().join("c.corfs");
+    pack_tree(tmp.path(), &c, &[("MAP/Roads.SHP", "t")], &[], &ic);
+    let out = corfs(&[&"diff", &a, &c]);
     assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "M map/roads.shp\n");
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        "R Map/ROADS.SHP -> Map/roads.shp\n"
-    );
-    assert!(
-        String::from_utf8(out.stderr)
-            .unwrap()
-            .contains("1 respelled")
+        String::from_utf8(out.stderr).unwrap(),
+        "0 added, 0 removed, 1 modified\n"
     );
 
     let plain = tmp.path().join("plain.corfs");
@@ -1056,6 +1114,42 @@ fn collection_create_errors() {
         err.contains("warning: row \"map/kinki/osak\"") && err.contains("nothing"),
         "{err}"
     );
+}
+
+/// Ignoring case, `collection create` writes the row paths in lower case (a
+/// case-insensitive manifest allows no upper case in them), and the archive
+/// references as given.
+#[test]
+fn collection_create_ignoring_case_writes_lower_case_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let (base, region) = (t.join("Base.corfs"), t.join("Region.corfs"));
+    let ic = ["--ignore-case"];
+    pack_tree(t, &base, &[("README", "r"), ("Map/x", "old")], &[], &ic);
+    pack_tree(t, &region, &[("Map/Osaka/Roads.shp", "new")], &[], &ic);
+    let m = t.join("m.corfs.json");
+    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
+    ok(corfs(&[
+        &"collection",
+        &"create",
+        &m,
+        &row("", &base),
+        &row("MAP/Osaka", &region),
+    ]));
+    let parsed = corfs::collection::Manifest::parse(&fs::read(&m).unwrap()).unwrap();
+    assert!(parsed.case_insensitive);
+    let rows: Vec<(&str, &str)> = parsed
+        .rows
+        .iter()
+        .map(|r| (r.path.as_str(), r.archive.as_str()))
+        .collect();
+    assert_eq!(rows, [("", "Base.corfs"), ("map/osaka", "Region.corfs")]);
+    let a = corfs::Archive::open_collection_mapped(&m).unwrap();
+    assert_eq!(
+        a.get("Map/OSAKA/roads.SHP").unwrap().as_deref(),
+        Some(&b"new"[..])
+    );
+    assert!(ok(corfs(&[&"info", &m])).contains("lower case"));
 }
 
 #[test]

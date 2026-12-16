@@ -4,6 +4,7 @@ use corfs_core::{
     Extent, HEADER_LEN, Header, Kind, MAX_BLOCK_LEN, MAX_KEY_LEN, TableBuilder, crc32c,
     crc32c_append, entry_key_into, fold_ascii, listing_prefix, validate_path,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -27,8 +28,9 @@ pub struct WriteOptions {
     pub dedup: Dedup,
     /// Target encoded size of an index block in bytes.
     pub block_size: usize,
-    /// Make paths look up ignoring ASCII case while keeping their spelling (spec §6.4;
-    /// `A`-`Z` only, nothing Unicode). Two paths equal ignoring case cannot coexist.
+    /// Store every path folded to ASCII lower case, so that it is looked up ignoring
+    /// ASCII case (spec §6.4; `A`-`Z` only, nothing Unicode). The original spelling is
+    /// not kept, and two inputs equal ignoring case are refused.
     pub case_insensitive: bool,
     /// Bytes reserved right after the header for the root table (spec §2). If the root
     /// fits when the archive is finished it is written there, so a remote reader gets
@@ -113,18 +115,18 @@ impl Drop for Temp {
 /// name), for [`add_dir`](Self::add_dir) it is the path + `/`. In other words, add a
 /// directory's files first (by name), then its subdirectories one whole subtree at a
 /// time (ordered by name + `/`, so `a.b` comes before `a`). A depth-first walk that does
-/// this is what [`pack_dir`](crate::pack_dir) does. With [`WriteOptions::case_insensitive`] the keys
-/// are those of spec §6.4: files go by `fold(name) + 0xFE [+ name]`, so a name comes
-/// after longer names it begins (`ab` before `a`), and directories by `fold(path) + "/"`.
+/// this is what [`pack_dir`](crate::pack_dir) does. With [`WriteOptions::case_insensitive`] every
+/// path is folded to ASCII lower case first (spec §6.4), here and nowhere else, and the
+/// order keys are those of the folded paths.
 ///
 /// Directory entries are derived: every ancestor of an added path gets one, emitted
 /// when the walk leaves its parent (they sort after the parent's subtrees), so
 /// `add_dir` is only needed for empty directories. Memory beyond the dedup table is
 /// the direct names of the directories on the current path, i.e. one listing per level.
 ///
-/// In that mode two paths equal ignoring case are rejected (file/file, dir/dir,
-/// file/dir), and so is a second spelling of an open directory (`Map/a` then `map/b`);
-/// the errors name both spellings. So is a path whose key would exceed 4096 bytes.
+/// In that mode two inputs equal ignoring case are rejected (file/file, dir/dir,
+/// file/dir), including two spellings of one directory (`Map/a` then `map/b`), since
+/// storing them would lose a file or merge two directories; the errors name both.
 ///
 /// Nothing appears at `dst` until [`finish`](Self::finish) succeeds; dropping the
 /// writer (or any error) removes the temporary files.
@@ -232,26 +234,19 @@ impl ArchiveWriter {
     /// A rejected path leaves the writer usable; an I/O error does not.
     pub fn add(&mut self, path: &str, data: &mut dyn Read) -> Result<()> {
         self.check_usable()?;
-        self.check_path(path)?;
-        let ci = self.opts.case_insensitive;
+        validate_path(path.as_bytes())?;
+        let searched = self.searched(path);
         // The buffer of the key before last (see `done`): adding a file allocates nothing.
         let mut key = std::mem::take(&mut self.spare_key);
-        entry_key_into(Kind::File, path.as_bytes(), ci, &mut key);
+        entry_key_into(Kind::File, searched.as_bytes(), &mut key);
         let (parent, name) = split_parent(path.as_bytes());
-        // Key = parent as searched + '/' + kind byte + key name (no '/' at the root);
-        // the id (key up to 0xFE) is the same for every spelling of the path.
-        let name_at = if parent.is_empty() {
-            1
-        } else {
-            parent.len() + 2
-        };
-        let id_len = name_at + name.len() + usize::from(ci);
-        self.check_order(path, &key, &key[..id_len])?;
+        self.check_order(path, &key)?;
         self.enter(path, &key[..parent.len()], parent)?;
         self.poisoned = true;
         self.emit_closed()?;
         let extent = self.write_data(&key[..parent.len()], data)?;
-        self.tree.add_file(&key[name_at..]);
+        // As given, so that a clash with a directory names the file as the input did.
+        self.tree.add_file(name);
         self.push(&key, extent)?;
         self.stats.files += 1;
         self.done(key, path);
@@ -263,13 +258,10 @@ impl ArchiveWriter {
     /// (folded in a case-insensitive archive) puts the call before its contents.
     pub fn add_dir(&mut self, path: &str) -> Result<()> {
         self.check_usable()?;
-        self.check_path(path)?;
-        let mut key = path.as_bytes().to_vec();
-        if self.opts.case_insensitive {
-            fold_ascii(&mut key);
-        }
+        validate_path(path.as_bytes())?;
+        let mut key = self.searched(path).into_owned().into_bytes();
         key.push(b'/');
-        self.check_order(path, &key, &key)?;
+        self.check_order(path, &key)?;
         self.enter(path, &key[..path.len()], path.as_bytes())?;
         self.poisoned = true;
         self.emit_closed()?;
@@ -286,38 +278,35 @@ impl ArchiveWriter {
         Ok(())
     }
 
-    /// Checks that `path` and the keys of it and its ancestors are valid.
-    fn check_path(&self, path: &str) -> Result<()> {
-        validate_path(path.as_bytes())?;
-        if self.opts.case_insensitive {
-            // The spelling makes a key longer than its path (spec §6.4); check the keys
-            // of the path and of each ancestor, which the writer will store too.
-            let mut start = 0;
-            for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
-                let len = start + 1 + ci_key_name_len(&path.as_bytes()[start..end]);
-                if len > MAX_KEY_LEN {
-                    return Err(Error::InvalidInput(format!(
-                        "{}: too long for a case-insensitive archive (its key would be {len} \
-                         bytes, over {MAX_KEY_LEN}, because a mixed-case name is stored twice)",
-                        &path[..end]
-                    )));
-                }
-                start = end + 1;
-            }
+    /// `path` as stored: folded in a case-insensitive archive (spec §6.4). The one
+    /// place where the writer folds, so that every way of adding (`pack_dir`, the
+    /// container sources, `merge`) follows the same rule.
+    fn searched<'p>(&self, path: &'p str) -> Cow<'p, str> {
+        if self.opts.case_insensitive && path.bytes().any(|b| b.is_ascii_uppercase()) {
+            let mut p = path.as_bytes().to_vec();
+            fold_ascii(&mut p);
+            // Folding changes ASCII bytes only, so the result is still UTF-8.
+            Cow::Owned(String::from_utf8(p).unwrap_or_default())
+        } else {
+            Cow::Borrowed(path)
         }
-        Ok(())
     }
 
-    /// `key` must follow the last call's order key; `id` is the part that names the
-    /// path regardless of spelling, so equal ids are the same path twice.
-    fn check_order(&self, path: &str, key: &[u8], id: &[u8]) -> Result<()> {
+    /// `key` must follow the last call's order key; one that it begins is the same
+    /// path again (keys of folded paths: in a case-insensitive archive, ignoring case).
+    fn check_order(&self, path: &str, key: &[u8]) -> Result<()> {
         let prev = &self.last_path;
-        if !self.last.is_empty() && self.last.starts_with(id) {
-            return Err(Error::InvalidInput(if self.opts.case_insensitive {
-                format!("{path}: the same path as {prev} ignoring case")
-            } else {
-                format!("{path}: added twice")
-            }));
+        if !self.last.is_empty() && self.last.starts_with(key) {
+            return Err(Error::InvalidInput(
+                if self.opts.case_insensitive && prev != path {
+                    format!(
+                        "{path}: the same path as {prev} ignoring case; a case-insensitive \
+                     archive stores paths in lower case and cannot hold both"
+                    )
+                } else {
+                    format!("{path}: added twice")
+                },
+            ));
         }
         if self.last.is_empty() || key > self.last.as_slice() {
             return Ok(());
@@ -325,7 +314,7 @@ impl ArchiveWriter {
         Err(Error::InvalidInput(format!(
             "{path}: out of order (after {prev}); add a directory's files first, in key \
              order, then its subdirectories one whole subtree at a time, by name + '/' \
-             (bytewise; add_dir(P) sorts as P + '/'; see ArchiveWriter)"
+             (bytewise, as stored; add_dir(P) sorts as P + '/'; see ArchiveWriter)"
         )))
     }
 
@@ -342,8 +331,8 @@ impl ArchiveWriter {
         );
         Err(Error::InvalidInput(if c.spelling {
             format!(
-                "{path}: directory {new} was spelled {old} before; a case-insensitive \
-                 archive keeps one spelling per directory"
+                "{path}: directories {new} and {old} are the same path ignoring case; a \
+                 case-insensitive archive stores paths in lower case and cannot hold both"
             )
         } else if self.opts.case_insensitive {
             format!(
@@ -359,7 +348,7 @@ impl ArchiveWriter {
     fn emit_closed(&mut self) -> Result<()> {
         let mut closed = std::mem::take(&mut self.closed);
         for c in closed.drain(..) {
-            let prefix = listing_prefix(Kind::Dir, &c.path, false);
+            let prefix = listing_prefix(Kind::Dir, &c.path);
             for name in &c.subdirs {
                 self.push(&[&prefix[..], name].concat(), Extent::default())?;
                 self.stats.dirs += 1;
@@ -562,15 +551,6 @@ fn exists(dst: &Path) -> Error {
         io::ErrorKind::AlreadyExists,
         format!("{}: already exists", dst.display()),
     ))
-}
-
-/// Length of `corfs_core::key_name` for a name (as spelled) in a case-insensitive archive.
-fn ci_key_name_len(name: &[u8]) -> usize {
-    if name.iter().any(u8::is_ascii_uppercase) {
-        2 * name.len() + 1
-    } else {
-        name.len() + 1
-    }
 }
 
 /// Compares two equal-length ranges of `f` (leaves the file position anywhere).

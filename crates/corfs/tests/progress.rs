@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Rng, Tree, random_tree, read_tree, write_tree};
+use common::{Rng, Tree, random_tree, read_tree, stored, write_tree};
 use corfs::{
     Archive, Progress, WriteOptions, extract_dir_with_progress, pack_dir, pack_dir_with_progress,
 };
@@ -146,7 +146,7 @@ fn reports_count_everything_and_show_large_files() {
         assert_eq!(n, a.file_count().unwrap());
         check_events(&ev, Some(n), n, data_bytes(&t));
         check_mid_file(&ev, true);
-        assert_eq!(read_tree(&out), t);
+        assert_eq!(read_tree(&out), stored(&t, ci));
 
         // A subtree: no total, counts of the subtree only.
         let sub = tmp.path().join("sub");

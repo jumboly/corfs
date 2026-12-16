@@ -71,13 +71,21 @@ fn json_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// A manifest of `rows`. Ignoring case, row paths are written in lower case, as
+/// `corfs collection create` writes them, since a case-insensitive collection does not
+/// allow upper case in them (spec/collection.md §6).
 fn manifest(ci: bool, rows: &[(&str, &Packed)]) -> String {
     let rows: Vec<String> = rows
         .iter()
         .map(|(p, a)| {
+            let p = if ci {
+                p.to_ascii_lowercase()
+            } else {
+                (*p).to_owned()
+            };
             format!(
                 r#"{{"path": {}, "archive": "{}", "size": {}, "root_crc32c": {}}}"#,
-                json_str(p),
+                json_str(&p),
                 a.name,
                 a.size,
                 a.crc
@@ -602,11 +610,10 @@ fn no_root_row_and_no_rows() {
     }
 }
 
-/// Case-insensitive collections fold paths to pick rows, spell the names rows make as
-/// the rows do (also over another spelling in the owner's archive), and spell the
-/// rest as the archives do.
+/// Case-insensitive collections fold the paths they are given, once, and answer with
+/// the stored (lower-case) names, whatever spelling the inputs of the archives had.
 #[test]
-fn case_insensitive_spelling() {
+fn case_insensitive_paths_are_lower_case() {
     let tmp = tempfile::tempdir().unwrap();
     let base = pack_tree(
         tmp.path(),
@@ -632,30 +639,29 @@ fn case_insensitive_spelling() {
     let m = write_manifest(
         tmp.path(),
         "m.corfs.json",
-        &manifest(true, &[("", &base), ("Tiles/14/56", &region)]),
+        &manifest(true, &[("", &base), ("tiles/14/56", &region)]),
     );
     for mode in MODES {
         let a = open(&m, mode);
-        // The row's spelling for the names it makes, the archives' for the rest.
-        assert_eq!(names(&a, ""), ["Read.Me", "Tiles/"]);
-        assert_eq!(names(&a, "tiles"), ["x.txt", "14/"]);
-        assert_eq!(names(&a, "TILES/14"), ["Old.png", "56/"]);
-        assert_eq!(names(&a, "tiles/14/56"), ["A.png", "Sub/"]);
+        assert_eq!(names(&a, ""), ["read.me", "tiles/"]);
+        assert_eq!(names(&a, "TILES"), ["x.txt", "14/"]);
+        assert_eq!(names(&a, "Tiles/14"), ["old.png", "56/"]);
+        assert_eq!(names(&a, "tiles/14/56"), ["a.png", "sub/"]);
         let sp = |p: &str| a.stored_path(p).unwrap();
         assert_eq!(
-            sp("tiles/14/56/sub/b.PNG").as_deref(),
-            Some("Tiles/14/56/Sub/B.png")
+            sp("Tiles/14/56/SUB/b.PNG").as_deref(),
+            Some("tiles/14/56/sub/b.png")
         );
-        assert_eq!(sp("TILES/14/56").as_deref(), Some("Tiles/14/56"));
-        assert_eq!(sp("tiles/x.TXT").as_deref(), Some("Tiles/x.txt"));
-        assert_eq!(sp("tiles/14/old.png").as_deref(), Some("Tiles/14/Old.png"));
+        assert_eq!(sp("TILES/14/56").as_deref(), Some("tiles/14/56"));
+        assert_eq!(sp("tiles/x.TXT").as_deref(), Some("tiles/x.txt"));
+        assert_eq!(sp("tiles/14/OLD.png").as_deref(), Some("tiles/14/old.png"));
         assert_eq!(sp("tiles/14/56/none"), None);
         assert_eq!(
             a.get("TILES/14/56/a.png").unwrap().as_deref(),
             Some(&b"a"[..])
         );
         // Resuming after a name in another case skips it.
-        let l: Vec<String> = listing(&a, "tiles/14", None, Some(("OLD.PNG", Kind::File)))
+        let l: Vec<String> = listing(&a, "TILES/14", None, Some(("OLD.PNG", Kind::File)))
             .into_iter()
             .map(|e| e.0)
             .collect();
@@ -1076,7 +1082,7 @@ fn double_ownership_ignoring_case() {
     let text = manifest(true, &[("", &base), ("tiles/14", &region)]);
     assert_eq!(
         double_owned(d, &text, &base),
-        [("Tiles/14/x".into(), "tiles/14".into())]
+        [("tiles/14/x".into(), "tiles/14".into())]
     );
     assert_eq!(double_owned(d, &text, &region), []);
 }
@@ -1337,12 +1343,25 @@ fn manifests_that_do_not_parse() {
             r#"{"path": "b", "archive": "x.corfs", "size": 2, "root_crc32c": 2}"#.into(),
         ],
     ));
+    // Ignoring case, upper case in a row path (spec/collection.md §6).
+    bad.push(with_rows(true, &[row("Tiles", "x.corfs")]));
+    bad.push(with_rows(true, &[row("tiles/A", "x.corfs")]));
     for (i, text) in bad.iter().enumerate() {
         match Manifest::parse(text.as_bytes()) {
             Err(Error::Collection(_)) => {}
             r => panic!("#{i} {text:?}: {r:?}"),
         }
     }
+    // Ignoring case, lower case and letters other than ASCII A-Z are allowed in paths;
+    // the archive reference is not a path of the tree and is not folded.
+    Manifest::parse(
+        with_rows(
+            true,
+            &[row("tiles", "X.corfs"), row("Ｔｉｌｅｓ/É", "y.corfs")],
+        )
+        .as_bytes(),
+    )
+    .unwrap();
     // Case-sensitive: `Tiles` and `tiles` are different rows.
     Manifest::parse(
         with_rows(false, &[row("Tiles", "x.corfs"), row("tiles/b", "y.corfs")]).as_bytes(),

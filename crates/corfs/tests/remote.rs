@@ -128,7 +128,16 @@ fn write(path: &std::path::Path, block_size: usize, model: &Model) {
 fn write_opts(path: &std::path::Path, opts: WriteOptions, model: &Model) {
     let mut w = ArchiveWriter::create(path, opts).unwrap();
     let mut files: Vec<_> = model.iter().collect();
-    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), opts.case_insensitive));
+    // The writer's order: keys of the paths as stored (folded when case is ignored).
+    let ci = opts.case_insensitive;
+    files.sort_by_key(|(p, _)| {
+        let p = if ci {
+            p.to_ascii_lowercase()
+        } else {
+            p.to_string()
+        };
+        entry_key(Kind::File, p.as_bytes())
+    });
     for (p, d) in files {
         w.add(p, &mut d.as_slice()).unwrap();
     }
@@ -172,7 +181,7 @@ fn fixture_with(root_reserve: u64) -> Fixture {
 impl Fixture {
     /// The block holding file `path`.
     fn block_of(&self, path: &str) -> usize {
-        let key = entry_key(Kind::File, path.as_bytes(), false);
+        let key = entry_key(Kind::File, path.as_bytes());
         self.blocks.iter().rposition(|(k, ..)| *k <= key).unwrap()
     }
 

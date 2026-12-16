@@ -99,7 +99,7 @@ struct archive_info {
     /* Empty for a collection (counting would open every archive). */
     std::optional<std::uint64_t> file_count;
     std::optional<std::uint64_t> archive_size;
-    bool case_insensitive; /* paths are looked up ignoring ASCII case */
+    bool case_insensitive; /* paths are stored in lower case, looked up ignoring ASCII case */
 };
 
 struct stat_info {
@@ -111,7 +111,7 @@ struct stat_info {
  * entry may be kept after the listing moves on. */
 struct entry {
     entry_kind kind;
-    std::string name; /* as spelled in the archive, not the full path */
+    std::string name; /* as stored in the archive, not the full path */
     std::uint64_t size; /* 0 for a directory */
 };
 

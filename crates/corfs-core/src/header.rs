@@ -57,7 +57,8 @@ pub struct Header {
     pub archive_length: u64,
     pub file_count: u64,
     pub root: Extent,
-    /// Header flag bit 0: paths are looked up ignoring ASCII case (spec §6.4).
+    /// Header flag bit 0: paths are stored folded to ASCII lower case and looked up
+    /// ignoring ASCII case (spec §6.4).
     pub case_insensitive: bool,
 }
 

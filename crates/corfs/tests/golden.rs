@@ -35,7 +35,7 @@ const FRONT_OPTS: WriteOptions = WriteOptions {
     ..GOLDEN_OPTS
 };
 
-/// Small blocks, so that mixed-case keys land on block boundaries.
+/// Small blocks, so that the entries need several index blocks.
 const CI_OPTS: WriteOptions = WriteOptions {
     dedup: Dedup::None,
     block_size: 160,
@@ -64,9 +64,10 @@ fn golden_model() -> Tree {
     (m, vec!["void", "a/b/empty"])
 }
 
-/// A small case-insensitive archive (spec §6.4): mixed-case files and directories,
-/// a name that begins another (`a`, `Ab`), non-ASCII letters that are not folded
-/// (`É`/`é`, `Ａ`), all-lower-case names and an empty mixed-case directory.
+/// A small case-insensitive archive (spec §6.4), given as mixed-case files and
+/// directories and stored folded: a name that begins another (`a`, `Ab`), non-ASCII
+/// letters that are not folded (`É`/`é`, `Ａ`), all-lower-case names and an empty
+/// mixed-case directory.
 fn ci_model() -> Tree {
     let mut m = Model::new();
     m.insert("README.md".into(), b"read me\n".to_vec());
@@ -103,8 +104,8 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// Writes the model in the writer's order: by entry key for a file (parent `/` +
-/// `0x00` + name, spec §6.2; `fold(parent) + 00 + fold(name) + FE [+ name]`, §6.4),
-/// `path + "/"` (folded in §6.4) for a directory.
+/// `0x00` + name, spec §6.2), `path + "/"` for a directory, of the paths as stored
+/// (folded in §6.4).
 fn write(dst: &Path, opts: WriteOptions, (files, dirs): &Tree) {
     let ci = opts.case_insensitive;
     let stored = |p: &str| if ci { fold(p) } else { p.to_owned() };
@@ -113,13 +114,7 @@ fn write(dst: &Path, opts: WriteOptions, (files, dirs): &Tree) {
     for (p, d) in files {
         let at = p.rfind('/').map_or(0, |i| i + 1);
         let s = stored(p);
-        let mut key = [&s.as_bytes()[..at], &[0], &s.as_bytes()[at..]].concat();
-        if ci {
-            key.push(0xFE);
-            if s != *p {
-                key.extend_from_slice(&p.as_bytes()[at..]);
-            }
-        }
+        let key = [&s.as_bytes()[..at], &[0], &s.as_bytes()[at..]].concat();
         calls.push((key, p.as_str(), Some(d)));
     }
     for d in dirs {
@@ -177,6 +172,13 @@ fn writer_reproduces_fixture_bytes() {
             pinned.len()
         );
     }
+}
+
+/// The model as a case-insensitive archive stores it: every path folded.
+fn folded(t: &Tree) -> (Model, BTreeSet<String>) {
+    let files = t.0.iter().map(|(p, d)| (fold(p), d.clone())).collect();
+    let dirs = all_dirs(t).iter().map(|d| fold(d)).collect();
+    (files, dirs)
 }
 
 /// Every directory of the model: explicit ones and all ancestors (the root excluded).
@@ -280,10 +282,11 @@ fn fixture_reads_back_through_the_library() {
             }
         }
     }
-    assert_eq!(seen, model.0, "entries are spelled as written");
-    assert_eq!(dirs, all_dirs(&model));
+    let (want, want_dirs) = folded(&model);
+    assert_eq!(seen, want, "entries are stored folded");
+    assert_eq!(dirs, want_dirs);
     assert_eq!(a.stat("DOCS/old").unwrap(), Some(Stat::Dir));
-    assert_eq!(names(&a, "docs"), ["Guide.TXT", "INDEX", "Old", "Sub"]);
+    assert_eq!(names(&a, "Docs"), ["guide.txt", "index", "old", "sub"]);
 }
 
 fn names(a: &Archive, d: &str) -> Vec<String> {
@@ -349,8 +352,9 @@ fn independent_decoder_reads_fixture() {
     let model = ci_model();
     let archive = spec::read_all(&bytes).unwrap_or_else(|e| panic!("spec reader: {e}"));
     assert!(archive.case_insensitive);
-    assert_eq!(archive.files, model.0, "paths restored in their spelling");
-    assert_eq!(archive.dirs, all_dirs(&model));
+    let (want, want_dirs) = folded(&model);
+    assert_eq!(archive.files, want, "paths stored folded");
+    assert_eq!(archive.dirs, want_dirs);
     assert!(archive.block_sizes.len() >= 3, "{:?}", archive.block_sizes);
     for (p, d) in &model.0 {
         for q in [p.clone(), fold(p), p.to_ascii_uppercase()] {
@@ -370,23 +374,23 @@ fn independent_decoder_reads_fixture() {
     for miss in ["", "aa", "A b", "docs", "docs.tx", "\u{FFFF}"] {
         assert_eq!(spec::get(&bytes, miss).unwrap(), None, "{miss}");
     }
-    // Listings: spellings, in key order (`Ab` before `a`).
+    // Listings: the stored (folded) names, in key order, which is byte order.
     assert_eq!(
         names_of(spec::list(&bytes, "").unwrap()),
         [
-            "Ab",
             "a",
+            "ab",
             "docs.txt",
-            "README.md",
+            "readme.md",
             "É.txt",
             "é.txt",
-            "Docs",
+            "docs",
             "日本"
         ]
     );
     assert_eq!(
         names_of(spec::list(&bytes, "DOCS").unwrap()),
-        ["Guide.TXT", "INDEX", "Old", "Sub"]
+        ["guide.txt", "index", "old", "sub"]
     );
     for i in 0..bytes.len() {
         let mut bad = bytes.clone();
@@ -661,17 +665,14 @@ mod spec {
         Ok(s.to_owned())
     }
 
-    /// One decoded key: (is_dir, parent prefix as stored incl. '/', name as searched,
-    /// name as spelled).
+    /// One decoded key: whether it is a directory, and its path.
     struct Key {
         is_dir: bool,
-        parent: Vec<u8>,
-        name: Vec<u8>,
-        spelling: String,
+        path: String,
     }
 
     /// §6.2 / §6.4: the kind byte sits right after the last `/` (or at 0); with the
-    /// flag, the name ends at the one 0xFE and may be followed by its spelling.
+    /// flag, no byte 0x41..=0x5A anywhere (paths are stored folded).
     fn decode_key(key: &[u8], ci: bool) -> R<Key> {
         let at = key.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
         let is_dir = match key.get(at) {
@@ -679,33 +680,13 @@ mod spec {
             Some(0xFF) => true,
             _ => return Err(format!("key {key:?}: no kind byte after the last '/'")),
         };
-        let rest = &key[at + 1..];
-        let (name, spelling) = if ci {
-            if rest.iter().filter(|&&b| b == 0xFE).count() != 1 {
-                return Err(format!("key {key:?}: not exactly one 0xFE"));
-            }
-            let end = rest.iter().position(|&b| b == 0xFE).unwrap();
-            let (name, sp) = (&rest[..end], &rest[end + 1..]);
-            if key[..at + 1 + end]
-                .iter()
-                .any(|b| (0x41..=0x5A).contains(b))
-            {
-                return Err(format!("key {key:?}: upper-case before 0xFE"));
-            }
-            if !sp.is_empty() && (sp.len() != name.len() || fold(sp) != name || sp == name) {
-                return Err(format!("key {key:?}: bad spelling after 0xFE"));
-            }
-            (name, if sp.is_empty() { name } else { sp })
-        } else {
-            (rest, rest)
-        };
-        let path = [&key[..at], name].concat();
-        path_ok(&path)?;
+        if ci && key.iter().any(|b| (0x41..=0x5A).contains(b)) {
+            return Err(format!("key {key:?}: upper-case ASCII with the flag"));
+        }
+        let path = [&key[..at], &key[at + 1..]].concat();
         Ok(Key {
             is_dir,
-            parent: key[..at].to_vec(),
-            name: name.to_vec(),
-            spelling: path_ok(spelling)?,
+            path: path_ok(&path)?,
         })
     }
 
@@ -723,14 +704,12 @@ mod spec {
     }
 
     /// Walks header → root → every index block → every entry (§3, §4, §5, §6) and
-    /// returns the files and directories by their full spelled paths (§6.4: each
-    /// directory's spelling comes from its own entry).
+    /// returns the files and directories by their full paths as stored.
     pub fn read_all(a: &[u8]) -> R<Decoded> {
         let (file_count, root_ext, ci) = header(a)?;
         let root = table(checked(a, root_ext, "root")?)?;
-        // Keyed by path as searched (= as stored before 0xFE): (spelled name, data).
-        let mut files: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
-        let mut dirs: BTreeMap<String, String> = BTreeMap::new();
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let mut block_sizes = Vec::new();
         let mut last: Option<Vec<u8>> = None;
@@ -749,8 +728,7 @@ mod spec {
                     return Err("keys not increasing across blocks".into());
                 }
                 let k = decode_key(&key, ci)?;
-                let p = String::from_utf8([k.parent.as_slice(), &k.name].concat()).unwrap();
-                // §6.4: no two keys equal up to 0xFE.
+                let p = k.path;
                 if !ids.insert((k.is_dir, p.clone())) {
                     return Err(format!("{p}: twice"));
                 }
@@ -763,44 +741,31 @@ mod spec {
                     if e != zero {
                         return Err(format!("directory {p}: non-zero extent"));
                     }
-                    dirs.insert(p, k.spelling);
+                    dirs.insert(p);
                 } else {
                     let data = checked(a, e, &p)?.to_vec();
-                    files.insert(p, (k.spelling, data));
+                    files.insert(p, data);
                 }
                 last = Some(key);
             }
         }
-        // §6.3 (with §6.4: judged on paths as searched), checked naively.
+        // §6.3, checked naively.
         if files.len() as u64 != file_count {
             return Err("file_count mismatch".into());
         }
-        for p in files.keys().chain(dirs.keys()) {
+        for p in files.keys().chain(dirs.iter()) {
             for (i, _) in p.match_indices('/') {
-                if !dirs.contains_key(&p[..i]) {
+                if !dirs.contains(&p[..i]) {
                     return Err(format!("{p}: ancestor {} has no directory entry", &p[..i]));
                 }
             }
         }
-        if let Some(p) = files.keys().find(|p| dirs.contains_key(*p)) {
+        if let Some(p) = files.keys().find(|p| dirs.contains(*p)) {
             return Err(format!("{p} is both a file and a directory"));
         }
-        // The spelled path: each ancestor's spelling from its own entry.
-        let spell = |p: &str, name: &str| {
-            let mut out = String::new();
-            for (i, _) in p.match_indices('/') {
-                out.push_str(&dirs[&p[..i]]);
-                out.push('/');
-            }
-            out.push_str(name);
-            out
-        };
         Ok(Decoded {
-            files: files
-                .iter()
-                .map(|(p, (n, d))| (spell(p, n), d.clone()))
-                .collect(),
-            dirs: dirs.iter().map(|(p, n)| spell(p, n)).collect(),
+            files,
+            dirs,
             case_insensitive: ci,
             block_sizes,
         })
@@ -845,10 +810,8 @@ mod spec {
     }
 
     /// §5 exact search: root floor → block (CRC-checked) → exact match.
-    /// §6.4 search (with the flag): the §5 global `lower_bound`, accepting the key that
-    /// starts with `q`; root key `j` is checked first, so one block is read.
     fn find(a: &[u8], q: &[u8]) -> R<Option<Extent>> {
-        let (_, root_ext, ci) = header(a)?;
+        let (_, root_ext, _) = header(a)?;
         let root_bytes = checked(a, root_ext, "root")?;
         let root = table(root_bytes)?;
         let (j, exact) = lower_bound(root_bytes, q)?;
@@ -857,11 +820,11 @@ mod spec {
             let (i, exact) = lower_bound(block, q)?;
             let entries = table(block)?;
             Ok(match entries.get(i) {
-                Some((k, e)) if exact || (ci && k.starts_with(q)) => Some(*e),
+                Some((_, e)) if exact => Some(*e),
                 _ => None,
             })
         };
-        if exact || (ci && root.get(j).is_some_and(|(k, _)| k.starts_with(q))) {
+        if exact {
             return in_block(j);
         }
         match j.checked_sub(1) {
@@ -870,7 +833,7 @@ mod spec {
         }
     }
 
-    /// The search key for `path` (§6.2; with the flag §6.4: from `fold(path)`, + FE).
+    /// The search key for `path` (§6.2; with the flag §6.4: from `fold(path)`).
     fn query(a: &[u8], path: &str) -> R<Vec<u8>> {
         let (_, _, ci) = header(a)?;
         let p = if ci {
@@ -879,11 +842,7 @@ mod spec {
             path.as_bytes().to_vec()
         };
         let at = p.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
-        let mut q = [&p[..at], &[0x00], &p[at..]].concat();
-        if ci {
-            q.push(0xFE);
-        }
-        Ok(q)
+        Ok([&p[..at], &[0x00], &p[at..]].concat())
     }
 
     /// File `path`'s bytes (CRC-checked).
@@ -896,7 +855,7 @@ mod spec {
 
     /// Children of `dir` (§6.2): the keys with prefix `dir/` + 00, then `dir/` + FF
     /// (`dir` folded with the flag), each enumerated from the §5 global `lower_bound`.
-    /// Names per §6.4: after 0xFE if not empty, else before it. Returns (name, is_dir).
+    /// Returns (name, is_dir).
     pub fn list(a: &[u8], dir: &str) -> R<Vec<(String, bool)>> {
         let (_, root_ext, ci) = header(a)?;
         let root_bytes = checked(a, root_ext, "root")?;
@@ -922,12 +881,7 @@ mod spec {
                     let Some(rest) = key.strip_prefix(prefix.as_slice()) else {
                         break 'blocks;
                     };
-                    let name = match rest.iter().position(|&b| b == 0xFE) {
-                        Some(i) if i + 1 < rest.len() => &rest[i + 1..],
-                        Some(i) => &rest[..i],
-                        None => rest,
-                    };
-                    let name = String::from_utf8(name.to_vec()).map_err(|e| e.to_string())?;
+                    let name = String::from_utf8(rest.to_vec()).map_err(|e| e.to_string())?;
                     out.push((name, kind == 0xFF));
                 }
             }

@@ -247,10 +247,18 @@ fn plan(src: &Path, out_dir: &Path, depth: usize, case_insensitive: bool) -> Res
             )));
         }
     }
+    if case_insensitive {
+        // The row paths as the manifest will hold them (spec/collection.md §6): in
+        // lower case, as the archives hold their paths. The archives keep the names
+        // of the directories they come from.
+        for p in &mut planned {
+            p.path.make_ascii_lowercase();
+        }
+    }
     planned.sort_by(|a, b| a.path.cmp(&b.path));
-    // The rules between rows (duplicates, spellings when case is ignored) are the
-    // manifest parser's; the planned rows must pass it before anything is written,
-    // as `collection create` checks the rows it is given.
+    // The rules between rows (duplicates, which after folding include paths equal
+    // ignoring case) are the manifest parser's; the planned rows must pass it before
+    // anything is written, as `collection create` checks the rows it is given.
     let m = Manifest {
         case_insensitive,
         rows: planned

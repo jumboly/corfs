@@ -143,6 +143,21 @@ pub fn dirs(t: &Tree) -> Vec<String> {
 }
 
 /// `s` with the case of every ASCII letter flipped.
+/// `t` with its paths as a case-insensitive archive stores them (in lower case) when
+/// `ci`, else `t` itself.
+pub fn stored(t: &Tree, ci: bool) -> Tree {
+    t.iter()
+        .map(|(p, v)| {
+            let p = if ci {
+                p.to_ascii_lowercase()
+            } else {
+                p.clone()
+            };
+            (p, v.clone())
+        })
+        .collect()
+}
+
 pub fn swap_case(s: &str) -> String {
     s.chars()
         .map(|c| {

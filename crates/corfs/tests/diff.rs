@@ -3,7 +3,7 @@
 
 use corfs::diff::{Change, diff};
 use corfs::{Archive, ArchiveWriter, Dedup, Entry, Error, Stat, WriteOptions, pack_dir};
-use corfs_core::{Header, Kind, NAME_END, Table, crc32c, entry_key};
+use corfs_core::{Header, Kind, Table, crc32c, entry_key};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::ops::ControlFlow;
@@ -48,18 +48,22 @@ fn fold(s: &str) -> String {
     s.to_ascii_lowercase()
 }
 
+/// `p` as stored: folded in a case-insensitive archive.
+fn stored(p: &str, ci: bool) -> String {
+    if ci { fold(p) } else { p.to_owned() }
+}
+
 /// Writes `t` in the writer's order: files by entry key, directories by `path + "/"`
-/// (folded in a case-insensitive archive). Every directory is declared, which the
-/// writer allows and which keeps empty ones.
+/// (of the paths as stored). Every directory is declared, which the writer allows and
+/// which keeps empty ones.
 fn write(dst: &Path, o: WriteOptions, t: &Tree) {
     let ci = o.case_insensitive;
     let mut items: Vec<_> = t
         .iter()
         .map(|(p, d)| {
             let k = match d {
-                Some(_) => entry_key(Kind::File, p.as_bytes(), ci),
-                None if ci => format!("{}/", fold(p)).into_bytes(),
-                None => format!("{p}/").into_bytes(),
+                Some(_) => entry_key(Kind::File, stored(p, ci).as_bytes()),
+                None => format!("{}/", stored(p, ci)).into_bytes(),
             };
             (k, p, d)
         })
@@ -81,9 +85,6 @@ fn line(c: Change<'_>) -> String {
         Change::Added { path, stat } => format!("+ {path}{}", slash(stat)),
         Change::Removed { path, stat } => format!("- {path}{}", slash(stat)),
         Change::Modified { path, .. } => format!("M {path}"),
-        Change::Respelled { old, new, stat } => {
-            format!("R {old}{} -> {new}{}", slash(stat), slash(stat))
-        }
     }
 }
 
@@ -114,50 +115,38 @@ fn stored_keys(bytes: &[u8]) -> Vec<Vec<u8>> {
     keys
 }
 
-/// Up to and including 0xFE: the part `diff` matches by.
-fn cut(k: &[u8]) -> &[u8] {
-    match k.iter().position(|&b| b == NAME_END) {
-        Some(i) => &k[..=i],
-        None => k,
-    }
-}
-
 /// The merge order of `diff` is the stored key order: the key rebuilt from each path
 /// that `entries()` yields (as `diff` rebuilds it) is the key stored at that position,
 /// in both case modes.
 fn rebuilt_keys_are_stored_keys(path: &Path, a: &Archive) {
     let stored = stored_keys(&fs::read(path).unwrap());
-    let ci = a.header().unwrap().case_insensitive;
     let mut e = a.entries().unwrap();
     let mut i = 0;
     while let Some(entry) = e.next().unwrap() {
         let k = match entry {
-            Entry::File { path, .. } => entry_key(Kind::File, path.as_bytes(), ci),
-            Entry::Dir { path } => entry_key(Kind::Dir, path.as_bytes(), ci),
+            Entry::File { path, .. } => entry_key(Kind::File, path.as_bytes()),
+            Entry::Dir { path } => entry_key(Kind::Dir, path.as_bytes()),
         };
-        assert_eq!(cut(&k), cut(&stored[i]), "entry {i}");
-        if i > 0 {
-            assert!(
-                cut(&stored[i - 1]) < cut(&stored[i]),
-                "cut keys keep the order"
-            );
-        }
+        assert_eq!(k, stored[i], "entry {i}");
         i += 1;
     }
     assert_eq!(i, stored.len());
 }
 
 /// The changes from `old` to `new`, computed from the maps alone, in the archives'
-/// key order (the order `diff` promises). In a case-insensitive archive entries are
-/// matched by folded path; a differently spelled name is `R`.
+/// key order (the order `diff` promises). In a case-insensitive archive the paths are
+/// stored folded, so entries match by folded path and are reported folded.
 fn model(old: &Tree, new: &Tree, ci: bool) -> Vec<String> {
     let id = |p: &str, d: &Option<Vec<u8>>| {
         let kind = if d.is_some() { Kind::File } else { Kind::Dir };
-        cut(&entry_key(kind, p.as_bytes(), ci)).to_vec()
+        entry_key(kind, p.as_bytes())
     };
     let index = |t: &Tree| -> BTreeMap<Vec<u8>, (String, Option<Vec<u8>>)> {
         t.iter()
-            .map(|(p, d)| (id(p, d), (p.clone(), d.clone())))
+            .map(|(p, d)| {
+                let p = stored(p, ci);
+                (id(&p, d), (p, d.clone()))
+            })
             .collect()
     };
     let (a, b) = (index(old), index(new));
@@ -165,16 +154,12 @@ fn model(old: &Tree, new: &Tree, ci: bool) -> Vec<String> {
     keys.sort();
     keys.dedup();
     let slash = |d: &Option<Vec<u8>>| if d.is_none() { "/" } else { "" };
-    let name = |p: &str| p.rsplit('/').next().unwrap().to_owned();
     let mut out = Vec::new();
     for k in keys {
         match (a.get(k), b.get(k)) {
             (Some((p, d)), None) => out.push(format!("- {p}{}", slash(d))),
             (None, Some((p, d))) => out.push(format!("+ {p}{}", slash(d))),
-            (Some((p, d)), Some((q, e))) => {
-                if name(p) != name(q) {
-                    out.push(format!("R {p}{} -> {q}{}", slash(e), slash(e)));
-                }
+            (Some((_, d)), Some((q, e))) => {
                 if d != e {
                     out.push(format!("M {q}"));
                 }
@@ -392,11 +377,12 @@ fn plain_string_order_is_not_the_merge_order() {
         assert_eq!(check(ci, 64, &old, &new), ["- a/z"], "ci={ci}");
         assert_eq!(check(ci, 64, &new, &old), ["+ a/z"], "ci={ci}");
     }
-    // Ignoring case, a name follows the longer names it begins: `ab` before `a`.
     let old = tree(&[("a", "1")], &[]);
     let new = tree(&[("ab", "2"), ("a", "1")], &[]);
-    assert_eq!(check(true, 64, &old, &new), ["+ ab"]);
-    assert_eq!(check(true, 64, &new, &old), ["- ab"]);
+    for ci in [false, true] {
+        assert_eq!(check(ci, 64, &old, &new), ["+ ab"], "ci={ci}");
+        assert_eq!(check(ci, 64, &new, &old), ["- ab"], "ci={ci}");
+    }
     // A naive merge would also report the directory `a` as removed here, in both
     // modes (`a` < `ab/x` as strings, but the entry `a` comes after the subtree `ab/`).
     let old = tree(&[("a/x", "1")], &[]);
@@ -405,32 +391,23 @@ fn plain_string_order_is_not_the_merge_order() {
     assert_eq!(check(false, 64, &old, &new), ["+ ab/x", "+ ab/"]);
 }
 
+/// Ignoring case, archives packed from differently spelled trees store the same
+/// lower-case paths: a spelling is no change (there is none to compare), and changes
+/// are reported by the stored path.
 #[test]
-fn respelled_names_ignoring_case() {
+fn spellings_are_not_changes_ignoring_case() {
     let old = tree(
         &[("Map/Roads.shp", "shp"), ("Map/a.dbf", "dbf")],
         &["Map/E"],
     );
     let new = tree(
-        &[("map/roads.shp", "shp"), ("map/a.dbf", "DBF")],
+        &[("map/ROADS.shp", "shp"), ("map/A.DBF", "DBF")],
         &["map/e"],
     );
-    assert_eq!(
-        check(true, 32, &old, &new),
-        [
-            "M map/a.dbf",
-            "R Map/Roads.shp -> map/roads.shp",
-            "R Map/E/ -> map/e/",
-            "R Map/ -> map/",
-        ]
-    );
-    // Respelled and modified: both.
+    assert_eq!(check(true, 32, &old, &new), ["M map/a.dbf"]);
     let old = tree(&[("README", "a")], &[]);
     let new = tree(&[("readme", "b")], &[]);
-    assert_eq!(
-        check(true, 32, &old, &new),
-        ["R README -> readme", "M readme"]
-    );
+    assert_eq!(check(true, 32, &old, &new), ["M readme"]);
     // Case-sensitive: different paths.
     assert_eq!(check(false, 32, &old, &new), ["- README", "+ readme"]);
 }

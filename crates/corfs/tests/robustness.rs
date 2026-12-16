@@ -55,7 +55,7 @@ fn write_model(dst: &Path, o: WriteOptions, model: &Model) {
     let mut w = ArchiveWriter::create(dst, o).unwrap();
     // The writer's order is entry-key order (spec §6.2), not plain path order.
     let mut files: Vec<_> = model.iter().collect();
-    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
+    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes()));
     for (p, d) in files {
         w.add(p, &mut d.as_slice()).unwrap();
     }
@@ -1031,11 +1031,8 @@ fn directories_on_exact_block_boundaries() {
         // closes it exactly after the directory's last entry (extents are fixed-size).
         let mut t = TableBuilder::new();
         for k in &d_keys {
-            t.push(
-                &entry_key(Kind::File, k.as_bytes(), false),
-                Extent::default(),
-            )
-            .unwrap();
+            t.push(&entry_key(Kind::File, k.as_bytes()), Extent::default())
+                .unwrap();
         }
         let block_size = t.encoded_len();
         // A single preceding entry long enough to fill a block on its own.
@@ -1059,7 +1056,7 @@ fn directories_on_exact_block_boundaries() {
                 assert_eq!(
                     keys,
                     [
-                        entry_key(Kind::File, pre.as_bytes(), false),
+                        entry_key(Kind::File, pre.as_bytes()),
                         b"d/\0f00".to_vec(),
                         b"e/\0y".to_vec()
                     ],

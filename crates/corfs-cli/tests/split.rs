@@ -168,6 +168,9 @@ fn split_options_apply_to_every_archive() {
         corfs::collection::Manifest::parse(&fs::read(out.join("collection.corfs.json")).unwrap())
             .unwrap();
     assert!(m.case_insensitive);
+    // Row paths are written in lower case, as the archives store their paths.
+    let rows: Vec<&str> = m.rows.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(rows, ["a", "b"]);
     let a = corfs::Archive::open_collection_mapped(&out.join("collection.corfs.json")).unwrap();
     // Looked up in another spelling, as an --ignore-case collection allows.
     assert_eq!(a.get("a/X.txt").unwrap().as_deref(), Some(&b"same"[..]));

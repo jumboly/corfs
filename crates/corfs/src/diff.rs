@@ -1,7 +1,7 @@
 //! Comparing two archives by their indexes (`corfs diff`).
 
 use crate::{Archive, Entries, Entry, Error, Result, Stat};
-use corfs_core::{Kind, NAME_END, entry_key_into};
+use corfs_core::{Kind, entry_key_into};
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
@@ -17,27 +17,15 @@ pub enum Change<'a> {
     /// Only in `old`.
     Removed { path: &'a str, stat: Stat },
     /// A file in both whose contents differ (see [`diff`] for what "differ" means).
-    /// `path` is spelled as in `new`.
     Modified {
         path: &'a str,
         old_len: u64,
         new_len: u64,
     },
-    /// Case-insensitive archives only: the same entry (equal ignoring ASCII case) whose
-    /// own name is spelled differently, e.g. `Roads.shp` → `roads.shp`. Reported once,
-    /// for the entry whose name changed: the format stores each spelling only in its
-    /// own entry (spec §6.4), so the children of a respelled directory are not
-    /// respelled themselves. A respelled file whose contents also differ is reported
-    /// as `Respelled` followed by `Modified`. `stat` is the entry's in `new`.
-    Respelled {
-        old: &'a str,
-        new: &'a str,
-        stat: Stat,
-    },
 }
 
 /// Streams the differences from `old` to `new` to `f` in a deterministic order (the
-/// archives' common key order, spec §6.2/§6.4); `f` returning `Break` stops early.
+/// archives' common key order, spec §6.2); `f` returning `Break` stops early.
 ///
 /// Both indexes are scanned once, side by side; memory does not grow with the number
 /// of entries. Directories take part: an added or removed directory (empty or not) is
@@ -54,8 +42,9 @@ pub enum Change<'a> {
 /// stored CRC against the data; that is `verify`'s job.
 ///
 /// Both archives must be local ([`Error::Unsupported`] otherwise: the scan reads every
-/// index block) and in the same case mode, otherwise there is no common order to
-/// merge by and an [`Error::InvalidInput`] is returned. Corruption found in either
+/// index block) and in the same case mode, otherwise an [`Error::InvalidInput`] is
+/// returned: a path given in upper case is a different path in one and the same path
+/// in the other, so no answer would fit both. Corruption found in either
 /// index while scanning is returned as an error; changes already passed to `f` stand.
 pub fn diff<B>(
     old: &Archive,
@@ -68,12 +57,12 @@ pub fn diff<B>(
     if ci != new.is_case_insensitive() {
         return Err(Error::InvalidInput(
             "cannot compare an archive packed with --ignore-case with one packed without it: \
-             their entries are in different orders and match differently"
+             their paths match differently"
                 .into(),
         ));
     }
-    let mut a = Side::new(old_entries, ci);
-    let mut b = Side::new(new_entries, ci);
+    let mut a = Side::new(old_entries);
+    let mut b = Side::new(new_entries);
     a.advance()?;
     b.advance()?;
     loop {
@@ -114,15 +103,6 @@ fn same_key<B>(
     exact: bool,
     f: &mut impl FnMut(Change<'_>) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    // Equal keys mean equal folded paths, so only the entry's own name can be spelled
-    // differently; its parents' spellings belong to their own entries.
-    if name(&a.path) != name(&b.path) {
-        f(Change::Respelled {
-            old: &a.path,
-            new: &b.path,
-            stat: b.stat(),
-        })?;
-    }
     let (Some(Some(x)), Some(Some(y))) = (a.cur, b.cur) else {
         return ControlFlow::Continue(());
     };
@@ -140,29 +120,22 @@ fn same_key<B>(
     ControlFlow::Continue(())
 }
 
-fn name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
 /// One archive's scan with its current entry copied out, so that the two scans can
 /// advance independently of each other.
 struct Side<'a> {
     entries: Entries<'a>,
-    ci: bool,
     /// `None` when the scan is over; else `Some(None)` for a directory, or the file's
     /// data (a slice of the mapping, not read unless compared) and extent.
     cur: Option<Option<(&'a [u8], corfs_core::Extent)>>,
     path: String,
-    /// The current entry's key, up to and including `0xFE` in a case-insensitive
-    /// archive: what the merge compares (see `advance`).
+    /// The current entry's key: what the merge compares (see `advance`).
     key: Vec<u8>,
 }
 
 impl<'a> Side<'a> {
-    fn new(entries: Entries<'a>, ci: bool) -> Self {
+    fn new(entries: Entries<'a>) -> Self {
         Side {
             entries,
-            ci,
             cur: None,
             path: String::new(),
             key: Vec::new(),
@@ -186,18 +159,9 @@ impl<'a> Side<'a> {
             Some(Entry::Dir { path }) => (Kind::Dir, path, None),
         };
         // Merging by the yielded paths would be wrong: entries come in key order, where
-        // a directory's files precede its subtrees (`a.txt` before `a/z`) and, ignoring
-        // case, a name follows the longer names it begins (`ab` before `a`). So the
-        // key is rebuilt from the path, as the writer built it.
-        entry_key_into(kind, path.as_bytes(), self.ci, &mut self.key);
-        if self.ci {
-            // The rest is the original spelling, which must not affect matching.
-            // Cutting there keeps the order: 0xFE occurs once per key, at the end of
-            // the folded name, so neither of two different cut keys is a prefix of
-            // the other and they compare as the full keys do.
-            let end = self.key.iter().position(|&b| b == NAME_END);
-            self.key.truncate(end.map_or(self.key.len(), |i| i + 1));
-        }
+        // a directory's files precede its subtrees (`a.txt` before `a/z`). So the key
+        // is rebuilt from the path (as stored), as the writer built it.
+        entry_key_into(kind, path.as_bytes(), &mut self.key);
         self.path.clear();
         self.path.push_str(path);
         self.cur = Some(cur);
