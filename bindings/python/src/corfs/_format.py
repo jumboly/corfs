@@ -172,7 +172,7 @@ class Table:
 
     def _restart_pos(self, j: int) -> int:
         off: int = _U32.unpack_from(self._buf, self._rst + 4 * j)[0]
-        pos = self._keys + off
+        pos: int = self._keys + off
         if pos >= self._end:
             raise CorruptError("restart offset outside the key area")
         return pos

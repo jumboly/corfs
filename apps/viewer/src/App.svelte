@@ -23,7 +23,7 @@
   import SearchResults from './components/SearchResults.svelte';
   import TaskBar from './components/TaskBar.svelte';
   import UrlDialog from './components/UrlDialog.svelte';
-  import { archiveName as nameOf, basename, isOpenable, join, normalizeInput, parent } from './lib/paths';
+  import { archiveName as nameOf, basename, join, normalizeInput, parent } from './lib/paths';
   import { int, size } from './lib/format';
   import { t } from './lib/strings';
   import { TreeNode, reveal } from './lib/tree.svelte';
@@ -109,11 +109,6 @@
   const ci = $derived(archive?.info.caseInsensitive ?? false);
   /** Opened by URL: whole-archive scans (verify, extract, search) are not offered. */
   const remote = $derived(archive?.info.remote ?? false);
-  /** A CORFS collection (several archives as one): no whole-archive scans either. */
-  const collection = $derived(archive?.info.collectionRows != null);
-  /** Whole-archive scans are offered only for a single local archive; shown as for a remote one. */
-  const noScan = $derived(archive ? !archive.info.scannable : false);
-  const noScanHint = $derived(remote ? t.notForRemote : collection ? t.notForCollection : undefined);
   const archiveName = $derived(archive ? nameOf(archive.info.path) : '');
   const fitted = $derived(fit(mainWidth, mainHeight, layout));
   const canBack = $derived.by(() => {
@@ -330,8 +325,8 @@
       items.push({
         label: t.extractHere,
         testid: 'menu-extract',
-        disabled: noScan,
-        hint: noScanHint,
+        disabled: remote,
+        hint: remote ? t.notForRemote : undefined,
         action: () => openExtract(join(dir, entry.name)),
       });
     }
@@ -350,8 +345,8 @@
         {
           label: t.extractHere,
           testid: 'menu-extract',
-          disabled: noScan,
-          hint: noScanHint,
+          disabled: remote,
+          hint: remote ? t.notForRemote : undefined,
           action: () => openExtract(path),
         },
       ],
@@ -371,22 +366,22 @@
         {
           label: t.toolVerify,
           testid: 'tool-verify',
-          disabled: !archive || noScan || verifyRunning,
-          hint: noScanHint,
+          disabled: !archive || remote || verifyRunning,
+          hint: remote ? t.notForRemote : undefined,
           action: verify,
         },
         {
           label: t.toolExtractAll,
           testid: 'tool-extract-all',
-          disabled: !archive || noScan,
-          hint: noScanHint,
+          disabled: !archive || remote,
+          hint: remote ? t.notForRemote : undefined,
           action: () => openExtract(''),
         },
         {
           label: t.toolExtractHere,
           testid: 'tool-extract-here',
-          disabled: !archive || noScan || dir === '',
-          hint: noScanHint,
+          disabled: !archive || remote || dir === '',
+          hint: remote ? t.notForRemote : undefined,
           action: () => openExtract(dir),
         },
       ],
@@ -554,11 +549,11 @@
     });
   });
 
-  /** A drop: a `.corfs` file or a collection manifest (`.json`) opens; a folder offers to become an archive. */
+  /** A drop: a `.corfs` file opens; a folder offers to become an archive. */
   async function dropped(paths: string[]) {
     const p = paths[0];
     if (!p || dialogOpen) return;
-    if (!isOpenable(p)) {
+    if (!/\.corfs$/i.test(p)) {
       // The backend learns of the drop from the window event; let it arrive first.
       const claim = () => api.claimDroppedFolder(p).catch(() => null);
       const folder = (await claim()) ?? (await new Promise((r) => setTimeout(r, 150)).then(claim));
@@ -687,9 +682,6 @@
       {#if remote}
         <span class="badge" title={t.remoteBadgeHint} data-testid="remote-badge">{t.remoteBadge}</span>
       {/if}
-      {#if collection}
-        <span class="badge" title={t.collectionBadgeHint} data-testid="collection-badge">{t.collectionBadge}</span>
-      {/if}
       <div class="toggles" role="group">
         {#each paneToggles as { which, name, keys, shown, act } (which)}
           <button
@@ -719,10 +711,10 @@
         class="search"
         type="search"
         value={searchText}
-        placeholder={noScan ? t.searchRemotePlaceholder : t.searchPlaceholder}
-        aria-label={noScan ? (remote ? t.searchRemote : t.searchCollection) : t.searchLabel}
-        title={noScanHint ?? `${t.searchLabel}\n${t.searchHint}`}
-        disabled={noScan}
+        placeholder={remote ? t.searchRemotePlaceholder : t.searchPlaceholder}
+        aria-label={remote ? t.searchRemote : t.searchLabel}
+        title={remote ? t.notForRemote : `${t.searchLabel}\n${t.searchHint}`}
+        disabled={remote}
         spellcheck="false"
         autocomplete="off"
         oninput={(e) => onSearchInput(e.currentTarget.value)}
@@ -799,32 +791,22 @@
           >
             <svg class="chev" class:open={layout.infoOpen} viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2l3 3-3 3" /></svg>
             <h2>{t.archive}</h2>
-            {#if !layout.infoOpen}<span class="faint summary num"
-                >{archive.info.collectionRows != null
-                  ? t.collectionSummary(int(archive.info.collectionRows))
-                  : `${int(archive.info.fileCount ?? 0)} · ${size(archive.info.archiveLength ?? 0)}`}</span
-              >{/if}
+            {#if !layout.infoOpen}<span class="faint summary num">{int(archive.info.fileCount)} · {size(archive.info.archiveLength)}</span>{/if}
           </button>
           {#if layout.infoOpen}
             <dl id="archive-info-body">
-              <dt>{remote ? t.archiveUrl : collection ? t.archiveManifest : t.archiveFile}</dt>
+              <dt>{remote ? t.archiveUrl : t.archiveFile}</dt>
               <dd class="selectable path" title={archive.info.path}>{remote ? archive.info.path : archiveName}</dd>
-              {#if archive.info.collectionRows != null}
-                <!-- A collection: what the manifest says; the archives' header facts would need every archive opened. -->
-                <dt>{t.archiveCollectionRows}</dt>
-                <dd class="num" data-testid="collection-rows">{int(archive.info.collectionRows)}</dd>
-              {:else}
-                <dt>{t.archiveFiles}</dt>
-                <dd class="num">{int(archive.info.fileCount ?? 0)}</dd>
-                <dt>{t.archiveSize}</dt>
-                <dd class="num">{size(archive.info.archiveLength ?? 0)}</dd>
-                <dt>{t.archiveIndex}</dt>
-                <dd class="num" data-testid="index-size">{size(archive.info.indexBytes ?? 0)}</dd>
-                <dt>{t.archiveBlocks}</dt>
-                <dd class="num">{int(archive.info.blockCount ?? 0)}</dd>
-                <dt>{t.archiveRoot}</dt>
-                <dd class="num">{t.archiveRootValue(int(archive.info.rootOffset ?? 0), size(archive.info.rootLength ?? 0))}</dd>
-              {/if}
+              <dt>{t.archiveFiles}</dt>
+              <dd class="num">{int(archive.info.fileCount)}</dd>
+              <dt>{t.archiveSize}</dt>
+              <dd class="num">{size(archive.info.archiveLength)}</dd>
+              <dt>{t.archiveIndex}</dt>
+              <dd class="num" data-testid="index-size">{size(archive.info.indexBytes)}</dd>
+              <dt>{t.archiveBlocks}</dt>
+              <dd class="num">{int(archive.info.blockCount)}</dd>
+              <dt>{t.archiveRoot}</dt>
+              <dd class="num">{t.archiveRootValue(int(archive.info.rootOffset), size(archive.info.rootLength))}</dd>
               <dt>{t.archiveCase}</dt>
               <dd>{ci ? t.archiveCaseInsensitive : t.archiveCaseSensitive}</dd>
               {#if remote}

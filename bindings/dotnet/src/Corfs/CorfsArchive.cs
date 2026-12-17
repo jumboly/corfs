@@ -35,8 +35,8 @@ namespace Corfs
             ulong fileCount, size;
             int caseInsensitive;
             Native.Check(Native.corfs_archive_info(handle, &fileCount, &size, &caseInsensitive));
-            FileCount = fileCount == Native.Unknown ? null : checked((long)fileCount);
-            Length = size == Native.Unknown ? null : checked((long)size);
+            FileCount = checked((long)fileCount);
+            Length = checked((long)size);
             IsCaseInsensitive = caseInsensitive != 0;
         }
 
@@ -48,7 +48,7 @@ namespace Corfs
         /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>.</exception>
         /// <exception cref="InvalidDataException">The file is not a CORFS archive or is damaged.</exception>
         /// <exception cref="CorfsException">The OS refused, or the archive's format version is not supported.</exception>
-        public static CorfsArchive OpenMapped(string path) => OpenPath(path, Opener.Mapped);
+        public static CorfsArchive OpenMapped(string path) => OpenPath(path, unmapped: false);
 
         /// <summary>
         /// Opens an archive file with positioned reads instead of a memory mapping. Use it for archives on network file
@@ -64,46 +64,9 @@ namespace Corfs
         /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>.</exception>
         /// <exception cref="InvalidDataException">The file is not a CORFS archive or is damaged.</exception>
         /// <exception cref="CorfsException">The OS refused or a read failed, or the format version is not supported.</exception>
-        public static CorfsArchive OpenUnmapped(string path) => OpenPath(path, Opener.Unmapped);
+        public static CorfsArchive OpenUnmapped(string path) => OpenPath(path, unmapped: true);
 
-        /// <summary>
-        /// Opens a CORFS collection: several archives read as one through a manifest file (see <c>spec/collection.md</c>),
-        /// each archive memory-mapped as by <see cref="OpenMapped"/>. The result is used like any archive.
-        /// </summary>
-        /// <remarks>
-        /// <para>
-        /// A path is read from the one archive of the manifest row with the longest path covering it; the paths of rows and
-        /// their ancestors are directories; a path no row covers is not there. Only the manifest is read here: each archive
-        /// is opened on its first use and checked against its row, and a missing or mismatched archive makes that call
-        /// throw <see cref="InvalidDataException"/> (never a "not found" answer). <see cref="FileCount"/> and
-        /// <see cref="Length"/> are <c>null</c>.
-        /// </para>
-        /// </remarks>
-        /// <param name="path">The manifest's path in the file system; archive references are relative to its directory.</param>
-        /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>.</exception>
-        /// <exception cref="InvalidDataException">The manifest is invalid.</exception>
-        /// <exception cref="CorfsException">The OS refused, or the manifest's version is not supported.</exception>
-        public static CorfsArchive OpenCollectionMapped(string path) => OpenPath(path, Opener.CollectionMapped);
-
-        /// <summary>
-        /// As <see cref="OpenCollectionMapped"/>, each archive read with positioned reads as by <see cref="OpenUnmapped"/>
-        /// (one index-block cache for all of them).
-        /// </summary>
-        /// <param name="path">The manifest's path in the file system; archive references are relative to its directory.</param>
-        /// <exception cref="FileNotFoundException">There is no file at <paramref name="path"/>.</exception>
-        /// <exception cref="InvalidDataException">The manifest is invalid.</exception>
-        /// <exception cref="CorfsException">The OS refused, or the manifest's version is not supported.</exception>
-        public static CorfsArchive OpenCollectionUnmapped(string path) => OpenPath(path, Opener.CollectionUnmapped);
-
-        private enum Opener
-        {
-            Mapped,
-            Unmapped,
-            CollectionMapped,
-            CollectionUnmapped,
-        }
-
-        private static CorfsArchive OpenPath(string path, Opener opener)
+        private static CorfsArchive OpenPath(string path, bool unmapped)
         {
             byte[] utf8 = Native.ToUtf8(path, nameof(path));
             Native.EnsureAbi();
@@ -111,22 +74,9 @@ namespace Corfs
             int status;
             fixed (byte* p = utf8)
             {
-                var len = (UIntPtr)utf8.Length;
-                switch (opener)
-                {
-                    case Opener.Unmapped:
-                        status = Native.corfs_archive_open_unmapped(p, len, out handle);
-                        break;
-                    case Opener.CollectionMapped:
-                        status = Native.corfs_collection_open_mapped(p, len, out handle);
-                        break;
-                    case Opener.CollectionUnmapped:
-                        status = Native.corfs_collection_open_unmapped(p, len, out handle);
-                        break;
-                    default:
-                        status = Native.corfs_archive_open_mapped(p, len, out handle);
-                        break;
-                }
+                status = unmapped
+                    ? Native.corfs_archive_open_unmapped(p, (UIntPtr)utf8.Length, out handle)
+                    : Native.corfs_archive_open_mapped(p, (UIntPtr)utf8.Length, out handle);
             }
             if (status == Native.NotFound)
             {
@@ -136,7 +86,6 @@ namespace Corfs
                 throw new FileNotFoundException(message, path);
             }
             // Not memory-mapped, every stream read is a native read: buffer as for a URL.
-            bool unmapped = opener == Opener.Unmapped || opener == Opener.CollectionUnmapped;
             return FromHandle(handle, status, remote: unmapped);
         }
 
@@ -163,29 +112,6 @@ namespace Corfs
             return FromHandle(handle, status, remote: true);
         }
 
-        /// <summary>
-        /// Opens a CORFS collection whose manifest is at <paramref name="url"/> (one request), each archive read over HTTP(S)
-        /// Range requests at the URL its reference resolves to (the manifest's query string is kept). See
-        /// <see cref="OpenCollectionMapped"/> for how a collection reads.
-        /// </summary>
-        /// <param name="url">An <c>http://</c> or <c>https://</c> URL of the manifest.</param>
-        /// <exception cref="NotSupportedException">The native library was built without URL support.</exception>
-        /// <exception cref="ArgumentException">The URL is malformed.</exception>
-        /// <exception cref="CorfsException">The request failed (<see cref="CorfsError.RemoteError"/>).</exception>
-        /// <exception cref="InvalidDataException">The manifest is invalid.</exception>
-        public static CorfsArchive OpenCollectionUrl(string url)
-        {
-            byte[] utf8 = Native.ToUtf8(url, nameof(url));
-            Native.EnsureAbi();
-            ArchiveHandle handle;
-            int status;
-            fixed (byte* p = utf8)
-            {
-                status = Native.corfs_collection_open_url(p, (UIntPtr)utf8.Length, out handle);
-            }
-            return FromHandle(handle, status, remote: true);
-        }
-
         private static CorfsArchive FromHandle(ArchiveHandle handle, int status, bool remote)
         {
             if (status != Native.Ok)
@@ -205,11 +131,11 @@ namespace Corfs
             }
         }
 
-        /// <summary>The number of files in the archive (directories not counted); <c>null</c> for a collection.</summary>
-        public long? FileCount { get; }
+        /// <summary>The number of files in the archive (directories not counted).</summary>
+        public long FileCount { get; }
 
-        /// <summary>The archive's size in bytes; <c>null</c> for a collection.</summary>
-        public long? Length { get; }
+        /// <summary>The archive's size in bytes.</summary>
+        public long Length { get; }
 
         /// <summary>Whether paths are looked up ignoring ASCII case (they are stored in lower case; the original spelling is not kept).</summary>
         public bool IsCaseInsensitive { get; }

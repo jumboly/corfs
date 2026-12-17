@@ -45,8 +45,6 @@ pub const CORFS_LIST_FILES: i32 = 1;
 pub const CORFS_LIST_DIRS: i32 = 2;
 pub const CORFS_LIST_ALL: i32 = 3;
 
-pub const CORFS_UNKNOWN: u64 = u64::MAX;
-
 /// Entries fetched per refill of a [`CorfsDir`]. The listing is resumed after the last
 /// entry for each batch (one root search and one block), so this bounds the memory of
 /// a listing of any size while keeping that restart cost rare.
@@ -105,18 +103,12 @@ fn code_of(e: &corfs::Error) -> corfs_status {
             std::io::ErrorKind::InvalidInput => CORFS_INVALID_ARGUMENT,
             _ => CORFS_IO_ERROR,
         },
-        // `Corrupt` too: an archive of a collection, or a collection manifest, of a
-        // version this library does not read.
-        Error::Format(F::UnsupportedVersion(_) | F::UnsupportedFlags(_))
-        | Error::Corrupt {
-            cause: F::UnsupportedVersion(_) | F::UnsupportedFlags(_),
-            ..
-        } => CORFS_UNSUPPORTED_VERSION,
+        Error::Format(F::UnsupportedVersion(_) | F::UnsupportedFlags(_)) => {
+            CORFS_UNSUPPORTED_VERSION
+        }
         // A path the caller gave breaks the path rules.
         Error::Format(F::InvalidPath(_)) => CORFS_INVALID_ARGUMENT,
-        // A broken collection (bad manifest, missing or mismatched archive) is damaged
-        // data, and must not read as CORFS_NOT_FOUND ("no such entry").
-        Error::Format(_) | Error::Corrupt { .. } | Error::Collection(_) => CORFS_CORRUPT,
+        Error::Format(_) | Error::Corrupt { .. } => CORFS_CORRUPT,
         Error::InvalidInput(_) => CORFS_INVALID_ARGUMENT,
         Error::Remote(_) => CORFS_REMOTE_ERROR,
         Error::Unsupported(_) => CORFS_UNSUPPORTED,
@@ -335,59 +327,6 @@ unsafe fn open_path(
     Ok(())
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn corfs_collection_open_mapped(
-    path: *const c_char,
-    path_len: usize,
-    out: *mut *mut Archive,
-) -> corfs_status {
-    guard("corfs_collection_open_mapped", || {
-        // SAFETY: the caller's contract, passed on.
-        unsafe { open_path(path, path_len, out, Archive::open_collection_mapped) }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn corfs_collection_open_unmapped(
-    path: *const c_char,
-    path_len: usize,
-    out: *mut *mut Archive,
-) -> corfs_status {
-    guard("corfs_collection_open_unmapped", || {
-        // SAFETY: the caller's contract, passed on.
-        unsafe { open_path(path, path_len, out, Archive::open_collection_unmapped) }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn corfs_collection_open_url(
-    url: *const c_char,
-    url_len: usize,
-    out: *mut *mut Archive,
-) -> corfs_status {
-    guard("corfs_collection_open_url", || {
-        required(out, "out")?;
-        // SAFETY: `out` is non-NULL and, by the contract, writable.
-        unsafe { out.write(std::ptr::null_mut()) };
-        // SAFETY: `url` points to `url_len` bytes (contract).
-        let url = unsafe { text(url, url_len, "url") }?;
-        let a = open_collection_url(url)?;
-        // SAFETY: checked above.
-        unsafe { give(out, a) };
-        Ok(())
-    })
-}
-
-#[cfg(feature = "http")]
-fn open_collection_url(url: &str) -> Res<Archive> {
-    Ok(Archive::open_collection_url(url)?)
-}
-
-#[cfg(not(feature = "http"))]
-fn open_collection_url(_url: &str) -> Res<Archive> {
-    Err(no_urls())
-}
-
 #[cfg(feature = "http")]
 fn open_url(url: &str) -> Res<Archive> {
     use corfs::remote::HttpSource;
@@ -399,20 +338,15 @@ fn open_url(url: &str) -> Res<Archive> {
 
 #[cfg(not(feature = "http"))]
 fn open_url(_url: &str) -> Res<Archive> {
-    Err(no_urls())
-}
-
-#[cfg(not(feature = "http"))]
-fn no_urls() -> Failed {
-    fail(
+    Err(fail(
         CORFS_UNSUPPORTED,
         "this library was built without URL support (cargo feature \"http\")",
-    )
+    ))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn corfs_archive_close(archive: *mut Archive) {
-    // SAFETY: NULL or a handle from `corfs_archive_open*` or `corfs_collection_open*` closed only once (contract).
+    // SAFETY: NULL or a handle from `corfs_archive_open*` closed only once (contract).
     guard("corfs_archive_close", || {
         unsafe { take(archive) };
         Ok(())
@@ -432,9 +366,9 @@ pub unsafe extern "C" fn corfs_archive_info(
         let h = a.header();
         // SAFETY: each output is NULL or writable (contract).
         unsafe {
-            put(file_count, h.map_or(CORFS_UNKNOWN, |h| h.file_count));
-            put(archive_size, h.map_or(CORFS_UNKNOWN, |h| h.archive_length));
-            put(case_insensitive, i32::from(a.is_case_insensitive()));
+            put(file_count, h.file_count);
+            put(archive_size, h.archive_length);
+            put(case_insensitive, i32::from(h.case_insensitive));
         }
         Ok(())
     })

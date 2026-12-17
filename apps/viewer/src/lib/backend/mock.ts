@@ -37,10 +37,6 @@ const BROKEN = '/Users/you/data/broken.corfs';
  *  URLs fail the ways a real server can (see `openUrl`). */
 const REMOTE = 'https://example.com/data/remote.corfs';
 const REMOTE_ID = 2;
-/** A collection manifest (several archives read as one): the sample's contents as id 3, with
- *  no header facts (the backend does not open every archive to count them). */
-const COLLECTION = '/Users/you/data/world.corfs.json';
-const COLLECTION_ID = 3;
 
 interface Dir {
   path: string;
@@ -320,7 +316,6 @@ function fetched(id: ArchiveId, bytes: number) {
 }
 function notForRemote(id: ArchiveId) {
   if (id === REMOTE_ID) throw err('not_for_remote', 'not available for a remote archive (it would read the whole archive)');
-  if (id === COLLECTION_ID) throw err('not_for_remote', 'not available for a collection (it would read every archive)');
 }
 const previewOf = (name: string): PreviewKind =>
   /\.(png|jpe?g|gif|webp|bmp)$/i.test(name) ? 'image' : /\.(txt|md|json|html|svg)$/i.test(name) ? 'text' : 'binary';
@@ -381,33 +376,11 @@ function opened(path = SAMPLE): OpenedArchive {
   for (const d of dirsOf().values()) files += d.files.length;
   changed = false;
   const remote = isUrl(path);
-  if (path === COLLECTION) {
-    return {
-      id: COLLECTION_ID,
-      info: {
-        path,
-        remote: false,
-        scannable: false,
-        collectionRows: 12,
-        fileCount: null,
-        archiveLength: null,
-        blockCount: null,
-        caseInsensitive: true,
-        rootOffset: null,
-        rootLength: null,
-        indexBytes: null,
-        fingerprint: '1234:5678',
-        gdalPrefix: null,
-      },
-    };
-  }
   return {
     id: remote ? REMOTE_ID : 1,
     info: {
       path,
       remote,
-      scannable: !remote,
-      collectionRows: null,
       fileCount: files,
       archiveLength: 1_234_567_890,
       blockCount: 3127,
@@ -631,7 +604,6 @@ export const backend: Api = {
       return opened();
     }
     if (path === BROKEN) throw err('corrupt', 'corrupt archive: bad magic');
-    if (path === COLLECTION) return opened(path);
     // An archive "made" by a simulated pack opens (with the sample's contents).
     if (packed.has(path)) return opened(path);
     throw err('not_found', `${path}: No such file or directory`);
@@ -805,7 +777,7 @@ export const backend: Api = {
   async startVerify(id) {
     await wait(5);
     notForRemote(id);
-    const total = opened().info.fileCount ?? 0;
+    const total = opened().info.fileCount;
     return simulate({
       kind: 'verify',
       archive: id,
@@ -823,8 +795,8 @@ export const backend: Api = {
     const parentPath = tokenPath(parentToken, 'extract_parent');
     if (name.includes('/') || name === '.' || name === '..') throw err('invalid_path', `"${name}": not a valid folder name`);
     const out = name === '' ? parentPath : `${parentPath}/${name}`;
-    const total = dir === '' ? (opened().info.fileCount ?? 0) : null;
-    const n = dir === '' ? (opened().info.fileCount ?? 0) : d.files.length + d.dirs.length * 3;
+    const total = dir === '' ? opened().info.fileCount : null;
+    const n = dir === '' ? opened().info.fileCount : d.files.length + d.dirs.length * 3;
     // The app's rule: only a folder made by this extract (a new name) is removed.
     const cleanup = name === '' ? 'kept_preexisting' : 'removed';
     return simulate({

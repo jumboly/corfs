@@ -339,31 +339,6 @@ static void unmapped() {
     CHECK(corfs::archive::open_unmapped(JA ".corfs").info().file_count == BIG + 6);
 }
 
-/* A collection: part.corfs (rows "big" and "dir", that part of test.corfs) and extra.corfs
- * (row "extra"). */
-static void collection() {
-    for (int mapped = 0; mapped < 2; mapped++) {
-        corfs::archive c = mapped ? corfs::archive::open_collection_mapped("c.corfs.json")
-                                  : corfs::archive::open_collection_unmapped("c.corfs.json");
-        corfs::archive_info i = c.info();
-        CHECK(!i.file_count && !i.archive_size && !i.case_insensitive);
-        CHECK(c.stat("dir/b.txt")->size == 3);
-        CHECK(!c.stat("a.txt"));
-        CHECK(c.stat("extra")->kind == corfs::entry_kind::dir);
-        CHECK(!c.stat("extra/none"));
-        CHECK(names(c.list("big")).size() == BIG);
-        auto x = c.open_file("extra/x.txt");
-        CHECK(x && x->read_all() == "xx");
-        if (mapped) {
-            CHECK(x->data().size == 2);
-        } else {
-            CHECK_THROWS(CORFS_UNSUPPORTED, (void)x->data());
-        }
-    }
-    CHECK_THROWS(CORFS_NOT_FOUND, (void)corfs::archive::open_collection_mapped("none.json"));
-    CHECK_THROWS(CORFS_CORRUPT, (void)corfs::archive::open_collection_mapped("test.corfs"));
-}
-
 static void threads(const corfs::archive &a) {
     auto shared = a.open_file("dir/sub/c.txt");
     const std::string want = c_txt();
@@ -477,7 +452,6 @@ int main(int argc, char **argv) {
         threads(a);
         errors();
         unmapped();
-        collection();
         threads(corfs::archive::open_unmapped("test.corfs"));
         moved_from(corfs::archive::open_mapped("test.corfs"));
         // A Japanese archive file name (UTF-8 on every OS).

@@ -77,7 +77,7 @@ PMTiles が優れている点が 2 つあります。索引が約 18 分の 1 �
 
 | 部品 | 内容 | 文書 |
 |---|---|---|
-| CLI（`corfs`） | 作成、一覧、読み出し、検証、展開、差分、結合。コレクション | [`docs/cli.md`](docs/cli.md) |
+| CLI（`corfs`） | 作成、一覧、読み出し、検証、展開、差分、結合、複数のアーカイブへの分割 | [`docs/cli.md`](docs/cli.md) |
 | Rust（`corfs` クレート） | 作成と読み出し: mmap、位置指定読み出し、HTTP（feature `http`） | `cargo doc -p corfs --open` |
 | C ABI | 共有ライブラリとヘッダー `corfs.h` | [`bindings/c`](bindings/c/README.md) |
 | C++ | ヘッダーのみの C++17 ラッパー | [`bindings/cpp`](bindings/cpp/README.md) |
@@ -111,13 +111,9 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # or corfs.Archive.open_
         print(e.name, e.size)
 ```
 
-## コレクション
-
-コレクションは、複数のアーカイブを 1 つのツリーとして読むための小さな JSON のマニフェストです。1 つの地域だけを作り直したり差し替えたりでき、ほかには触れません。仕様: [`spec/collection.md`](spec/collection.md)、コマンド: [`docs/cli.md`](docs/cli.md)。
-
 ## 文書
 
-- フォーマット: [`spec/format.md`](spec/format.md)、コレクション: [`spec/collection.md`](spec/collection.md)
+- フォーマット: [`spec/format.md`](spec/format.md)
 - 設計と決めたこと: [`docs/design.md`](docs/design.md)、運用上の前提: [`docs/operations.md`](docs/operations.md)
 - 実測: [`docs/benchmark.md`](docs/benchmark.md)、[`docs/benchmark-compare.md`](docs/benchmark-compare.md)
 - 計画と状態: [`docs/roadmap.md`](docs/roadmap.md)

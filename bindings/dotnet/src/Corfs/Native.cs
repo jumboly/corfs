@@ -55,7 +55,6 @@ namespace Corfs
         internal const int Ok = 0;
         internal const int NotFound = 1;
         internal const int KindNone = 0;
-        internal const ulong Unknown = ulong.MaxValue;
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern uint corfs_abi_version();
@@ -71,15 +70,6 @@ namespace Corfs
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int corfs_archive_open_url(byte* url, UIntPtr urlLen, out ArchiveHandle archive);
-
-        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int corfs_collection_open_mapped(byte* path, UIntPtr pathLen, out ArchiveHandle archive);
-
-        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int corfs_collection_open_unmapped(byte* path, UIntPtr pathLen, out ArchiveHandle archive);
-
-        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern int corfs_collection_open_url(byte* url, UIntPtr urlLen, out ArchiveHandle archive);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void corfs_archive_close(IntPtr archive);

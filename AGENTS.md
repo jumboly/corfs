@@ -6,12 +6,11 @@ CORFS (Cloud Optimized Read-Only File Store) は、大量の不変ファイル�
 ## 読む順番
 
 1. `spec/format.md` — バイナリフォーマット（契約。実装より優先）
-   - `spec/collection.md` — コレクション（複数のアーカイブを 1 つとして読む）のマニフェストの仕様（契約。実装より優先）
 2. `docs/design.md` — アーキテクチャ、決定事項と理由、不採用案、現状と次のタスク
 3. `docs/roadmap.md` — 現在の状態、保留事項、今後の順位（**作業を再開するときは、まず冒頭の「現在の状態と保留事項」を読む**）
 4. `docs/benchmark.md` — 実測結果
 
-個別の計画: `docs/gdal-vsi-plan.md`、`docs/viewer-plan.md`、`docs/mount-plan.md`、`docs/tile-collection.md`。
+個別の計画: `docs/gdal-vsi-plan.md`、`docs/viewer-plan.md`、`docs/mount-plan.md`、`docs/split-archives.md`。
 
 ## 守ること
 

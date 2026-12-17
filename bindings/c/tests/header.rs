@@ -24,14 +24,13 @@ fn run_smoke(std: Std) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     common::build(dir, "test.corfs");
-    common::build_collection(dir);
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c/smoke.c");
     let exe = common::compile(dir, &src, std, &[]);
 
     // A relative archive path: argv is not UTF-8 on Windows (the ANSI code page), and
     // the temporary directory's name could be anything.
     let out = Command::new(&exe)
-        .args(["test.corfs", "c.corfs.json"])
+        .arg("test.corfs")
         .current_dir(dir)
         .output()
         .unwrap();
@@ -53,10 +52,6 @@ fn run_smoke(std: Std) {
          F b.txt 3\n\
          D sub 0\n\
          after a.txt: empty.bin\n\
-         D big 0\n\
-         D dir 0\n\
-         D extra 0\n\
-         collection ok\n\
          ok\n"
     );
     assert_eq!(stdout, expected);

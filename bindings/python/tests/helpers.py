@@ -46,10 +46,8 @@ def cli() -> str:
     return path
 
 
-def run_cli(*args: str | os.PathLike[str], cwd: Path | None = None) -> str:
-    res = subprocess.run(
-        [cli(), *map(str, args)], cwd=cwd, capture_output=True, text=True, encoding="utf-8"
-    )
+def run_cli(*args: str | os.PathLike[str]) -> str:
+    res = subprocess.run([cli(), *map(str, args)], capture_output=True, text=True, encoding="utf-8")
     if res.returncode != 0:
         raise AssertionError(f"corfs {args} failed: {res.stderr}")
     return res.stdout
@@ -78,43 +76,10 @@ class Tree:
         for k in range(1, len(parts)):
             self.dirs.add("/".join(parts[:k]))
 
-    def subtree(self, top: str) -> Tree:
-        """Everything at or below ``top`` (full paths kept)."""
-        t = Tree()
-        for p, d in self.files.items():
-            if covers(top, p):
-                t.add_file(p, d)
-        for p in self.dirs:
-            if covers(top, p):
-                t.add_dir(p)
-        return t
-
-    def without(self, top: str) -> Tree:
-        t = Tree()
-        for p, d in self.files.items():
-            if not covers(top, p):
-                t.add_file(p, d)
-        for p in self.dirs:
-            if not covers(top, p):
-                t.add_dir(p)
-        return t
-
     def folded(self) -> Tree:
         """What a case-insensitive archive of this tree holds: every path lower-cased
         (ASCII only), the original spelling gone (``spec/format.md`` section 6.4)."""
         return Tree({fold(p): d for p, d in self.files.items()}, {fold(p) for p in self.dirs})
-
-    def merged(self, other: Tree) -> Tree:
-        t = Tree(dict(self.files), set(self.dirs))
-        for p, d in other.files.items():
-            t.add_file(p, d)
-        for p in other.dirs:
-            t.add_dir(p)
-        return t
-
-
-def covers(top: str, p: str) -> bool:
-    return top == "" or p == top or p.startswith(top + "/")
 
 
 def fold(s: str) -> str:
@@ -394,17 +359,33 @@ def range_server(root: Path) -> Iterator[RangeServer]:
 
 
 class CountingSource:
-    """Wraps a source and counts reads (each one a request for a remote store)."""
+    """Wraps a source and counts reads (each one a request for a remote store).
 
-    def __init__(self, inner: corfs.RangeSource, log: list[tuple[int, int]] | None = None) -> None:
+    With ``head``, the first read of an open returns at most that many bytes. The test
+    archives are smaller than that read (64 KiB) and would arrive whole with it, after
+    which nothing is read; tests that look at what is read pass ``head``. A real source
+    returns the whole head asked for; this bends that on purpose, in a way the reader
+    accepts because the inner source knows the length (by the time it is asked).
+    """
+
+    def __init__(
+        self,
+        inner: corfs.RangeSource,
+        log: list[tuple[int, int]] | None = None,
+        *,
+        head: int | None = None,
+    ) -> None:
         self.inner = inner
         self.log: list[tuple[int, int]] = [] if log is None else log
+        self.head = head
 
     def read_range(self, offset: int, length: int) -> bytes:
         self.log.append((offset, length))
         return self.inner.read_range(offset, length)
 
     def read_head(self, length: int) -> bytes:
+        if self.head is not None:
+            length = min(length, self.head)
         self.log.append((0, length))
         return self.inner.read_head(length)
 

@@ -41,52 +41,6 @@ pub fn build(root: &Path, name: &str) -> PathBuf {
     dst
 }
 
-/// A collection of three rows that do not overlap, with its manifest written to
-/// `root/c.corfs.json`; returns the manifest's path. Rows `big` and `dir` both name
-/// `part.corfs`, which holds those two directories of the tree [`build`] makes (and
-/// nothing else, as an archive of a collection must), and row `extra` names
-/// `extra.corfs`, which holds `extra/x.txt` = "xx".
-pub fn build_collection(root: &Path) -> PathBuf {
-    let part = root.join("part-src");
-    let w = |p: &str, data: &[u8]| {
-        let p = part.join(p);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, data).unwrap();
-    };
-    w("dir/b.txt", b"bee");
-    w("dir/sub/c.txt", &c_txt());
-    for i in 0..BIG {
-        w(&format!("big/f{i:04}.txt"), format!("{i}").as_bytes());
-    }
-    pack_dir(&part, &root.join("part.corfs"), WriteOptions::default()).unwrap();
-    let src = root.join("extra-src/extra");
-    fs::create_dir_all(&src).unwrap();
-    fs::write(src.join("x.txt"), b"xx").unwrap();
-    pack_dir(
-        &root.join("extra-src"),
-        &root.join("extra.corfs"),
-        WriteOptions::default(),
-    )
-    .unwrap();
-    let row = |path: &str, archive: &str| {
-        let a = corfs::Archive::open_mapped(&root.join(archive)).unwrap();
-        let h = a.header().unwrap();
-        format!(
-            r#"{{"path": "{path}", "archive": "{archive}", "size": {}, "root_crc32c": {}}}"#,
-            h.archive_length, h.root.crc32c
-        )
-    };
-    let text = format!(
-        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": false, "rows": [{}, {}, {}]}}"#,
-        row("big", "part.corfs"),
-        row("dir", "part.corfs"),
-        row("extra", "extra.corfs")
-    );
-    let m = root.join("c.corfs.json");
-    fs::write(&m, text).unwrap();
-    m
-}
-
 pub fn c_txt() -> Vec<u8> {
     (0..1000u32).map(|i| (i % 251) as u8).collect()
 }
@@ -113,8 +67,8 @@ pub fn last_error() -> String {
         .to_owned()
 }
 
-/// A minimal HTTP/1.1 server for one object with `Range` support (200 with all of it
-/// without `Range`), one request per connection. Counts requests.
+/// A minimal HTTP/1.1 server for one object with `Range` support, one request per
+/// connection. Counts requests.
 pub fn serve(data: Vec<u8>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/t.corfs", listener.local_addr().unwrap());
@@ -152,14 +106,6 @@ fn respond(stream: TcpStream, data: &[u8]) {
     }
     let total = data.len() as u64;
     let mut w = stream;
-    // A plain GET (a collection manifest's) is answered whole, as any server does.
-    if range.is_none() {
-        let head =
-            format!("HTTP/1.1 200 X\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
-        let _ = w.write_all(head.as_bytes());
-        let _ = w.write_all(data);
-        return;
-    }
     let parsed = range.as_deref().and_then(|r| {
         let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
         Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))

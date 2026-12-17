@@ -221,16 +221,55 @@ impl Src {
     }
 
     /// Opens with a first request for the header only: test archives are smaller than
-    /// the default first request and would arrive whole with it, after which nothing
+    /// the first request of an open and would arrive whole with it, after which nothing
     /// is fetched, while these tests look at what is.
     pub fn open(&self) -> Archive {
-        let opts = RemoteOptions {
-            open_prefix_bytes: 64,
-            ..RemoteOptions::default()
-        };
-        let a = Archive::open_remote(self.clone(), opts).unwrap();
+        let len = self.0.data.len() as u64;
+        let a = Archive::open_remote(
+            Capped::header_only(self.clone(), len),
+            RemoteOptions::default(),
+        )
+        .unwrap();
         self.take_log();
         a
+    }
+}
+
+/// A source whose open returns at most `cap` bytes, and tells the object's length so
+/// that the short answer is not taken for the whole object. The test archives are
+/// smaller than the first request of an open (64 KiB) and would arrive whole with it,
+/// after which nothing is fetched; tests that look at what is fetched open through
+/// this. A real source returns the whole prefix asked for; this one bends that on
+/// purpose, in a way the reader accepts because the length is known.
+pub struct Capped<S> {
+    inner: S,
+    cap: u64,
+    len: u64,
+}
+
+impl<S: RangeSource> Capped<S> {
+    pub fn new(inner: S, cap: u64, len: u64) -> Capped<S> {
+        Capped { inner, cap, len }
+    }
+
+    /// The first request of an open reaches the 64-byte header only.
+    pub fn header_only(inner: S, len: u64) -> Capped<S> {
+        Capped::new(inner, 64, len)
+    }
+}
+
+impl<S: RangeSource> RangeSource for Capped<S> {
+    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.read_range(offset, len)
+    }
+
+    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
+        self.inner
+            .read_range(0, max_len.min(self.cap).min(self.len))
+    }
+
+    fn total_len(&self) -> Option<u64> {
+        Some(self.len)
     }
 }
 

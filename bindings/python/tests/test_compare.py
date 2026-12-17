@@ -22,8 +22,7 @@ def check_archive(a: corfs.Archive, t: Tree, ci: bool, seed: int) -> None:
     assert a.case_insensitive == ci
     if ci:
         t = t.folded()
-    if a.collection_rows is None:
-        assert a.file_count == len(t.files)
+    assert a.file_count == len(t.files)
 
     for path, data in t.files.items():
         q = random_case(rng, path) if ci else path

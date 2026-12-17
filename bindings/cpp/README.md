@@ -53,8 +53,7 @@ int main() {
 | 名前 | 内容 |
 |---|---|
 | `archive::open_mapped(path)` / `archive::open_unmapped(path)` / `archive::open_url(url)` | アーカイブを開く（パスは全 OS で UTF-8）。`open_unmapped` は mmap せず位置指定読み出しで読む |
-| `archive::open_collection_mapped(path)` / `open_collection_unmapped(path)` / `open_collection_url(url)` | コレクション（`spec/collection.md`）のマニフェストを開く。戻り値は同じ `archive` で、ほかの関数はそのまま使える。異なるアーカイブが 128 個より多ければ、開いたままにするのは 128 個まで（最近使っていないものから閉じ、使うときに開き直す）。`file` は自分のアーカイブを保つので `file::data()` は有効なまま |
-| `archive::info()` | `archive_info { file_count, archive_size, case_insensitive }`。コレクションでは `file_count`・`archive_size` が空の `std::optional` |
+| `archive::info()` | `archive_info { file_count, archive_size, case_insensitive }` |
 | `archive::stat(path)` | `std::optional<stat_info { kind, size }>` |
 | `archive::open_file(path)` | `std::optional<file>`（ディレクトリのときも空） |
 | `archive::list(dir = "", kinds = list_kinds::all)` | `listing`（入力範囲。要素は `entry { kind, name, size }`） |

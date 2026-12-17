@@ -10,21 +10,14 @@ export interface ArchiveInfo {
   path: string;
   /** Opened by URL: browsing works; verify, extract and search do not. */
   remote: boolean;
-  /** Verify, extract and search are available: a single local archive (not remote, not a collection). */
-  scannable: boolean;
-  /**
-   * The manifest's row count when a CORFS collection is open (several archives read as one); null for a single
-   * archive. The header facts below are null for a collection (counting them would open every archive).
-   */
-  collectionRows: number | null;
-  fileCount: number | null;
-  archiveLength: number | null;
-  blockCount: number | null;
+  fileCount: number;
+  archiveLength: number;
+  blockCount: number;
   caseInsensitive: boolean;
-  rootOffset: number | null;
-  rootLength: number | null;
+  rootOffset: number;
+  rootLength: number;
   /** Root table plus every index block. */
-  indexBytes: number | null;
+  indexBytes: number;
   /** Identity of the file when opened; given back to `openArchive` to reopen only the same file. */
   fingerprint: string;
   /** `/vsicorfs/<archive>`; null when no GDAL path can name this file. */
