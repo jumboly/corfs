@@ -302,7 +302,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         }
         Cmd::List { archive, dir: None } => {
             let a = open(&archive)?;
-            if a.can_scan() {
+            if a.is_mapped() {
                 let mut entries = a.entries()?;
                 while let Some(e) = entries.next()? {
                     if let Entry::File { path, .. } = e {

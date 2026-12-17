@@ -50,7 +50,7 @@ namespace Corfs
     internal static unsafe class Native
     {
         private const string Lib = "corfs_c";
-        private const uint AbiVersion = 2;
+        private const uint AbiVersion = 1;
 
         internal const int Ok = 0;
         internal const int NotFound = 1;

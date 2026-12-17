@@ -254,15 +254,14 @@ class Archive:
         headers: dict[str, str] | None = None,
         verify_files: bool = True,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
-        prefix_bytes: int = C.DEFAULT_PREFIX_BYTES,
         max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open an archive over HTTP(S) Range requests (standard library only).
 
-        One request to open (two if the root table is not in the first
-        ``prefix_bytes``); a lookup fetches at most one index block (CRC-checked,
-        cached); ``get`` is one more request. An archive no longer than
-        ``prefix_bytes`` arrives whole with the first request and needs no more.
+        One request to open (two if the root table is not in the first 64 KiB); a
+        lookup fetches at most one index block (CRC-checked, cached); ``get`` is one
+        more request. An archive no longer than 64 KiB arrives whole with the first
+        request and needs no more.
         ``max_root_bytes`` as for :meth:`open_unmapped`.
         """
         source = HttpSource(url, timeout=timeout, headers=headers)
@@ -270,7 +269,6 @@ class Archive:
             source,
             verify_files=verify_files,
             cache_bytes=cache_bytes,
-            prefix_bytes=prefix_bytes,
             max_root_bytes=max_root_bytes,
         )
 
@@ -281,13 +279,11 @@ class Archive:
         *,
         verify_files: bool = True,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
-        prefix_bytes: int = C.DEFAULT_PREFIX_BYTES,
         max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open an archive from any :class:`RangeSource` (the archive closes it when done)."""
         core = C.open_source(
             source,
-            prefix_bytes=prefix_bytes,
             max_root_bytes=max_root_bytes,
             cache=C.BlockCache(cache_bytes),
             verify_files=verify_files,

@@ -103,7 +103,7 @@ fn info(
     let h = archive.header();
     ArchiveInfo {
         path,
-        remote: !archive.can_scan(),
+        remote: !archive.is_mapped(),
         file_count: archive.file_count(),
         archive_length: h.archive_length,
         block_count: archive.block_count(),

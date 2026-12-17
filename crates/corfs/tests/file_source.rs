@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Src, Tree, blocks, dirs, pack, random_tree, swap_case};
+use common::{Capped, Src, Tree, blocks, dirs, pack, random_tree, swap_case};
 use corfs::remote::{FileSource, RangeSource, RemoteOptions};
 use corfs::{Archive, Error, FormatError, Kind, Result, Stat};
 use std::fs;
@@ -22,11 +22,9 @@ fn open_unmapped(path: &Path) -> Result<Archive> {
 /// are smaller than the default first read and would be held whole from the open on,
 /// so that nothing after it would read the file.
 fn open_fetching(path: &Path) -> Archive {
-    let opts = RemoteOptions {
-        open_prefix_bytes: 64,
-        ..RemoteOptions::default()
-    };
-    Archive::open_remote(FileSource::open(path).unwrap(), opts).unwrap()
+    let len = fs::metadata(path).unwrap().len();
+    let src = Capped::header_only(FileSource::open(path).unwrap(), len);
+    Archive::open_remote(src, RemoteOptions::default()).unwrap()
 }
 
 /// Every listing of `dir` through `list`, both kinds and each kind alone.
@@ -52,7 +50,7 @@ fn assert_agrees(t: &Tree, case_insensitive: bool) {
     let p = pack(t, case_insensitive, 256);
     let mapped = &p.archive;
     let a = open_unmapped(&p.path).unwrap();
-    assert!(mapped.can_scan() && !a.can_scan());
+    assert!(mapped.is_mapped() && !a.is_mapped());
     assert_eq!(a.header(), mapped.header());
     assert_eq!(a.block_count(), mapped.block_count());
     for (path, data) in t {
@@ -347,19 +345,16 @@ fn read_counts() {
         .find_map(|(k, v)| v.as_ref().filter(|d| !d.is_empty()).map(|d| (k, d)))
         .unwrap();
     // Smaller than the first read: one read in all, the open's.
-    assert!(len < RemoteOptions::default().open_prefix_bytes);
+    assert!(len < 64 << 10);
     let a = Archive::open_remote(src, RemoteOptions::default()).unwrap();
     assert_eq!(a.get(path).unwrap().as_deref(), Some(data.as_slice()));
     assert_eq!(n(), 1, "open + get of an archive read whole");
 
     // A first read of the header and the front root only: then blocks and data are read.
     let root_end = a.header().root.end().unwrap();
-    let opts = RemoteOptions {
-        open_prefix_bytes: root_end,
-        ..RemoteOptions::default()
-    };
     let src = Counted(FileSource::open(&p.path).unwrap(), reads.clone());
-    let a = Archive::open_remote(src, opts).unwrap();
+    let a =
+        Archive::open_remote(Capped::new(src, root_end, len), RemoteOptions::default()).unwrap();
     assert_eq!(n(), 1, "open");
     a.stat(path).unwrap().unwrap();
     assert_eq!(n(), 1, "cold lookup: one index block");

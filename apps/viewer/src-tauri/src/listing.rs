@@ -168,7 +168,7 @@ pub fn seek(a: &corfs::Archive, dir: &str, kind: Kind, prefix: &str) -> AppResul
     }
     // Folded here rather than left to the library, because the result is compared with
     // the stored (folded) names below and the exact name `p` must be the stored one.
-    let p = if a.is_case_insensitive() {
+    let p = if a.header().case_insensitive {
         prefix.to_ascii_lowercase()
     } else {
         prefix.to_owned()

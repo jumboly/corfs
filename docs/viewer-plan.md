@@ -238,7 +238,7 @@ WKWebView で確かめたのは自己診断の項目（`apps/viewer/README.md`�
 - 機能（決定 3・4）: 決定のとおり。補足:
   - アプリ側では `registry::Opened.archive` を `corfs::Archive`（ローカルとリモートで同じ型）にし、一覧・並べ替え・位置決めはこれを受け取る。
     ファイル本体は `open_file` が返す `File` の `read_at` で、求められた範囲だけを読む。
-  - 検証・取り出し・検索のコマンドは `source::local()`（当時は `Archive::is_local()`、現在は `Archive::can_scan()` で判定）を通り、リモートでは `not_for_remote` で断る。画面では「ツール」の 3 項目とフォルダーの「ここを取り出す…」を無効にして
+  - 検証・取り出し・検索のコマンドは `source::local()`（当時は `Archive::is_local()`、現在は `Archive::is_mapped()` で判定）を通り、リモートでは `not_for_remote` で断る。画面では「ツール」の 3 項目とフォルダーの「ここを取り出す…」を無効にして
     「リモートのアーカイブでは使えません」を添え、検索欄を無効にする。
   - GDAL 用のパス: `gdal::prefix("/vsicurl/<URL>")`。規則は `bindings/gdal/README.md` のとおりで、通常は `/vsicorfs//vsicurl/https://…/a.corfs/…`、
     クエリがある・ホスト名やディレクトリ名が `.corfs` で終わる・拡張子が無いときは `/vsicorfs/{/vsicurl/…}/…`。GDAL で実際に開けるかは確かめていない。
@@ -281,7 +281,7 @@ GDAL 用パス）、vitest、svelte-check、Playwright（モックのリモー�
 実際のインターネット上のサーバー（HTTPS・CDN・S3 の署名付き URL）では試していない。ダイアログでの入力、メニュー、統計の表示の更新は WKWebView では自動で確かめていない（Chromium のモックのみ）。
 
 **CORFS コレクション**（2026-12-13 に `.json` のマニフェストを開く機能を足したが、2026-12-17 にライブラリのコレクションとともに削除した。#13、`docs/design.md` 7 節）。
-「開く」の対象は再び `.corfs` のアーカイブだけで、検証・取り出し・検索の無効化は `Archive::can_scan()`（リモートのとき）だけで決まる。
+「開く」の対象は再び `.corfs` のアーカイブだけで、検証・取り出し・検索の無効化は `Archive::is_mapped()`（リモートのとき）だけで決まる。
 
 ### 段階 4: 配布
 

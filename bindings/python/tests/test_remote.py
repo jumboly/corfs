@@ -30,12 +30,10 @@ def tile_tree(n: int = 16) -> Tree:
     return t
 
 
-def counted(
-    path: Path, prefix_bytes: int = 64 * 1024
-) -> tuple[corfs.Archive, list[tuple[int, int]]]:
+def counted(path: Path, head: int | None = None) -> tuple[corfs.Archive, list[tuple[int, int]]]:
     log: list[tuple[int, int]] = []
-    source = CountingSource(corfs.FileSource(path), log)
-    a = corfs.Archive.open_remote(source, prefix_bytes=prefix_bytes)
+    source = CountingSource(corfs.FileSource(path), log, head=head)
+    a = corfs.Archive.open_remote(source)
     return a, log
 
 
@@ -75,18 +73,18 @@ def test_request_counts(tmp_path: Path) -> None:
 
 def test_request_counts_root_at_the_end(tmp_path: Path) -> None:
     # The golden fixture keeps its root at the end: one more read to open when the
-    # first read does not reach it (the fixtures are smaller than the default prefix).
-    a, log = counted(FIXTURES / "v1.corfs", prefix_bytes=1024)
+    # first read does not reach it (the fixtures are smaller than the first read).
+    a, log = counted(FIXTURES / "v1.corfs", head=1024)
     assert len(log) == 2
     a.close()
-    a, log = counted(FIXTURES / "v1-front-root.corfs", prefix_bytes=1024)
+    a, log = counted(FIXTURES / "v1-front-root.corfs", head=1024)
     assert len(log) == 1
     a.close()
 
 
 def test_small_prefix_needs_a_second_read(tmp_path: Path) -> None:
     path = pack(tile_tree(4), tmp_path / "small.corfs")
-    a, log = counted(path, prefix_bytes=64)
+    a, log = counted(path, head=64)
     assert len(log) == 2
     assert a.get("readme.txt") == b"tiles\n"
     a.close()
@@ -112,7 +110,7 @@ def test_whole_archive_in_the_first_read_is_reused(tmp_path: Path) -> None:
     assert len(log) == 1
     a.close()
     for prefix, gets in ((size, 0), (size - 1, 2)):
-        a, log = counted(path, prefix_bytes=prefix)
+        a, log = counted(path, head=prefix)
         log.clear()
         assert a.get("d/b") == b"bb"
         assert len(log) == gets, prefix
@@ -128,7 +126,7 @@ def test_listing_ends_without_the_block_past_the_range(tmp_path: Path) -> None:
     for p in ("0", "a", "b/f", "c/f"):
         t.add_file(p, p.encode())
     path = pack(t, tmp_path / "t.corfs", block_size=1)
-    a, log = counted(path, prefix_bytes=64)
+    a, log = counted(path, head=64)
     log.clear()
     assert [e.name for e in a.list("b", kinds=corfs.ListKinds.FILES)] == ["f"]
     assert len(log) == 2  # was 3
@@ -191,7 +189,7 @@ def test_http_errors(tmp_path: Path) -> None:
         s.mode = "ok"
         # The header only at open: the archive would otherwise arrive whole, and the
         # get would need no response to compare.
-        a = corfs.Archive.open_url(s.url(path), prefix_bytes=64)
+        a = corfs.Archive.open_remote(CountingSource(corfs.HttpSource(s.url(path)), head=64))
         s.mode = "changed"  # the object's length differs from one response to the next
         with pytest.raises(corfs.RemoteError):
             a.get("readme.txt")
@@ -240,7 +238,9 @@ def test_http_does_not_mix_versions(tmp_path: Path) -> None:
             s.if_match.clear()
             # A prefix of only the header, so that the reads after the first one are
             # requests of their own (the whole archive would fit in the default one).
-            with corfs.Archive.open_url(s.url(served), prefix_bytes=64) as a:
+            with corfs.Archive.open_remote(
+                CountingSource(corfs.HttpSource(s.url(served)), head=64)
+            ) as a:
                 f = a.open_file("f")
                 assert f is not None
                 with f:
@@ -276,7 +276,9 @@ def test_http_does_not_mix_versions(tmp_path: Path) -> None:
         served.write_bytes(a_bytes)
         s.etag = None
         s.if_match.clear()
-        with corfs.Archive.open_url(s.url(served), prefix_bytes=64) as a:
+        with corfs.Archive.open_remote(
+            CountingSource(corfs.HttpSource(s.url(served)), head=64)
+        ) as a:
             f = a.open_file("f")
             assert f is not None
             with f:

@@ -20,7 +20,7 @@ pub use http::HttpSource;
 
 use crate::index::{self, Index};
 use crate::{Error, Result};
-use corfs_core::{Extent, HEADER_LEN, Header, MAX_BLOCK_LEN, Table, crc32c};
+use corfs_core::{Extent, Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -41,7 +41,7 @@ pub trait RangeSource: Send + Sync {
     }
 }
 
-/// What `open` fetches first by default. The standard writer puts the root right after
+/// What `open` fetches first. The standard writer puts the root right after
 /// the header when it fits its reservation, so roots up to about this size (archives up
 /// to a few million entries with 64 KiB blocks) need no second request. A larger prefix
 /// would spare the second request for bigger roots but costs transfer on every open.
@@ -64,12 +64,6 @@ pub struct RemoteOptions {
     /// network's latency and bandwidth; the default (64 KiB) is a guess that has not
     /// been validated by timing. 0 still merges files that are directly adjacent.
     pub merge_gap_bytes: u64,
-    /// Bytes fetched by the first request of an open, which yields the header and,
-    /// when the root lies at the front and within them, the root table (otherwise one
-    /// more request fetches the rest of the root). At least the 64-byte header is
-    /// always fetched. An archive no longer than this arrives whole and is then read
-    /// from those bytes (held while open) without further requests. Default 64 KiB.
-    pub open_prefix_bytes: u64,
 }
 
 impl Default for RemoteOptions {
@@ -78,7 +72,6 @@ impl Default for RemoteOptions {
             block_cache_bytes: 64 << 20,
             max_root_bytes: 256 << 20,
             merge_gap_bytes: 64 << 10,
-            open_prefix_bytes: OPEN_PREFIX,
         }
     }
 }
@@ -90,7 +83,7 @@ pub(crate) struct Remote {
     root: Vec<u8>,
     /// The whole archive, when the open's first request returned all of it: every later
     /// read is served from here instead of the source (and checked as a fetched one
-    /// would be). At most `open_prefix_bytes`, kept only in that case, so a large
+    /// would be). At most the first request of an open (64 KiB), kept only in that case, so a large
     /// archive holds nothing more than before. Index blocks read from it still go
     /// through the block cache, so they may be held twice; that copy stays within the
     /// cache's budget like any fetched block. Not caching them would mean checking a
@@ -102,17 +95,16 @@ pub(crate) struct Remote {
 
 impl Remote {
     pub(crate) fn open(source: Box<dyn RangeSource>, opts: RemoteOptions) -> Result<Remote> {
-        let want = opts.open_prefix_bytes.max(HEADER_LEN as u64);
-        let prefix = source.read_prefix(want)?;
+        let prefix = source.read_prefix(OPEN_PREFIX)?;
         let got = prefix.len() as u64;
-        if got > want {
+        if got > OPEN_PREFIX {
             return Err(Error::Remote(format!(
-                "range source returned {got} bytes for a prefix of at most {want}"
+                "range source returned {got} bytes for a prefix of at most {OPEN_PREFIX}"
             )));
         }
         let header = Header::parse(&prefix)?;
         // A short prefix is the whole object, which gives its length for free.
-        let whole = (got < want).then_some(got);
+        let whole = (got < OPEN_PREFIX).then_some(got);
         if source
             .total_len()
             .or(whole)

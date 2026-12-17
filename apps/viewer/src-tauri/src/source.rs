@@ -11,7 +11,7 @@ use corfs::{Archive, File};
 
 /// `a` if it is local, for the operations that scan it whole.
 pub fn local(a: &Archive) -> AppResult<&Archive> {
-    if a.can_scan() {
+    if a.is_mapped() {
         Ok(a)
     } else {
         Err(AppError::new(

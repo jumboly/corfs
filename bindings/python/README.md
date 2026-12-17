@@ -101,7 +101,7 @@ with corfs.Archive.open_mapped("dataset.corfs") as a:   # URL なら Archive.ope
       def size(self) -> int | None: ...                              # 全長（分からなければ None）
   ```
 
-`open_unmapped`・`open_url`・`open_remote` は `cache_bytes`（インデックスブロックのキャッシュ、既定 64 MiB）と `prefix_bytes`（開くときに先頭を読む量、既定 64 KiB）を受け取る。
+`open_unmapped`・`open_url`・`open_remote` は `cache_bytes`（インデックスブロックのキャッシュ、既定 64 MiB）を受け取る。開くときは先頭 64 KiB を読む。
 また、開いている間ルートテーブルをメモリに持つので、ルートテーブルが `max_root_bytes`（既定 256 MiB。Rust の `RemoteOptions::max_root_bytes` と同じ）より大きいアーカイブは
 `CorruptError` で拒否する（`corfs pack`・`merge` はこれを超えると警告する）。`open_mapped` には上限が無い。
 

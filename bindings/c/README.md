@@ -100,7 +100,6 @@ int main(void) {
 `CORFS_ABI_VERSION`（= `corfs_abi_version()`）は互換でない変更のときだけ上げる: 関数の削除、引数・意味の変更、定数の付け替え、上の規則の緩和。
 関数や定数（エラーコードを含む）の追加では上げない。利用側は読み込み時に `corfs_abi_version() == CORFS_ABI_VERSION` を確かめる。
 版 1 は最初に公開する時点の形であり、それまでの変更（開く関数の改名など）では上げていない。
-版 2 でコレクションの関数（`corfs_collection_open_*`）と `CORFS_UNKNOWN` を削除した。
 
 ## 入れていないもの
 

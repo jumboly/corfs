@@ -41,11 +41,11 @@ pub fn merge(
             name: p.display().to_string(),
         });
     }
-    let ci = source.inputs[0].archive.is_case_insensitive();
+    let ci = source.inputs[0].archive.header().case_insensitive;
     if let Some(other) = source
         .inputs
         .iter()
-        .find(|i| i.archive.is_case_insensitive() != ci)
+        .find(|i| i.archive.header().case_insensitive != ci)
     {
         let with = |ci| if ci { "with" } else { "without" };
         return Err(Error::InvalidInput(format!(

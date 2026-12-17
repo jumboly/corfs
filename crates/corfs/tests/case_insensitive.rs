@@ -352,12 +352,23 @@ fn extract_writes_lower_case_names() {
     assert_eq!(names, ["a", "readme"]);
 }
 
-/// The first request of an open asks for the header only: these archives are smaller
-/// than the default prefix and would arrive whole, leaving no block to fetch.
-fn header_only() -> RemoteOptions {
-    RemoteOptions {
-        open_prefix_bytes: 64,
-        ..RemoteOptions::default()
+/// `Mem` with the first request of an open returning the header only: these archives
+/// are smaller than that request (64 KiB) and would arrive whole, leaving no block to
+/// fetch. A real source returns the whole prefix asked for; this one bends that on
+/// purpose, in a way the reader accepts because it tells the object's length.
+struct HeaderOnly(Mem);
+
+impl RangeSource for HeaderOnly {
+    fn read_range(&self, offset: u64, len: u64) -> corfs::Result<Vec<u8>> {
+        self.0.read_range(offset, len)
+    }
+
+    fn read_prefix(&self, max_len: u64) -> corfs::Result<Vec<u8>> {
+        self.0.read_range(0, max_len.min(64))
+    }
+
+    fn total_len(&self) -> Option<u64> {
+        Some(self.0.0.0.len() as u64)
     }
 }
 
@@ -394,7 +405,8 @@ fn block_first_keys_are_found_in_any_case() {
         assert_eq!(paths.len(), items.len() + 2, "{bs}: {paths:?}"); // + dirs x, x/a.B
         for (p, is_file) in &paths {
             for q in variants(p) {
-                let fresh = Archive::open_remote(src.clone(), header_only()).unwrap();
+                let fresh = Archive::open_remote(HeaderOnly(src.clone()), RemoteOptions::default())
+                    .unwrap();
                 src.take();
                 if *is_file {
                     assert!(local.get(&q).unwrap().is_some(), "{bs} {q}");
@@ -416,7 +428,8 @@ fn block_first_keys_are_found_in_any_case() {
         // Request counts as in a case-sensitive archive: open 2 (header, then the root
         // at the end), cold file 2, warm 1.
         for (p, _) in paths.iter().filter(|(_, f)| *f) {
-            let fresh = Archive::open_remote(src.clone(), header_only()).unwrap();
+            let fresh =
+                Archive::open_remote(HeaderOnly(src.clone()), RemoteOptions::default()).unwrap();
             assert_eq!(src.take().len(), 2, "open");
             fresh.get(&p.to_ascii_uppercase()).unwrap().unwrap();
             assert_eq!(src.take().len(), 2, "{bs} cold get {p}");
@@ -628,7 +641,7 @@ fn remote_full_listing_fetches_blocks_not_directories() {
     let dst = tmp.path().join("l.corfs");
     write(&dst, ci(256), &items);
     let src = Mem::new(fs::read(&dst).unwrap());
-    let a = Archive::open_remote(src.clone(), header_only()).unwrap();
+    let a = Archive::open_remote(HeaderOnly(src.clone()), RemoteOptions::default()).unwrap();
     src.take();
     fn walk(a: &Archive, dir: &str, n: &mut usize) {
         for e in a.read_dir(dir).unwrap() {

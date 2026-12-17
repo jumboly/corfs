@@ -23,7 +23,6 @@ import fsspec
 from fsspec.spec import AbstractFileSystem
 
 from ._archive import Archive, Kind
-from ._core import DEFAULT_PREFIX_BYTES
 from ._errors import UnsupportedError
 from ._source import FsspecSource
 
@@ -44,9 +43,7 @@ def open_on(fs: Any, path: str, *, mapped: bool = False, verify_files: bool = Tr
         local = fs._strip_protocol(path)
         open_a = Archive.open_mapped if mapped else Archive.open_unmapped
         return open_a(local, verify_files=verify_files)
-    return Archive.open_remote(
-        FsspecSource(fs, path), verify_files=verify_files, prefix_bytes=DEFAULT_PREFIX_BYTES
-    )
+    return Archive.open_remote(FsspecSource(fs, path), verify_files=verify_files)
 
 
 class CorfsFileSystem(AbstractFileSystem):  # type: ignore[misc]

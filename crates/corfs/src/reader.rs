@@ -21,7 +21,7 @@ use std::sync::Arc;
 /// `Clone` is cheap (an `Arc`), and the value is `Send + Sync`, so threads can share it.
 /// Lookups, listings and reads work the same way on both; whole-archive scans
 /// ([`entries`](Self::entries), [`verify`](Self::verify), extraction, diff) need a
-/// memory-mapped archive ([`can_scan`](Self::can_scan)) and fail with
+/// memory-mapped archive ([`is_mapped`](Self::is_mapped)) and fail with
 /// [`Error::Unsupported`] otherwise.
 ///
 /// **Local:** lookups take no locks and check no CRCs; call [`verify`](Self::verify)
@@ -105,18 +105,12 @@ impl Archive {
     /// [`verify`](Self::verify), extraction, diff, merge), and [`get`](Self::get) and
     /// [`File::as_bytes`] lend the mapped bytes without copying. The scans read every
     /// index block, which through range requests would cost a request per block.
-    pub fn can_scan(&self) -> bool {
+    pub fn is_mapped(&self) -> bool {
         matches!(self.backend, Backend::Local(_))
     }
 
     pub fn header(&self) -> &Header {
         with_index!(self, ix => ix.header())
-    }
-
-    /// Whether paths are stored in ASCII lower case and looked up ignoring ASCII case
-    /// (spec/format.md §6.4).
-    pub fn is_case_insensitive(&self) -> bool {
-        self.header().case_insensitive
     }
 
     pub fn file_count(&self) -> u64 {

@@ -107,8 +107,8 @@ def test_listing_starts_in_the_block_before_the_matching_root_key(
     # With the first read reaching only the header, the blocks the listing reads are
     # visible: the one before root key j is among them.
     log: list[tuple[int, int]] = []
-    source = CountingSource(corfs.FileSource(copy), log)
-    with corfs.Archive.open_remote(source, prefix_bytes=64) as a:
+    source = CountingSource(corfs.FileSource(copy), log, head=64)
+    with corfs.Archive.open_remote(source) as a:
         log.clear()
         names = [e.name for e in a.list("n", kinds=corfs.ListKinds.FILES)]
         assert names == want

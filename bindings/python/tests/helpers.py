@@ -359,17 +359,33 @@ def range_server(root: Path) -> Iterator[RangeServer]:
 
 
 class CountingSource:
-    """Wraps a source and counts reads (each one a request for a remote store)."""
+    """Wraps a source and counts reads (each one a request for a remote store).
 
-    def __init__(self, inner: corfs.RangeSource, log: list[tuple[int, int]] | None = None) -> None:
+    With ``head``, the first read of an open returns at most that many bytes. The test
+    archives are smaller than that read (64 KiB) and would arrive whole with it, after
+    which nothing is read; tests that look at what is read pass ``head``. A real source
+    returns the whole head asked for; this bends that on purpose, in a way the reader
+    accepts because the inner source knows the length (by the time it is asked).
+    """
+
+    def __init__(
+        self,
+        inner: corfs.RangeSource,
+        log: list[tuple[int, int]] | None = None,
+        *,
+        head: int | None = None,
+    ) -> None:
         self.inner = inner
         self.log: list[tuple[int, int]] = [] if log is None else log
+        self.head = head
 
     def read_range(self, offset: int, length: int) -> bytes:
         self.log.append((offset, length))
         return self.inner.read_range(offset, length)
 
     def read_head(self, length: int) -> bytes:
+        if self.head is not None:
+            length = min(length, self.head)
         self.log.append((0, length))
         return self.inner.read_head(length)
 

@@ -1,6 +1,9 @@
 //! `HttpSource` against a tiny local HTTP/1.1 server with switchable faults.
 #![cfg(feature = "http")]
 
+mod common;
+
+use common::Capped;
 use corfs::remote::{HttpSource, RangeSource, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Error, WriteOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -371,11 +374,12 @@ fn remote_archive_over_http() {
     assert_eq!(a.read_dir("d1").unwrap().len(), 10);
     assert_eq!(srv.take_log(), []);
     // With the header only in the first request, blocks and data are fetched.
-    let opts = RemoteOptions {
-        open_prefix_bytes: 64,
-        ..RemoteOptions::default()
-    };
-    let fetching = Archive::open_remote(srv.source(), opts).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    let fetching = Archive::open_remote(
+        Capped::header_only(srv.source(), len),
+        RemoteOptions::default(),
+    )
+    .unwrap();
     for (p, d) in &files {
         assert_eq!(fetching.get(p).unwrap().as_deref(), Some(&d[..]), "{p}");
     }

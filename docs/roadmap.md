@@ -14,8 +14,8 @@
 - 読み出し API を整理した（動作・リクエスト数は不変）: ローカルとリモートを 1 つの `Archive` にまとめ、
   パスの情報は `Stat`、一覧は `read_dir` と `list` に統一。全走査（`entries`・`verify`・取り出し・差分）は単一の mmap のアーカイブ専用で、それ以外では `Error::Unsupported`。
   開く関数は開き方を名前に出す（2026-12-13）: `open_mapped` / `open_unmapped` / `open_remote`（C `corfs_archive_open_mapped`、C++ `archive::open_mapped`、.NET `CorfsArchive.OpenMapped`）。
-  旧名の別名は残していない。C ABI の版は 2（コレクションの関数を削除したため。#13）。
-  機能の出し分けは `can_scan()`（全件走査。`get` と `File::as_bytes` がマップを貸すかも同じ）（`is_local()` は廃止）。
+  旧名の別名は残していない。C ABI の版は 1 のまま（最初に公開する時点の形を版 1 とする。コレクションの関数の削除（#13）でも上げていない）。
+  機能の出し分けは `is_mapped()`（全件走査。`get` と `File::as_bytes` がマップを貸すかも同じ）（`is_local()` は廃止）。
 - ネットワークファイルシステム上のアーカイブを mmap せず位置指定読み出しで開く経路を追加した（`remote::FileSource`、C `corfs_archive_open_unmapped`、C++ / .NET の `open_unmapped`）。
   実際の NFS・SMB での動作・障害時の振る舞い・性能は未検証（「基盤の小さな宿題」）。
 - GDAL VSI プラグイン（`bindings/gdal/`）: 段階 1〜3 完了。CI は Linux（GDAL 3.4 / 3.13）・macOS（arm64 / x86_64）・Windows で成功。
@@ -33,8 +33,9 @@
 - コレクション（順位 10。複数のアーカイブを 1 つとして読む `*.corfs.json` のマニフェスト）は、2026-12-13 に実装したが、仕様・実装ともに削除した（#13、2026-12-17）。
   理由と再び足す場合の条件は `docs/design.md` 7 節。`corfs pack --split-depth` は深さで割った複数のアーカイブを作るだけになり（マニフェストは作らない）、
   どのアーカイブを開くかはアプリが決める（`docs/split-archives.md`）。削除した API: Rust の `Archive::open_collection_*`・`corfs::collection`・`Error::Collection`・
-  `RemoteOptions::for_collection`・`max_open_archives`・`is_mapped`・`get_borrows`・`collection_rows`（ヘッダーの値の `Option` も戻した）、CLI の `corfs collection`、
-  C ABI の `corfs_collection_open_*`・`CORFS_UNKNOWN`、C++ の `open_collection_*`、.NET の `OpenCollection*`、Python の `open_collection_*`・`CollectionError`・fsspec のマニフェスト、
+  `RemoteOptions::for_collection`・`max_open_archives`・`open_prefix_bytes`・`get_borrows`・`can_scan`（`is_mapped` の 1 つにした）・`is_case_insensitive`（`header().case_insensitive`）・
+  `collection_rows`（ヘッダーの値の `Option` も戻した）、CLI の `corfs collection`、
+  C ABI の `corfs_collection_open_*`・`CORFS_UNKNOWN`、C++ の `open_collection_*`、.NET の `OpenCollection*`、Python の `open_collection_*`・`CollectionError`・fsspec のマニフェスト・`open_url` / `open_remote` の `prefix_bytes`、
   ビューアーのマニフェストを開く機能。コレクションの単純化（#5・#6、2026-12-16）もこれで無くなった。
 - 入れ物を展開してのパッキング（順位 9）: 第 1 段階（ZIP と CORFS）を実装した（2026-12-13）。`corfs pack --expand zip,corfs`（`--zip-encoding`）と、
   パスを保って複数のアーカイブを結合する `corfs merge`（`corfs::merge`）。走査は基盤の `PackSource` / `pack_source` に一般化し、`pack_dir` はその上の実装（出力は不変）。
@@ -72,7 +73,7 @@
 **基盤の小さな宿題**
 
 - キャンセルを表すエラーを専用の種類にする（現状は `Error::is_cancelled()` で判定。ビューアー側は種類の追加に耐えるよう修正済み）。
-- リモートのオープンで先頭を読む量: `RemoteOptions::open_prefix_bytes`（既定 64 KiB）で変えられる（2026-12-13）。
+- リモートのオープンで先頭を読む量は 64 KiB に固定（2026-12-13 に足した設定 `RemoteOptions::open_prefix_bytes` と Python の `prefix_bytes` は、コレクションとともに削除した）。
   複数のアーカイブでブロックキャッシュの予算を共有する口は無い（コレクションとともに削除した。多数のアーカイブを開くアプリや GDAL プラグインで要るなら足す）。
 - `corfs` のエラーで、シンボリックリンク・非 UTF-8 名・大文字小文字の衝突が同じ種類になっており、利用側が区別できない（ビューアーからの指摘）。
 - 取り出しでサブツリーの総ファイル数が分からない（進捗が不確定表示になる）。
@@ -333,7 +334,7 @@
 - 複数のアーカイブに分けるのは `corfs pack --split-depth`（深さで割ったアーカイブを作るだけ。マニフェストは作らない）。
   どのアーカイブを開くかはアプリがパスやタイル座標から決める（`docs/split-archives.md`）。統合は `corfs merge`。
 - コレクションとともに削除したもの: 開いたアーカイブの LRU、複数のアーカイブで共有するブロックキャッシュ、`RemoteOptions::for_collection`（先読み 16 KiB）、
-  マニフェストのファジングのターゲット。`RemoteOptions::open_prefix_bytes` は単一アーカイブの設定として残した。
+  `RemoteOptions::open_prefix_bytes`（Python の `prefix_bytes`）、マニフェストのファジングのターゲット。
 
 ## フォーマット凍結前に判断すること
 

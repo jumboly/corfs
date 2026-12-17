@@ -25,7 +25,7 @@ use std::path::Path;
 
 pub type corfs_status = i32;
 
-pub const CORFS_ABI_VERSION: u32 = 2;
+pub const CORFS_ABI_VERSION: u32 = 1;
 
 pub const CORFS_OK: corfs_status = 0;
 pub const CORFS_NOT_FOUND: corfs_status = 1;

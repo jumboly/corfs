@@ -66,8 +66,7 @@
  *   removed or its signature or meaning changed, a constant renumbered, a rule above
  *   weakened. Adding functions or constants does not change it. Check at load time
  *   that corfs_abi_version() == CORFS_ABI_VERSION. Version 1 is the ABI as first
- *   published; changes made before that publication did not raise it. Version 2
- *   removed the collection functions (corfs_collection_open_*) and CORFS_UNKNOWN.
+ *   published; changes made before that publication did not raise it.
  */
 #ifndef CORFS_H
 #define CORFS_H
@@ -79,7 +78,7 @@
 extern "C" {
 #endif
 
-#define CORFS_ABI_VERSION 2
+#define CORFS_ABI_VERSION 1
 
 typedef int32_t corfs_status;
 

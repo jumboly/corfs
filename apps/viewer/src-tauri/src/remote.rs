@@ -410,7 +410,7 @@ mod tests {
         // A local archive has no remote statistics.
         let (lid, _) = reg.open(&p, None).unwrap();
         assert!(reg.get(lid).unwrap().stats().is_none());
-        assert!(reg.get(lid).unwrap().archive.can_scan());
+        assert!(reg.get(lid).unwrap().archive.is_mapped());
     }
 
     /// One page of a large directory reads the blocks that hold that page, not the
