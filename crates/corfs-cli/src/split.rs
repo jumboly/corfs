@@ -13,8 +13,9 @@
 //! directory.
 //!
 //! What can be refused is refused before anything is written: the output directory
-//! must be new or empty and not inside the source, and there must be a directory at
-//! the depth. A failure while packing leaves the archives already written under the
+//! must be new or empty and not inside the source, there must be a directory at the
+//! depth, and with `--ignore-case` no two of those directories may be the same path
+//! ignoring case. A failure while packing leaves the archives already written under the
 //! output directory; a note on stderr says so, and removing them is left to the caller
 //! (the next run refuses the non-empty directory, so they cannot be mixed into a
 //! second attempt by accident).
@@ -134,7 +135,12 @@ fn discover(src: &Path, depth: usize) -> Result<(Vec<String>, u64)> {
 /// Plans the archives of the split of `src` at `depth` into `out_dir`, refusing a
 /// split with nothing to pack before an archive is written. Also returns how many
 /// files are left out (above the depth).
-fn plan(src: &Path, out_dir: &Path, depth: usize) -> Result<(Vec<Planned>, u64)> {
+fn plan(
+    src: &Path,
+    out_dir: &Path,
+    depth: usize,
+    case_insensitive: bool,
+) -> Result<(Vec<Planned>, u64)> {
     let (dirs, left_out) = discover(src, depth)?;
     if dirs.is_empty() {
         // Succeeding with no archive would hide that nothing of the tree went in.
@@ -142,6 +148,22 @@ fn plan(src: &Path, out_dir: &Path, depth: usize) -> Result<(Vec<Planned>, u64)>
             "{}: no directory at depth {depth}: nothing to pack",
             src.display()
         )));
+    }
+    if case_insensitive {
+        // An --ignore-case archive holds its paths in lower case, so two directories
+        // spelled differently in case only would make two archives of the same paths.
+        // Refused here rather than when the second is written, so that nothing is.
+        let mut folded: Vec<(String, &String)> =
+            dirs.iter().map(|p| (p.to_ascii_lowercase(), p)).collect();
+        folded.sort();
+        if let Some(w) = folded.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(invalid(format!(
+                "{} and {} are the same path ignoring case: with --ignore-case they \
+                 would make two archives of the same paths; rename one",
+                src.join(w[0].1).display(),
+                src.join(w[1].1).display()
+            )));
+        }
     }
     let planned = dirs
         .iter()
@@ -202,7 +224,7 @@ pub fn run(
             out_dir.display()
         )));
     }
-    let (planned, left_out) = plan(src, out_dir, depth)?;
+    let (planned, left_out) = plan(src, out_dir, depth, opts.case_insensitive)?;
     if left_out > 0 {
         // Not an error: the files above the depth are often a readme or an index that
         // is not meant to be split; one line says they are not in any archive.

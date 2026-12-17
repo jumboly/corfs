@@ -181,7 +181,7 @@ fn split_options_apply_to_every_archive() {
     // paths are stored in lower case and looked up in any spelling.
     assert_eq!(archives(&out), ["A.corfs", "B.corfs"]);
     let a = corfs::Archive::open_mapped(&out.join("A.corfs")).unwrap();
-    assert!(a.is_case_insensitive());
+    assert!(a.header().case_insensitive);
     assert_eq!(a.get("a/X.txt").unwrap().as_deref(), Some(&b"same"[..]));
     assert_eq!(a.read_dir("").unwrap()[0].name, "a");
     // `--dedup archive` stored the two equal files once.
@@ -192,7 +192,8 @@ fn split_options_apply_to_every_archive() {
     assert!(
         corfs::Archive::open_mapped(&out.join("B.corfs"))
             .unwrap()
-            .is_case_insensitive()
+            .header()
+            .case_insensitive
     );
 }
 
@@ -228,6 +229,21 @@ fn refusals_write_nothing() {
         let e = fail(split(&src, &out_e, depth, &[]));
         assert!(e.contains(&format!("no directory at depth {depth}")), "{e}");
         assert!(!out_e.exists());
+    }
+
+    // Directories that are the same path ignoring case, with --ignore-case. A
+    // case-insensitive filesystem (the usual macOS and Windows volumes) cannot hold
+    // the two spellings side by side in the first place (they merge into one
+    // directory), so this refusal can only be exercised where the filesystem keeps
+    // them apart.
+    let src_ci = tmp.path().join("src-ci");
+    write(&src_ci, "Tiles/a/x.txt", "x");
+    if !src_ci.join("tiles").exists() {
+        write(&src_ci, "tiles/a/y.txt", "y");
+        let out_ci = tmp.path().join("out-ci");
+        let e = fail(split(&src_ci, &out_ci, "2", &["--ignore-case"]));
+        assert!(e.contains("are the same path ignoring case"), "{e}");
+        assert!(!out_ci.exists());
     }
 
     // --expand changes the tree's shape; the split does not take it.
