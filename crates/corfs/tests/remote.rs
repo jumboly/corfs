@@ -24,6 +24,9 @@ struct Mem {
     overlong: bool,
     /// What `total_len` reports.
     total: Option<u64>,
+    /// When not 0, the first request of an open returns at most this many bytes (see
+    /// `capped`).
+    cap: AtomicU64,
     /// When set, about one request in four fails (pseudo-randomly) and requests
     /// yield the CPU first, so that loads and evictions interleave.
     flaky: AtomicBool,
@@ -41,11 +44,18 @@ impl RangeSource for Src {
 
     fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
         // Logged as requested, so that tests see how much `open` asked for.
+        let cap = self.0.cap.load(Ordering::Relaxed);
+        let max_len = if cap == 0 { max_len } else { max_len.min(cap) };
         self.serve(0, max_len.min(self.0.data.len() as u64), max_len)
     }
 
     fn total_len(&self) -> Option<u64> {
-        self.0.total
+        // A capped prefix is shorter than the object, so the length must be known for
+        // it not to be taken for the whole object.
+        let capped = self.0.cap.load(Ordering::Relaxed) != 0;
+        self.0
+            .total
+            .or_else(|| capped.then_some(self.0.data.len() as u64))
     }
 }
 
@@ -128,7 +138,16 @@ fn write(path: &std::path::Path, block_size: usize, model: &Model) {
 fn write_opts(path: &std::path::Path, opts: WriteOptions, model: &Model) {
     let mut w = ArchiveWriter::create(path, opts).unwrap();
     let mut files: Vec<_> = model.iter().collect();
-    files.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), opts.case_insensitive));
+    // The writer's order: keys of the paths as stored (folded when case is ignored).
+    let ci = opts.case_insensitive;
+    files.sort_by_key(|(p, _)| {
+        let p = if ci {
+            p.to_ascii_lowercase()
+        } else {
+            p.to_string()
+        };
+        entry_key(Kind::File, p.as_bytes())
+    });
     for (p, d) in files {
         w.add(p, &mut d.as_slice()).unwrap();
     }
@@ -172,7 +191,7 @@ fn fixture_with(root_reserve: u64) -> Fixture {
 impl Fixture {
     /// The block holding file `path`.
     fn block_of(&self, path: &str) -> usize {
-        let key = entry_key(Kind::File, path.as_bytes(), false);
+        let key = entry_key(Kind::File, path.as_bytes());
         self.blocks.iter().rposition(|(k, ..)| *k <= key).unwrap()
     }
 
@@ -194,19 +213,24 @@ impl Fixture {
     }
 }
 
-/// Opens with a first request for the header only. The archives of these tests are
-/// smaller than the default prefix, so with it they would arrive whole at open and
-/// nothing would be fetched afterwards (see `a_whole_archive_in_the_prefix_is_reused`);
-/// most tests here are about what is fetched, and how.
-fn header_only() -> RemoteOptions {
-    RemoteOptions {
-        open_prefix_bytes: 64,
-        ..RemoteOptions::default()
-    }
+/// The source, with the first request of an open returning at most `cap` bytes. The
+/// archives of these tests are smaller than that request (64 KiB), so they would
+/// arrive whole at open and nothing would be fetched afterwards (see
+/// `a_whole_archive_in_the_prefix_is_reused`); most tests here are about what is
+/// fetched, and how. A real source returns the whole prefix asked for; this one bends
+/// that on purpose, in a way the reader accepts because the length is known.
+fn capped(src: &Src, cap: u64) -> Src {
+    src.0.cap.store(cap, Ordering::Relaxed);
+    src.clone()
+}
+
+/// The first request of an open reaches the 64-byte header only.
+fn header_only(src: &Src) -> Src {
+    capped(src, 64)
 }
 
 fn open(src: &Src) -> Archive {
-    Archive::open_remote(src.clone(), header_only()).unwrap()
+    Archive::open_remote(header_only(src), RemoteOptions::default()).unwrap()
 }
 
 #[test]
@@ -214,8 +238,8 @@ fn agrees_with_local_archive() {
     let f = fixture();
     let src = Src::new(f.bytes.clone());
     let a = open(&src);
-    assert_eq!(a.file_count().unwrap(), f.model.len() as u64);
-    assert_eq!(a.block_count().unwrap(), f.blocks.len());
+    assert_eq!(a.file_count(), f.model.len() as u64);
+    assert_eq!(a.block_count(), f.blocks.len());
     for (p, d) in &f.model {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(d.as_slice()), "{p}");
         assert_eq!(a.stat(p).unwrap(), f.local.stat(p).unwrap(), "{p}");
@@ -279,7 +303,7 @@ fn remote_file_read_seek() {
 fn file_read_at_agrees_local_and_remote() {
     let f = fixture();
     let remote = open(&Src::new(f.bytes.clone()));
-    assert!(f.local.can_scan() && !remote.can_scan());
+    assert!(f.local.is_mapped() && !remote.is_mapped());
     for (p, d) in &f.model {
         let lf = f.local.open_file(p).unwrap().unwrap();
         let rf = remote.open_file(p).unwrap().unwrap();
@@ -419,10 +443,10 @@ fn cache_is_bounded_lru() {
     let (x, y, z) = (by_len[0], by_len[1], by_len[2]);
     let cap = (f.blocks[x].2 + f.blocks[y].2) as usize;
     let a = Archive::open_remote(
-        src.clone(),
+        header_only(&src),
         RemoteOptions {
             block_cache_bytes: cap,
-            ..header_only()
+            ..RemoteOptions::default()
         },
     )
     .unwrap();
@@ -439,10 +463,10 @@ fn cache_is_bounded_lru() {
 
     // A zero-byte cache still works; it just fetches every time.
     let a = Archive::open_remote(
-        src.clone(),
+        header_only(&src),
         RemoteOptions {
             block_cache_bytes: 0,
-            ..header_only()
+            ..RemoteOptions::default()
         },
     )
     .unwrap();
@@ -598,13 +622,13 @@ fn single_byte_corruption_is_never_silent() {
             .collect();
         // The default prefix holds the whole archive, so reads are served from the
         // bytes the open received; with the header only, they are fetched.
-        for (i, opts) in
-            (0..f.bytes.len()).flat_map(|i| [(i, RemoteOptions::default()), (i, header_only())])
-        {
+        for (i, fetch) in (0..f.bytes.len()).flat_map(|i| [(i, false), (i, true)]) {
             let mut bytes = f.bytes.clone();
             bytes[i] ^= 0xA5;
             let mut seen = false;
-            match Archive::open_remote(Src::new(bytes), opts) {
+            let src = Src::new(bytes);
+            let src = if fetch { header_only(&src) } else { src };
+            match Archive::open_remote(src, RemoteOptions::default()) {
                 Err(_) => seen = true,
                 Ok(a) => {
                     for (p, d) in &f.model {
@@ -640,10 +664,10 @@ fn stress_tiny_cache_with_random_failures() {
     let src = Src::new(f.bytes.clone());
     let biggest = f.blocks.iter().map(|b| b.2).max().unwrap() as usize;
     let a = Archive::open_remote(
-        src.clone(),
+        header_only(&src),
         RemoteOptions {
             block_cache_bytes: 2 * biggest,
-            ..header_only()
+            ..RemoteOptions::default()
         },
     )
     .unwrap();
@@ -775,14 +799,10 @@ fn read_dir_fetches_only_the_listing() {
         fetched <= 14,
         "read_dir fetched {fetched} blocks for {subdirs} subdirectories"
     );
-    assert!(
-        a.block_count().unwrap() > subdirs,
-        "{} blocks",
-        a.block_count().unwrap()
-    );
+    assert!(a.block_count() > subdirs, "{} blocks", a.block_count());
     eprintln!(
         "read_dir of {subdirs} subdirectories: {fetched} of {} blocks",
-        a.block_count().unwrap()
+        a.block_count()
     );
     // Paging with `after` continues from the given entry.
     let mut names = Vec::new();
@@ -851,11 +871,7 @@ fn listing_starts_in_the_block_before_the_matching_root_key() {
     // Remotely, with the first request reaching only the header, so that the blocks
     // the listing reads are visible as requests.
     let src = Src::new(bytes);
-    let opts = RemoteOptions {
-        open_prefix_bytes: 64,
-        ..RemoteOptions::default()
-    };
-    let a = Archive::open_remote(src.clone(), opts).unwrap();
+    let a = Archive::open_remote(header_only(&src), RemoteOptions::default()).unwrap();
     src.take_log();
     let mut names = Vec::new();
     let flow = a.list("n", Some(Kind::File), None, |n, _| {
@@ -883,11 +899,7 @@ fn listing_ends_without_the_block_past_the_range() {
     write(&path, 1, &model);
     let src = Src::new(std::fs::read(&path).unwrap());
     // Only the header in the first request, so that every block read is a request.
-    let opts = RemoteOptions {
-        open_prefix_bytes: 64,
-        ..RemoteOptions::default()
-    };
-    let a = Archive::open_remote(src.clone(), opts).unwrap();
+    let a = Archive::open_remote(header_only(&src), RemoteOptions::default()).unwrap();
     src.take_log();
     let mut names = Vec::new();
     let flow = a.list("b", Some(Kind::File), None, |n, _| {
@@ -951,11 +963,7 @@ fn a_whole_archive_in_the_prefix_is_reused() {
     // block and the data are fetched again (block + data for a cold `get`).
     for (prefix, gets) in [(len, 0), (len - 1, 2)] {
         let src = Src::new(bytes.clone());
-        let opts = RemoteOptions {
-            open_prefix_bytes: prefix,
-            ..RemoteOptions::default()
-        };
-        let a = Archive::open_remote(src.clone(), opts).unwrap();
+        let a = Archive::open_remote(capped(&src, prefix), RemoteOptions::default()).unwrap();
         src.take_log();
         assert_eq!(a.get("d/b").unwrap().as_deref(), Some(&b"bb"[..]));
         assert_eq!(src.take_log().len(), gets, "prefix {prefix} of {len}");
@@ -1154,9 +1162,9 @@ fn open_requests_by_root_position() {
 fn open_gap(src: &Src, merge_gap_bytes: u64) -> Archive {
     let opts = RemoteOptions {
         merge_gap_bytes,
-        ..header_only()
+        ..RemoteOptions::default()
     };
-    Archive::open_remote(src.clone(), opts).unwrap()
+    Archive::open_remote(header_only(src), opts).unwrap()
 }
 
 /// Every file's extent, by path as spelled in the archive.

@@ -30,9 +30,10 @@ fn blank_variant(z: u32, x: u64, y: u64) -> Option<usize> {
     (h % 100 < 25).then_some(((h >> 32) % 3) as usize)
 }
 
-/// MIXED=1 spells every name with upper case (`Tiles/Z{z}/X{x}/{y}.PNG`, same contents):
-/// the default tree is all lower case, so in a case-insensitive archive no spelling is
-/// stored and its cost would stay invisible.
+/// MIXED=1 spells every name with upper case (`Tiles/Z{z}/X{x}/{y}.PNG`, same contents).
+/// It was made to show the cost of keeping the spelling in a case-insensitive archive
+/// (the old spec §6.4); such an archive now stores the paths in lower case, so the
+/// tree mainly tells whether looking up upper-case names costs anything.
 fn mixed() -> bool {
     std::env::var("MIXED").is_ok_and(|v| v == "1")
 }
@@ -171,7 +172,7 @@ fn open_bench(kind: &str, path: &Path) {
                 "open corfs first: time_us={:.1} maxrss_delta_KB={} files={}",
                 d.as_secs_f64() * 1e6,
                 (maxrss() - before) / 1024,
-                a.file_count().unwrap()
+                a.file_count()
             );
             let mut v: Vec<f64> = (0..50)
                 .map(|_| {
@@ -827,14 +828,14 @@ fn b_query(path: &Path, lookups: usize) {
         })
         .collect();
     v.sort_by(f64::total_cmp);
-    let n = a.file_count().unwrap();
+    let n = a.file_count();
     println!(
         "b-open repeat(20): min_us={:.1} median_us={:.1} files={n} blocks={} root_table_bytes={} archive_bytes={}",
         v[0],
         v[10],
-        a.block_count().unwrap(),
-        a.header().unwrap().root.length,
-        a.header().unwrap().archive_length
+        a.block_count(),
+        a.header().root.length,
+        a.header().archive_length
     );
 
     // Warm-up scan: the archive was usually just written, or evicted by another process,
@@ -1061,7 +1062,7 @@ fn b_remote(path: &Path, ops: &[&str]) {
     println!(
         "b-remote open: requests={n} bytes={b} time_ms={:.3} blocks={}",
         d.as_secs_f64() * 1e3,
-        r.block_count().unwrap()
+        r.block_count()
     );
     for op in ops {
         let r = open();
@@ -1097,11 +1098,11 @@ fn b_remote(path: &Path, ops: &[&str]) {
 }
 
 /// Splits one local file lookup into its pieces on the same random paths as `read`:
-/// building the search key, the root search, and the block search done two ways
-/// (`find_in_block`, as `Archive::get` does, and `floor` + `Table::get`, the steps
-/// before the entry-key revision; both are now one `Table::seek` per table).
+/// building the search key, the root search, and the block search (`floor` +
+/// `Table::get`, as `Archive::get` does; one `Table::seek` per table). The paths come
+/// from `entries`, so they are as stored (already folded in a case-insensitive archive).
 fn lookup_anatomy(path: &Path, reads: usize) {
-    use corfs_core::{Kind, Table, find_block, find_in_block, query_key};
+    use corfs_core::{Kind, Table, entry_key};
     let a = Archive::open_mapped(path).unwrap();
     let mut paths = Vec::new();
     let mut it = a.entries().unwrap();
@@ -1114,35 +1115,34 @@ fn lookup_anatomy(path: &Path, reads: usize) {
     let seq: Vec<&str> = (0..reads)
         .map(|_| paths[rng.below(paths.len() as u64) as usize].as_str())
         .collect();
-    let ci = a.header().unwrap().case_insensitive;
     // The index alone (blocks + root) read into memory: it is all a lookup touches.
     let bytes = fs::read(path).unwrap();
-    let root = Table::parse(&bytes[a.header().unwrap().root.offset as usize..]).unwrap();
+    let root = Table::parse(&bytes[a.header().root.offset as usize..]).unwrap();
     let block = |i: usize| {
         let e = root.extent(i).unwrap();
         Table::parse(&bytes[e.offset as usize..(e.offset + e.length) as usize]).unwrap()
     };
     let keys: Vec<Vec<u8>> = seq
         .iter()
-        .map(|p| query_key(Kind::File, p.as_bytes(), ci))
+        .map(|p| entry_key(Kind::File, p.as_bytes()))
         .collect();
     for round in 1..=2 {
         let t = Instant::now();
         for p in &seq {
-            std::hint::black_box(query_key(Kind::File, p.as_bytes(), ci));
+            std::hint::black_box(entry_key(Kind::File, p.as_bytes()));
         }
         report_rate(
-            &format!("anatomy query_key round{round}"),
+            &format!("anatomy entry_key round{round}"),
             reads,
             0,
             t.elapsed(),
         );
         let t = Instant::now();
         for q in &keys {
-            std::hint::black_box(find_block(&root, q, ci).unwrap());
+            std::hint::black_box(root.floor(q).unwrap());
         }
         report_rate(
-            &format!("anatomy find_block round{round}"),
+            &format!("anatomy floor round{round}"),
             reads,
             0,
             t.elapsed(),
@@ -1150,29 +1150,15 @@ fn lookup_anatomy(path: &Path, reads: usize) {
         let t = Instant::now();
         let mut hits = 0;
         for q in &keys {
-            let b = find_block(&root, q, ci).unwrap().unwrap();
-            hits += find_in_block(&block(b), q, ci).unwrap().is_some() as usize;
+            let b = root.floor(q).unwrap().unwrap();
+            hits += block(b).get(q).unwrap().is_some() as usize;
         }
         report_rate(
-            &format!("anatomy find_block+find_in_block (hits={hits}) round{round}"),
+            &format!("anatomy floor+Table::get (hits={hits}) round{round}"),
             reads,
             0,
             t.elapsed(),
         );
-        if !ci {
-            let t = Instant::now();
-            let mut hits = 0;
-            for q in &keys {
-                let b = root.floor(q).unwrap().unwrap();
-                hits += block(b).get(q).unwrap().is_some() as usize;
-            }
-            report_rate(
-                &format!("anatomy floor+Table::get (hits={hits}) round{round}"),
-                reads,
-                0,
-                t.elapsed(),
-            );
-        }
         let t = Instant::now();
         for p in &seq {
             std::hint::black_box(a.get(p).unwrap().unwrap().len());

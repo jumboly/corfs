@@ -210,7 +210,7 @@ impl SnapshotCache {
 }
 
 fn cache_key(a: &corfs::Archive, dir: &str) -> String {
-    if a.is_case_insensitive() {
+    if a.header().case_insensitive {
         dir.to_ascii_lowercase()
     } else {
         dir.to_owned()
@@ -261,7 +261,7 @@ pub fn position(
     query: &str,
     exact: bool,
 ) -> AppResult<Option<usize>> {
-    let ci = a.is_case_insensitive();
+    let ci = a.header().case_insensitive;
     match cache.get(a, dir, sort, SORT_LIMIT)? {
         Cached::TooBig => Err(AppError::new(
             ErrorKind::Internal,
@@ -448,7 +448,9 @@ mod tests {
                 .unwrap();
             assert_eq!(p.total, 32);
             assert_eq!(p.dirs, 2);
-            assert_eq!(names(&p.entries), ["sub9", "Sub10", "f0.txt", "f1.txt"]);
+            // `Sub10` is stored folded in a case-insensitive archive (spec §6.4).
+            let sub10 = if ci { "sub10" } else { "Sub10" };
+            assert_eq!(names(&p.entries), ["sub9", sub10, "f0.txt", "f1.txt"]);
             let p = page(&cache, &a, "d", Sort::default(), 30, 4)
                 .unwrap()
                 .unwrap();

@@ -32,38 +32,15 @@ pub fn pack_with(
     dst
 }
 
-/// Writes the collection manifest `out_dir/name` with a row per `(path, archive)`
-/// (`archive` in `out_dir`), pinned by each archive's header.
-pub fn manifest(out_dir: &Path, name: &str, rows: &[(&str, &Path)], ci: bool) -> PathBuf {
-    let rows: Vec<String> = rows
-        .iter()
-        .map(|(p, a)| {
-            let archive = corfs::Archive::open_mapped(a).unwrap();
-            let h = archive.header().unwrap();
-            let file = a.file_name().unwrap().to_str().unwrap();
-            format!(
-                r#"{{"path": "{p}", "archive": "{file}", "size": {}, "root_crc32c": {}}}"#,
-                h.archive_length, h.root.crc32c
-            )
-        })
-        .collect();
-    let text = format!(
-        r#"{{"format": "corfs-collection", "version": 1, "case_insensitive": {ci}, "rows": [{}]}}"#,
-        rows.join(", ")
-    );
-    let dst = out_dir.join(name);
-    std::fs::write(&dst, text).unwrap();
-    dst
-}
-
 pub fn pack(out_dir: &Path, name: &str, files: &[(&str, &[u8])], ci: bool) -> PathBuf {
     pack_with(out_dir, name, files, &[], ci)
 }
 
 /// Writes an archive with `ArchiveWriter` directly: empty files at `files`, directories
 /// at `dirs`, any spelling (no file system in between). Sorts the calls into the
-/// writer's order (its documentation; spec §6.2 and §6.4), so callers list paths in any
-/// order. A file's content is its path, so contents differ.
+/// writer's order (its documentation; spec §6.2), which in a case-insensitive archive
+/// is that of the folded paths (spec §6.4), so callers list paths in any order. A
+/// file's content is its path, so contents differ.
 pub fn write_entries(
     out_dir: &Path,
     name: &str,
@@ -89,12 +66,6 @@ pub fn write_entries(
         }
         k.push(0);
         k.extend(fold(own));
-        if case_insensitive {
-            k.push(0xFE);
-            if own.bytes().any(|b| b.is_ascii_uppercase()) {
-                k.extend_from_slice(own.as_bytes());
-            }
-        }
         calls.push((k, f, false));
     }
     for d in dirs {

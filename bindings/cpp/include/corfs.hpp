@@ -28,13 +28,7 @@
  *   are used by one thread at a time. Moving or destroying an object must not
  *   overlap with other uses of it.
  *
- * Collections. archive::open_collection_* open a CORFS collection (several archives
- *   read as one through a manifest; see "Collections" in corfs.h) as an ordinary
- *   archive object. A broken collection (a missing or mismatched archive) throws
- *   corfs::error with CORFS_CORRUPT from the call that first needs that archive.
- *
- * Zero-copy. file::data() points into the archive's mapping (archive::open_mapped
- *   and archive::open_collection_mapped only)
+ * Zero-copy. file::data() points into the archive's mapping (archive::open_mapped only)
  *   and stays valid while the file object lives and is not moved from (moving the
  *   file moves the right to the bytes; the pointer itself stays valid in the new
  *   owner). data() cannot be called on a temporary file, which rules out the most
@@ -96,10 +90,9 @@ enum class list_kinds : std::int32_t {
 };
 
 struct archive_info {
-    /* Empty for a collection (counting would open every archive). */
-    std::optional<std::uint64_t> file_count;
-    std::optional<std::uint64_t> archive_size;
-    bool case_insensitive; /* paths are looked up ignoring ASCII case */
+    std::uint64_t file_count;
+    std::uint64_t archive_size;
+    bool case_insensitive; /* paths are stored in lower case, looked up ignoring ASCII case */
 };
 
 struct stat_info {
@@ -111,7 +104,7 @@ struct stat_info {
  * entry may be kept after the listing moves on. */
 struct entry {
     entry_kind kind;
-    std::string name; /* as spelled in the archive, not the full path */
+    std::string name; /* as stored in the archive, not the full path */
     std::uint64_t size; /* 0 for a directory */
 };
 
@@ -347,42 +340,11 @@ public:
         return archive(h);
     }
 
-    /* A collection from the manifest file at `path` (UTF-8 on every OS), its archives
-     * memory-mapped (file::data() works) or read with positioned reads. */
-    [[nodiscard]] static archive open_collection_mapped(std::string_view path) {
-        detail::check_abi();
-        corfs_archive *h = nullptr;
-        detail::check(corfs_collection_open_mapped(path.data(), path.size(), &h));
-        return archive(h);
-    }
-
-    [[nodiscard]] static archive open_collection_unmapped(std::string_view path) {
-        detail::check_abi();
-        corfs_archive *h = nullptr;
-        detail::check(corfs_collection_open_unmapped(path.data(), path.size(), &h));
-        return archive(h);
-    }
-
-    /* A collection from the manifest at `url`. CORFS_UNSUPPORTED in a library built
-     * without URL support. */
-    [[nodiscard]] static archive open_collection_url(std::string_view url) {
-        detail::check_abi();
-        corfs_archive *h = nullptr;
-        detail::check(corfs_collection_open_url(url.data(), url.size(), &h));
-        return archive(h);
-    }
-
     archive_info info() const {
         std::uint64_t files = 0, size = 0;
         std::int32_t ci = 0;
         detail::check(corfs_archive_info(h_.get(), &files, &size, &ci));
-        auto known = [](std::uint64_t v) -> std::optional<std::uint64_t> {
-            if (v == CORFS_UNKNOWN) {
-                return std::nullopt;
-            }
-            return v;
-        };
-        return {known(files), known(size), ci != 0};
+        return {files, size, ci != 0};
     }
 
     /* Paths use '/' and no leading '/'; "" is the root directory. */

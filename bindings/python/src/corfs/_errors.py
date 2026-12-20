@@ -14,7 +14,7 @@ class CorfsError(Exception):
 
 
 class NotFoundError(CorfsError, FileNotFoundError):
-    """An archive or manifest file does not exist, or a directory to list is not there.
+    """An archive file does not exist, or a directory to list is not there.
 
     A path that is simply absent inside an archive is not an error: ``stat``,
     ``get`` and ``open_file`` return ``None`` for it.
@@ -27,7 +27,7 @@ class CorruptError(CorfsError, ValueError):
 
 
 class UnsupportedVersionError(CorfsError):
-    """An archive or manifest of a format version, or with flags, this reader does not know.
+    """An archive of a format version, or with flags, this reader does not know.
 
     Kept apart from :class:`CorruptError` so that a user who meets a newer file can
     tell that upgrading the reader is the fix, not replacing the file.
@@ -57,13 +57,3 @@ class RemoteError(CorfsIOError):
 class UnsupportedError(CorfsError, NotImplementedError):
     """The operation is not available here: writing, or zero-copy access to an archive
     that is not memory-mapped."""
-
-
-class CollectionError(CorfsError):
-    """An invalid collection manifest, or an archive a manifest row refers to that is
-    missing or does not match its row (size, root CRC-32C, case mode).
-
-    A missing archive is reported with this class, never as "not found", because
-    answering "no such file" for a broken deployment would hide the breakage
-    (``spec/collection.md`` section 8). The original error is in ``__cause__``.
-    """

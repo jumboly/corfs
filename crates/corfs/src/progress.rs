@@ -30,7 +30,9 @@ pub struct Progress<'a> {
     /// (which is not counted ahead, since listing a large tree twice costs as much as
     /// the listing itself).
     pub total_files: Option<u64>,
-    /// The archive path of the entry being processed or just finished.
+    /// The archive path of the entry being processed or just finished. Packing
+    /// reports it as the source spells it, so that the user can find the file even
+    /// when a case-insensitive archive stores it in lower case.
     pub path: &'a str,
 }
 

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Tree, blocks, dirs, pack, random_tree, read_tree, swap_case};
+use common::{Tree, blocks, dirs, pack, random_tree, read_tree, stored, swap_case};
 use corfs::{Archive, Entry, Error, extract, extract_dir};
 use std::fs;
 
@@ -26,12 +26,20 @@ fn entries_in_is_entries_filtered_by_prefix() {
         for ci in [false, true] {
             let p = pack(&t, ci, 80);
             let a = &p.archive;
-            assert!(a.block_count().unwrap() > 3);
+            assert!(a.block_count() > 3);
             let all = collect(a.entries().unwrap());
             assert_eq!(collect(a.entries_in("").unwrap()), all);
             for d in dirs(&t).into_iter().filter(|d| !d.is_empty()) {
                 // `a/` only: `a.txt`, `ab`, `a-`, `a b` and `a0` are not below `a`.
-                let below = format!("{d}/");
+                // The entries' paths are stored ones: lower case when case is ignored.
+                let below = format!(
+                    "{}/",
+                    if ci {
+                        d.to_ascii_lowercase()
+                    } else {
+                        d.clone()
+                    }
+                );
                 let want: Vec<_> = all
                     .iter()
                     .filter(|(p, _)| p.starts_with(&below))
@@ -160,16 +168,21 @@ fn extract_dir_is_the_filtered_full_extraction() {
             let p = pack(&t, ci, 80);
             let a = &p.archive;
             let full = p.tmp.path().join("full");
-            assert_eq!(extract(a, &full).unwrap(), a.file_count().unwrap());
+            assert_eq!(extract(a, &full).unwrap(), a.file_count());
             let full_tree = read_tree(&full);
-            assert_eq!(full_tree, t);
+            assert_eq!(full_tree, stored(&t, ci));
             for (i, d) in dirs(&t).iter().enumerate() {
                 let out = p.tmp.path().join(format!("sub{i}"));
                 let asked = if ci { swap_case(d) } else { d.clone() };
                 let n = extract_dir(a, &asked, &out).unwrap();
                 let got = read_tree(&out);
                 // `diff -r full/<d> sub`, empty directories included.
-                assert_eq!(got, subtree(&full_tree, d), "{d}");
+                let d_stored = if ci {
+                    d.to_ascii_lowercase()
+                } else {
+                    d.clone()
+                };
+                assert_eq!(got, subtree(&full_tree, &d_stored), "{d}");
                 assert_eq!(n as usize, got.values().filter(|v| v.is_some()).count());
             }
         }

@@ -5,7 +5,7 @@ use crate::progress::{CHUNK, Progress, Reporter, cancelled_io, is_cancelled_io};
 use crate::tree::subtree_order;
 use crate::writer::{ArchiveWriter, Stats, WriteOptions};
 use crate::{Error, Result, io_at};
-use corfs_core::{HEADER_LEN, fold_ascii, key_name, validate_name};
+use corfs_core::{HEADER_LEN, fold_ascii, validate_name};
 use std::fs;
 use std::io::{self, Read};
 use std::ops::ControlFlow;
@@ -461,10 +461,10 @@ fn walk<S: PackSource, F: FnMut(&Progress<'_>) -> ControlFlow<()>>(
         )));
     }
     let (mut dirs, mut files): (Vec<_>, Vec<_>) = named.into_iter().partition(|n| n.entry.is_dir);
-    // The writer's order (spec §6.2, §6.4): files by key name, which in a
-    // case-insensitive archive is not plain name order (`ab` before `a`), then
-    // subtrees by searched name + '/'.
-    files.sort_by_cached_key(|n| key_name(n.entry.name.as_bytes(), ci));
+    // The writer's order (spec §6.2): files by name as stored (folded in a
+    // case-insensitive archive, spec §6.4), then subtrees by that name + '/'. The
+    // writer folds the paths itself; this only puts them in its order.
+    files.sort_unstable_by(|a, b| a.searched.cmp(&b.searched));
     dirs.sort_unstable_by(|a, b| subtree_order(&a.searched, &b.searched));
     for n in files {
         let len = prefix.len();
@@ -651,7 +651,7 @@ mod tests {
         let a = pack(&mut src, &tmp.path().join("t.corfs"), bytes);
         let reserve = root_reserve(entries, WriteOptions::default().block_size);
         assert_eq!(data_start(&a, &src), HEADER_LEN as u64 + reserve);
-        assert_eq!(a.header().unwrap().root.offset, HEADER_LEN as u64);
+        assert_eq!(a.header().root.offset, HEADER_LEN as u64);
     }
 
     #[test]
@@ -663,7 +663,7 @@ mod tests {
         let bytes = src.held_bytes();
         let a = pack(&mut src, &tmp.path().join("a.corfs"), bytes - 1);
         assert_eq!(data_start(&a, &src), front);
-        assert_eq!(a.header().unwrap().root.offset, HEADER_LEN as u64);
+        assert_eq!(a.header().root.offset, HEADER_LEN as u64);
         // A file far larger than the limit, read past it once writing has started.
         let big: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
         for limit in [0, 1, 20, 1_000] {

@@ -1,6 +1,6 @@
 /*
  * Uses every function of corfs.h against the archive built by tests/header.rs
- * (argv[1]) and a collection over it (argv[2]). Compiled as C99 and as C++17 and run by that test, which compares the
+ * (argv[1]). Compiled as C99 and as C++17 and run by that test, which compares the
  * output. Valid C and C++ at once, so no designated initialisers or implicit
  * conversions from void *.
  */
@@ -58,8 +58,8 @@ int main(int argc, char **argv) {
     const char *name = NULL;
     size_t name_len = 0;
 
-    if (argc != 3) {
-        printf("usage: smoke ARCHIVE MANIFEST\n");
+    if (argc != 2) {
+        printf("usage: smoke ARCHIVE\n");
         return 2;
     }
     CHECK(corfs_abi_version() == CORFS_ABI_VERSION);
@@ -134,29 +134,6 @@ int main(int argc, char **argv) {
     CHECK(missing == NULL);
     CHECK(corfs_file_open(NULL, S("a.txt"), &none) == CORFS_INVALID_ARGUMENT);
     CHECK(none == NULL);
-
-    /* A collection: the same functions; the second archive answers below its row. */
-    CHECK(corfs_collection_open_mapped(argv[2], strlen(argv[2]), &a) == CORFS_OK);
-    CHECK(corfs_archive_info(a, &files, &archive_size, &ci) == CORFS_OK);
-    CHECK(files == CORFS_UNKNOWN && archive_size == CORFS_UNKNOWN && ci == 0);
-    list(a, "", CORFS_LIST_DIRS);
-    CHECK(corfs_stat(a, S("a.txt"), &kind, &size) == CORFS_OK && size == 5);
-    CHECK(corfs_stat(a, S("extra/none"), &kind, &size) == CORFS_NOT_FOUND);
-    CHECK(corfs_file_open(a, S("extra/x.txt"), &f) == CORFS_OK);
-    CHECK(corfs_file_data(f, &data, &data_len) == CORFS_OK);
-    CHECK(data_len == 2 && memcmp(data, "xx", 2) == 0);
-    corfs_file_close(f);
-    corfs_archive_close(a);
-    CHECK(corfs_collection_open_unmapped(argv[2], strlen(argv[2]), &a) == CORFS_OK);
-    CHECK(corfs_file_open(a, S("extra/x.txt"), &f) == CORFS_OK);
-    CHECK(corfs_file_read_at(f, 0, buf, sizeof buf, &n) == CORFS_OK && n == 2);
-    CHECK(corfs_file_data(f, &data, &data_len) == CORFS_UNSUPPORTED);
-    corfs_file_close(f);
-    corfs_archive_close(a);
-    a = NULL;
-    CHECK(corfs_collection_open_mapped(S("missing.corfs.json"), &missing) == CORFS_NOT_FOUND);
-    CHECK(missing == NULL);
-    printf("collection ok\n");
 
     corfs_archive_close(NULL);
     corfs_file_close(NULL);

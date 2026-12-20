@@ -29,12 +29,13 @@ fn archive(
             p.to_owned()
         }
     };
-    // (order key, path as given, data or `None` for a directory)
+    // (order key of the path as stored, path as given, data or `None` for a
+    // directory): a case-insensitive archive stores paths in lower case (spec §6.4).
     let mut calls: Vec<_> = files
         .iter()
         .map(|(p, d)| {
             (
-                entry_key(Kind::File, p.as_bytes(), case_insensitive),
+                entry_key(Kind::File, fold(p).as_bytes()),
                 p.as_str(),
                 Some(&d[..]),
             )

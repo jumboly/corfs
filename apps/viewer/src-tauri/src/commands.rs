@@ -118,9 +118,7 @@ pub async fn pick_archive(
             .dialog()
             .file()
             .set_parent(&window)
-            // `.json`: a collection manifest (`name.corfs.json`; a filter cannot name a
-            // double extension).
-            .add_filter("CORFS", &["corfs", "json"])
+            .add_filter("CORFS", &["corfs"])
             .blocking_pick_file();
         let Some(p) = picked else { return Ok(None) };
         let p = p
@@ -240,7 +238,7 @@ pub async fn locate(
 #[derive(Serialize)]
 pub struct FileInfo {
     kind: Kind,
-    /// As stored (a case-insensitive archive may have been asked in another spelling).
+    /// As stored: folded in a case-insensitive archive, whatever case was asked.
     path: String,
     len: Option<u64>,
     offset: Option<u64>,

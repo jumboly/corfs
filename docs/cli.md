@@ -22,6 +22,7 @@ corfs diff old.corfs new.corfs                     # 追加・削除・変更を
 corfs pack ./data all.corfs --expand zip,corfs     # 中の ZIP・CORFS を展開して格納（tokyo/roads.zip → tokyo/roads/…）
 corfs pack ./maps maps.corfs --expand pmtiles,mbtiles   # タイルセットを {z}/{x}/{y}.{拡張子} と header.json・metadata.json に展開
 corfs merge east.corfs west.corfs -o all.corfs     # パスを保ったまま 1 つに結合（同じファイルが複数の入力にあればエラー）
+corfs pack ./tiles out --split-depth 2             # 深さ 2 のフォルダごとに 1 つのアーカイブにする（out/tiles/14.corfs など）
 
 corfs info https://example.com/dataset.corfs       # info / list / cat は URL も受け付ける
 ```
@@ -50,7 +51,7 @@ archive bytes: 631
 
 `root bytes` はルートテーブルの大きさで、`info` も同じ行（と、ルートがヘッダーの直後にあるかを示す `root offset`）を出す。
 リモート（HTTP）と位置指定読み出しの読み出し側は、開いている間ルートテーブルをメモリに持ち、既定では 256 MiB（`RemoteOptions::max_root_bytes`。Python の `max_root_bytes` も同じ）を超えるものを開かない
-（mmap には上限が無い）。ルートがこれを超えると、`pack` と `merge` は標準エラーに警告を出す（ブロックサイズを大きくする、コレクションに分ける、読み出し側の上限を上げる、の案内付き）。
+（mmap には上限が無い）。ルートがこれを超えると、`pack` と `merge` は標準エラーに警告を出す（ブロックサイズを大きくする、複数のアーカイブに分ける（`--split-depth`）、読み出し側の上限を上げる、の案内付き）。
 アーカイブ自体は正しく、作成は成功する。
 
 ## 進捗（`--progress`）
@@ -108,41 +109,48 @@ MBTiles は圧縮の有無を記録しないので最初のタイルで決め、
 加えて展開中のズームレベルの 1 タイルあたり 12 バイト（MBTiles は後者のみ）。MBTiles は読み取り専用・変更しないモードで開き、隣に空でない `-wal`・`-journal` があればエラーにする。
 MBTiles の読み出しは `corfs-cli` の cargo feature `mbtiles`（既定で有効。SQLite を同梱してビルドする）で、無効にしたビルドでは `--expand mbtiles` がエラーになる。
 
+## `pack --split-depth`
+
+`corfs pack --split-depth <深さ> <入力ディレクトリ> <出力ディレクトリ>` は、入力の木を指定した深さで割って、複数のアーカイブを一度に作る。
+深さちょうどの各ディレクトリが 1 つのアーカイブになり、出力ディレクトリにそのパスを映した名前で置く（`tiles/14` なら `<出力ディレクトリ>/tiles/14.corfs`）。
+アーカイブの中のパスは完全なパスのままである（`tiles/14/…`。分割したディレクトリのパスを取り除かない）。アーカイブどうしを結び付けるファイル（マニフェストなど）は作らない。
+どのアーカイブを開くかは読む側のアプリが決める（`docs/split-archives.md`）。標準出力には、アーカイブごとの 1 行と数を書く:
+
+```text
+archive: out/tiles/13.corfs: 120 files, 51234 bytes
+archive: out/tiles/14.corfs: 480 files, 198765 bytes
+archives:      2
+```
+
+その深さより上にあるファイル（と、深さに届かないディレクトリ）はどのアーカイブにも入らない。エラーにはせず、入らなかったファイルの件数を標準エラーに 1 行出して成功で終わる（0 件なら何も出さない）:
+
+```text
+corfs: warning: 2 file(s) above depth 2 left out: only the directories at depth 2 are packed
+```
+
+浅い階層のファイルも配りたい場合は、ディレクトリに入れるか、別に `pack` する。
+深さは 1 以上（分割しないなら `--split-depth` を付けない普通の `pack`）。深さ 0 と、指定した深さのディレクトリが 1 つも無い場合は、何も書かずにエラーにする。
+`--dedup`・`--block-size`・`--ignore-case`・`--progress` は全アーカイブに共通で効く。`--expand` とは併用できない。
+
+出力ディレクトリが存在して空でない場合、出力ディレクトリが入力の中にある場合、`--ignore-case` で大文字・小文字だけが違う深さちょうどのディレクトリ
+（`Tiles/a` と `tiles/a` など。アーカイブの中のパスは小文字になるので、同じパスを持つ 2 つのアーカイブになる）がある場合は、書き始める前に断る。
+パックの途中で失敗した場合（分割先の中にシンボリックリンクがあるなど）は、そこまでに書いたアーカイブが出力ディレクトリに残る。その旨は標準エラーに出る。
+再実行は空でないディレクトリを断るので、残ったアーカイブを消してからやり直す。
+
 ## `merge`
 
 `merge` は複数のアーカイブを、各入力の中のパスをそのまま保って 1 つにする（領域ごとに作ったアーカイブの再統合など）。
 出力は、和集合のツリーを同じ設定で `pack` したものとバイト単位で同じになる。入力はローカルのファイルのみで、大文字小文字のモードが揃っていること。
-コレクションの行が指していたアーカイブを統合するときは、和集合なので、それまで行の規則で隠れていた項目が見えるようになることがある（`spec/collection.md` 11.2）。
 
 ## `--ignore-case`
 
 `--ignore-case` で作ったアーカイブは、ASCII の大文字・小文字を区別せずに検索できる（`Map/ROADS.SHP` でも `map/roads.shp` でも同じファイル）。
-元の表記は保存され、一覧や `extract` では元の名前が得られる。全角英字などの非 ASCII 文字は区別されたままである。
+パスは小文字にして格納し、元の表記は保存しない。一覧や `extract` で得られる名前は小文字になる。
+小文字にすると同じになる 2 つのパス（`README` と `readme`、ディレクトリ `Map/` と `map/` など）は同居できず、`pack`（`--expand` で展開した中身と `merge` を含む）はエラーにする。
+全角英字などの非 ASCII 文字は変えず、区別されたままである。
 
 ## `diff`
 
-`corfs diff old.corfs new.corfs` は 1 行に 1 つの変化を書く: `+ path` 追加、`- path` 削除、`M path` 変更、`R old -> new` 表記の変更（`--ignore-case` のアーカイブのみ）。
+`corfs diff old.corfs new.corfs` は 1 行に 1 つの変化を書く: `+ path` 追加、`- path` 削除、`M path` 変更。
 ディレクトリは末尾に `/`。要約は標準エラー。終了コードは 0 = 差なし、1 = 差あり、2 = 失敗。
 既定では大きさと CRC-32C が同じファイルを本体を読まずに同じとみなす（速いが証明ではない。違う中身が同じ CRC-32C になりうる）。`--exact` でそれらの本体も比べる。
-
-## コレクション（`corfs collection`）
-
-コレクション（複数のアーカイブを 1 つとして読む。仕様は `spec/collection.md`）のマニフェストは `corfs collection` で作って確かめ、`info`・`list`・`cat` で読む
-（名前が `.json` で終わればマニフェスト。URL も可）:
-
-```shell
-corfs collection create world.corfs.json =base-v1.corfs map/kinki/osaka=regions/osaka-v2.corfs
-corfs collection create world.corfs.json --rows-from rows.tsv   # 行が多いとき: 1 行に「パス<TAB>アーカイブ」（- で標準入力）
-corfs collection check world.corfs.json            # 全アーカイブが揃い、行と合う（大きさ・ルートの CRC・大小文字）か
-corfs collection check --full world.corfs.json     # 加えて各アーカイブを verify（ローカルのマニフェストのみ）
-corfs info world.corfs.json                        # 行数と各行（パス -> アーカイブ）
-corfs list world.corfs.json map/kinki              # 一覧はディレクトリを指定する（全件の一覧・verify・extract・diff・merge はアーカイブごとに）
-corfs cat  world.corfs.json map/kinki/osaka/roads.shp
-```
-
-`create` は各アーカイブのヘッダーから `size` と `root_crc32c` を埋め、マニフェストからの相対参照（マニフェストのディレクトリの配下のみ。
-名前は英数字と `-._~`）で書く。行はパスの順に並べるので、同じ行からは同じバイト列になる。既存のファイルは上書きしない。
-行の配下に中身が無いアーカイブ（パスの書き間違いの疑い）は警告する（`check` も同じ）。
-
-`check` の照合（大きさとルートの CRC）は取り違えの検出であり、`--full` は各アーカイブの自己整合性の検査である。どちらも、置いたアーカイブが発行したものと同じであることの検査ではない
-（中身の違うアーカイブでも通ることがある。`spec/collection.md` 5 節）。発行物との一致は `sha256sum` などでアーカイブ全体のハッシュを比べて確かめる。

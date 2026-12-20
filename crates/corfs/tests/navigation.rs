@@ -69,7 +69,7 @@ fn check_stored_path(r: &Archive, t: &Tree, entries: &[(String, Option<corfs::Ex
                 .stored_path(&q)
                 .unwrap()
                 .unwrap_or_else(|| panic!("{q}: not found"));
-            assert_eq!(&stored, path, "stored spelling of {q}");
+            assert_eq!(&stored, path, "stored path of {q}");
             match (r.stat(&q).unwrap(), extent) {
                 (Some(Stat::File(e)), Some(want)) => {
                     assert_eq!(e, *want, "{q}");
@@ -117,11 +117,23 @@ fn listing_by_kind_and_lookup_match_the_model() {
         for ci in [false, true] {
             let p = pack(&t, ci, 96);
             let a = &p.archive;
-            assert!(a.block_count().unwrap() > 3, "want a multi-block archive");
+            assert!(a.block_count() > 3, "want a multi-block archive");
             let entries = entries_of(a);
-            // The stored paths are the source tree's.
+            // The stored paths are the source tree's, in lower case when case is
+            // ignored (spec/format.md 6.4).
+            let stored_tree: Tree = t
+                .iter()
+                .map(|(p, v)| {
+                    let p = if ci {
+                        p.to_ascii_lowercase()
+                    } else {
+                        p.clone()
+                    };
+                    (p, v.clone())
+                })
+                .collect();
             let stored: BTreeSet<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
-            assert_eq!(stored, t.keys().map(String::as_str).collect());
+            assert_eq!(stored, stored_tree.keys().map(String::as_str).collect());
             let src = Src::new(std::fs::read(&p.path).unwrap());
             let remote = src.open();
             for d in dirs(&t) {
@@ -140,8 +152,8 @@ fn listing_by_kind_and_lookup_match_the_model() {
                     );
                 }
             }
-            check_stored_path(a, &t, &entries, ci);
-            check_stored_path(&remote, &t, &entries, ci);
+            check_stored_path(a, &stored_tree, &entries, ci);
+            check_stored_path(&remote, &stored_tree, &entries, ci);
         }
     }
 }
@@ -249,7 +261,15 @@ fn wide(ci: bool) -> (tempfile::TempDir, Vec<u8>) {
             paths.push(format!("p/S{i:03}/f{j:02}"));
         }
     }
-    paths.sort_by_key(|p| entry_key(Kind::File, p.as_bytes(), ci));
+    // The writer's order: keys of the paths as stored (folded when case is ignored).
+    paths.sort_by_key(|p| {
+        let p = if ci {
+            p.to_ascii_lowercase()
+        } else {
+            p.clone()
+        };
+        entry_key(Kind::File, p.as_bytes())
+    });
     let opts = WriteOptions {
         block_size: 512,
         case_insensitive: ci,
@@ -307,7 +327,7 @@ fn remote_listing_by_kind_fetches_only_that_range() {
                 n
             );
             let got = fetched(&bytes, &src.take_log());
-            let allowed = range_blocks(&bytes, &listing_prefix(kind, b"p", ci));
+            let allowed = range_blocks(&bytes, &listing_prefix(kind, b"p"));
             assert!(
                 got.is_subset(&allowed),
                 "{ci} {kind:?}: {got:?} not within {allowed:?}"
@@ -332,41 +352,42 @@ fn remote_stored_path_request_counts() {
         let (_tmp, bytes) = wide(ci);
         let src = Src::new(bytes.clone());
         let file = "p/S007/f03";
-        let asked = if ci { "P/s007/F03" } else { file };
+        // Ignoring case, the stored path is the folded one, found as `stat` finds it.
+        let (asked, stored) = if ci {
+            ("P/s007/F03", "p/s007/f03")
+        } else {
+            (file, file)
+        };
 
         let a = src.open();
-        assert_eq!(a.stored_path(asked).unwrap().unwrap(), file);
-        let log = src.take_log();
-        if ci {
-            // The file's block, the block with `p/S007`'s entry (among p's subdirectory
-            // names) and the one with `p`'s (at the very end): one per component.
-            assert_eq!(fetched(&bytes, &log).len(), 3, "{log:?}");
-            assert_eq!(log.len(), 3);
-        } else {
-            assert_eq!(log.len(), 1, "cold file: one block, as get");
-        }
+        assert_eq!(a.stored_path(asked).unwrap().unwrap(), stored);
+        assert_eq!(src.take_log().len(), 1, "cold file: one block, as get");
         // The block is the one `get` needs: the read costs the data only.
         assert_eq!(a.get(asked).unwrap().as_deref(), Some(&b"x"[..]));
         assert_eq!(src.take_log().len(), 1);
 
-        // A top-level file: one block in either mode (no ancestors to spell).
+        // A top-level file: one block when found.
         let a = src.open();
         assert_eq!(a.stored_path("top").unwrap().is_some(), ci);
-        assert_eq!(a.stored_path("TOP").unwrap().unwrap(), "TOP");
+        assert_eq!(
+            a.stored_path("TOP").unwrap().unwrap(),
+            if ci { "top" } else { "TOP" }
+        );
+        // Case-sensitive, the missing `top` may be looked for in another block.
         assert!(src.take_log().len() <= 2);
         let a = src.open();
         a.stored_path("TOP").unwrap().unwrap();
         assert_eq!(src.take_log().len(), 1);
 
-        // A directory: as stat, at most two blocks, plus its parent's in ci mode.
+        // A directory: as stat, at most two blocks.
         let a = src.open();
         assert_eq!(
-            a.stored_path(if ci { "p/s011" } else { "p/S011" })
+            a.stored_path(if ci { "P/S011" } else { "p/S011" })
                 .unwrap()
                 .as_deref(),
-            Some("p/S011")
+            Some(if ci { "p/s011" } else { "p/S011" })
         );
-        assert!(src.take_log().len() <= 2 + usize::from(ci));
+        assert!(src.take_log().len() <= 2);
         // Missing: one block at most for each key tried, and nothing else.
         let a = src.open();
         assert!(a.stored_path("p/S007/zz").unwrap().is_none());
@@ -380,15 +401,15 @@ fn index_bytes_is_the_index_size_without_requests() {
         let t = random_tree(5);
         let p = pack(&t, ci, 128);
         let a = &p.archive;
-        assert_eq!(a.index_bytes().unwrap(), p.stats.index_bytes);
-        assert_eq!(a.header().unwrap().root.length, p.stats.root_bytes);
+        assert_eq!(a.index_bytes(), p.stats.index_bytes);
+        assert_eq!(a.header().root.length, p.stats.root_bytes);
         let bytes = std::fs::read(&p.path).unwrap();
-        let sum: u64 = blocks(&bytes).iter().map(|(_, e)| e.length).sum::<u64>()
-            + a.header().unwrap().root.length;
-        assert_eq!(a.index_bytes().unwrap(), sum);
+        let sum: u64 =
+            blocks(&bytes).iter().map(|(_, e)| e.length).sum::<u64>() + a.header().root.length;
+        assert_eq!(a.index_bytes(), sum);
         let src = Src::new(bytes);
         let r = src.open();
-        assert_eq!(r.index_bytes().unwrap(), p.stats.index_bytes);
+        assert_eq!(r.index_bytes(), p.stats.index_bytes);
         assert_eq!(src.take_log(), vec![], "index_bytes makes no request");
     }
     // An empty archive: the 8-byte root and no blocks.
@@ -399,6 +420,6 @@ fn index_bytes_is_the_index_size_without_requests() {
         .finish()
         .unwrap();
     let a = Archive::open_mapped(&path).unwrap();
-    assert_eq!((a.index_bytes().unwrap(), s.index_bytes), (8, 8));
+    assert_eq!((a.index_bytes(), s.index_bytes), (8, 8));
     assert_eq!(s.root_bytes, 8);
 }

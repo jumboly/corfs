@@ -18,7 +18,7 @@ P/Invoke で呼ぶ薄い層で、ファイルを `System.IO.Stream` として返
 using Corfs;
 
 using var archive = CorfsArchive.OpenMapped("dataset.corfs");    // URL なら CorfsArchive.OpenUrl("https://...")
-Console.WriteLine($"{archive.FileCount} files");  // コレクションでは null
+Console.WriteLine($"{archive.FileCount} files");
 
 using (Stream s = archive.OpenRead("map/osaka/roads.shp"))      // 無ければ FileNotFoundException
 using (var reader = new BinaryReader(s))
@@ -40,11 +40,6 @@ if (archive.GetEntry("map/osaka") is { Kind: CorfsEntryKind.Directory })
 ## API
 
 - `CorfsArchive.OpenMapped(path)` / `OpenUnmapped(path)` / `OpenUrl(url)`、`FileCount`、`Length`（アーカイブのバイト数）、`IsCaseInsensitive`
-- `CorfsArchive.OpenCollectionMapped(path)` / `OpenCollectionUnmapped(path)` / `OpenCollectionUrl(url)`: コレクション（`spec/collection.md`、複数のアーカイブを 1 つとして読む）の
-  マニフェストを開く。戻り値は同じ `CorfsArchive` で、ほかのメンバーはそのまま使える。`FileCount` と `Length` は `null`（数えるには全アーカイブを開く必要があるため）。
-  欠けている・行と合わないアーカイブは、それを初めて使う呼び出しが `InvalidDataException`（「見つからない」にはしない）。
-  異なるアーカイブが 128 個より多いコレクションは、開いたままにするのを 128 個までとし、最近使っていないものから閉じて、次に使うときに開き直す（既定値のまま。変える口は無い）。
-  開いている `CorfsFileStream` は自分のアーカイブを保つので、`UseData` のゼロコピー参照はそのまま使える
 - `GetEntry(path)` → `CorfsEntry?`、`Exists(path)`、`OpenRead(path)` → `CorfsFileStream`、`ReadAllBytes(path)`
 - `EnumerateEntries(directory = "", kinds = All)`、`EnumerateEntries(directory, kinds, afterKind, afterName)`（続きから）
 - `CorfsFileStream`: 読み取り専用・シーク可能な `Stream`。`ReadAt(position, …)`（位置を使わず、複数スレッドから同時に呼べる）。

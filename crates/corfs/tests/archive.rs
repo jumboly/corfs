@@ -57,7 +57,7 @@ fn read_tree_and_dirs(root: &Path) -> (Model, BTreeSet<String>) {
 /// The model's files in the writer's order (by entry key, spec §6.2).
 fn in_key_order(model: &Model) -> Vec<(&String, &Vec<u8>)> {
     let mut v: Vec<_> = model.iter().collect();
-    v.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes(), false));
+    v.sort_by_key(|(p, _)| entry_key(Kind::File, p.as_bytes()));
     v
 }
 
@@ -158,7 +158,7 @@ fn leftovers(dir: &Path) -> Vec<String> {
 
 fn check_archive(a: &Archive, model: &Model) {
     a.verify().unwrap();
-    assert_eq!(a.file_count().unwrap(), model.len() as u64);
+    assert_eq!(a.file_count(), model.len() as u64);
     for (p, data) in model {
         assert_eq!(a.get(p).unwrap().as_deref(), Some(data.as_slice()), "{p}");
         let mut f = a.open_file(p).unwrap().unwrap();
@@ -234,14 +234,10 @@ fn round_trip() {
     assert!(leftovers(tmp.path()).is_empty());
 
     let a = Archive::open_mapped(&dst).unwrap();
-    assert!(
-        a.block_count().unwrap() > 100,
-        "{} blocks",
-        a.block_count().unwrap()
-    );
+    assert!(a.block_count() > 100, "{} blocks", a.block_count());
     // `pack_dir` reserved room for the root after the header, the root went there,
     // and file data starts after the reservation, which is zeros up to there.
-    let root = a.header().unwrap().root;
+    let root = a.header().root;
     assert_eq!(root.offset, 64);
     let data_start = first_data(&a);
     assert!(data_start > 64 + root.length, "{data_start}");
@@ -351,7 +347,7 @@ fn every_block_boundary_is_found() {
     write_model(&dst, opts(1), &model);
     let a = Archive::open_mapped(&dst).unwrap();
     // Plus one block per directory entry d0..d6.
-    assert_eq!(a.block_count().unwrap(), model.len() + 7);
+    assert_eq!(a.block_count(), model.len() + 7);
     check_archive(&a, &model);
     check_dirs(&a, &model, &[], &["", "d0", "d6"]);
 }
@@ -367,7 +363,7 @@ fn empty_archive() {
     assert_eq!(stats.archive_bytes, 64 + 8);
     let a = Archive::open_mapped(&dst).unwrap();
     check_archive(&a, &Model::new());
-    assert_eq!(a.block_count().unwrap(), 0);
+    assert_eq!(a.block_count(), 0);
     assert!(a.read_dir("").unwrap().is_empty());
     assert_eq!(a.stat("").unwrap(), Some(Stat::Dir));
     assert_eq!(a.stat("x").unwrap(), None);
@@ -387,7 +383,7 @@ fn archive_of_only_empty_directories() {
     assert_eq!((stats.files, stats.dirs), (0, 4));
     let a = Archive::open_mapped(&dst).unwrap();
     a.verify().unwrap();
-    assert_eq!(a.file_count().unwrap(), 0);
+    assert_eq!(a.file_count(), 0);
     let names = |d| {
         a.read_dir(d)
             .unwrap()
@@ -503,7 +499,7 @@ fn dedup_of_last_file_truncates() {
         assert!(s.archive_bytes < 101_000);
         let model: Model = [("a".into(), data.clone()), ("b".into(), data.clone())].into();
         let a = Archive::open_mapped(&dst).unwrap();
-        assert_eq!(a.header().unwrap().root.offset == 64, root_reserve > 0);
+        assert_eq!(a.header().root.offset == 64, root_reserve > 0);
         check_archive(&a, &model);
     }
 }
@@ -715,8 +711,8 @@ fn corruption_is_detected_without_panics() {
         let good = fs::read(&dst).unwrap();
         let a = Archive::open_mapped(&dst).unwrap();
         a.verify().unwrap();
-        assert!(a.block_count().unwrap() >= 2);
-        let root = a.header().unwrap().root;
+        assert!(a.block_count() >= 2);
+        let root = a.header().root;
         let unreferenced = if root_reserve > 0 {
             assert_eq!(root.offset, 64, "the root fits the reservation");
             assert_eq!(first_data(&a), 64 + root_reserve);

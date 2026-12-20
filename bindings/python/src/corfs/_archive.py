@@ -6,15 +6,13 @@ import builtins
 import enum
 import io
 import os
-from collections.abc import Callable, Iterator
-from typing import Any, NamedTuple, Protocol
+from collections.abc import Iterator
+from typing import Any, NamedTuple
 
 from . import _core as C
 from . import _format as F
 from ._errors import NotFoundError, UnsupportedError
 from ._source import FileSource, HttpSource, RangeSource
-
-DEFAULT_MAX_OPEN_ARCHIVES = 128
 
 
 class Kind(enum.IntEnum):
@@ -42,144 +40,28 @@ class Entry(NamedTuple):
     """A child of a directory, as listed."""
 
     name: str
-    """The name as spelled in the archive (in a case-insensitive archive, its stored spelling)."""
+    """The name as stored in the archive (in lower case in a case-insensitive archive)."""
     kind: Kind
     size: int
     """Length in bytes of a file; 0 for a directory."""
-
-
-class Row(NamedTuple):
-    """One row of a collection manifest (``spec/collection.md`` section 3)."""
-
-    path: str
-    archive: str
-    size: int
-    root_crc32c: int
 
 
 _KIND_BYTE = {Kind.FILE: F.KIND_FILE, Kind.DIR: F.KIND_DIR}
 _BYTE_KIND = {F.KIND_FILE: Kind.FILE, F.KIND_DIR: Kind.DIR}
 
 
-class Backend(Protocol):
-    """What :class:`Archive` needs from a single archive or a collection.
-
-    Paths are valid UTF-8 archive paths (or ``b""``) as bytes. ``file`` returns an
-    acquired :class:`~corfs._core.Core` that the caller must release.
-    """
-
-    case_insensitive: bool
-
-    def stat(self, p: bytes) -> Stat | None: ...
-
-    def stored_path(self, p: bytes) -> bytes | None: ...
-
-    def file(self, p: bytes) -> tuple[C.Core, F.Extent] | None: ...
-
-    def children(
-        self, d: bytes, files: bool, dirs: bool, after: tuple[bytes, int] | None
-    ) -> Iterator[tuple[int, bytes, int]]: ...
-
-    def close(self) -> None: ...
-
-
-class SingleBackend:
-    """One archive."""
-
-    def __init__(self, core: C.Core) -> None:
-        self.core = core
-        self.case_insensitive = core.ci
-
-    def _use(self) -> C.Core:
-        return self.core.acquire()
-
-    def stat(self, p: bytes) -> Stat | None:
-        core = self._use()
-        try:
-            return stat_in(core, p)
-        finally:
-            core.release()
-
-    def stored_path(self, p: bytes) -> bytes | None:
-        core = self._use()
-        try:
-            return stored_path_in(core, p, b"", 0)
-        finally:
-            core.release()
-
-    def file(self, p: bytes) -> tuple[C.Core, F.Extent] | None:
-        core = self._use()
-        try:
-            found = core.lookup(p, F.KIND_FILE) if p else None
-            if found is None:
-                core.release()
-                return None
-            _, blk, i = found
-            ext = blk.extent(i)
-            core.check_file_extent(ext)
-        except BaseException:
-            core.release()
-            raise
-        return core, ext
-
-    def children(
-        self, d: bytes, files: bool, dirs: bool, after: tuple[bytes, int] | None
-    ) -> Iterator[tuple[int, bytes, int]]:
-        core = self._use()
-        try:
-            produced = False
-            for item in C.children(core, d, files, dirs, after):
-                produced = True
-                yield item
-            # An empty listing does not tell an empty directory from a missing one.
-            if not produced and not C.is_dir(core, d):
-                raise NotFoundError(f"{d.decode('utf-8')}: no such directory")
-        finally:
-            core.release()
-
-    def close(self) -> None:
-        self.core.release()
-
-
 def stat_in(core: C.Core, p: bytes) -> Stat | None:
-    """What ``p`` is in one archive. The file key is looked up first, so that the usual
+    """What ``p`` is in the archive. The file key is looked up first, so that the usual
     "stat, then read" of a file reads one index block in all."""
     if p == b"":
         return Stat(Kind.DIR, 0)
     found = core.lookup(p, F.KIND_FILE)
     if found is not None:
-        _, blk, i = found
+        blk, i = found
         return Stat(Kind.FILE, blk.extent(i).length)
     if core.lookup(p, F.KIND_DIR) is not None:
         return Stat(Kind.DIR, 0)
     return None
-
-
-def stored_path_in(core: C.Core, p: bytes, known: bytes, known_parts: int) -> bytes | None:
-    """The stored spelling of ``p`` in one archive, or ``None`` if nothing is there.
-
-    ``known`` is the stored spelling of the first ``known_parts`` components (already
-    known by the caller, e.g. from a collection's rows). In a case-insensitive archive
-    each further ancestor's spelling comes from its own directory entry (section 6.4).
-    """
-    if not core.ci:
-        return p if stat_in(core, p) is not None else None
-    if p == b"":
-        return b""
-    parts = p.split(b"/")
-    out = [known] if known_parts else []
-    for k in range(known_parts, len(parts)):
-        sub = b"/".join(parts[: k + 1])
-        last = k == len(parts) - 1
-        found = core.lookup(sub, F.KIND_FILE) if last else None
-        if found is None:
-            found = core.lookup(sub, F.KIND_DIR)
-        if found is None:
-            return None
-        key = found[0]
-        kind_pos = len(F.dir_prefix(b"/".join(parts[:k]), True)) if k else 0
-        out.append(F.name_of(key[kind_pos + 1 :], True))
-    return b"/".join(out)
 
 
 class CorfsFile(io.RawIOBase):
@@ -291,40 +173,40 @@ class CorfsFile(io.RawIOBase):
         super().close()
 
 
-def _check_after(after: Entry | tuple[str, Kind] | None) -> tuple[bytes, int] | None:
+def _check_after(after: Entry | tuple[str, Kind] | None, ci: bool) -> tuple[bytes, int] | None:
     if after is None:
         return None
     name, kind = after[0], after[1]
     if not isinstance(name, str):
         raise TypeError(f"after: name must be str, not {type(name).__name__}")
-    # Not empty (spec/format.md section 6.5): "" would be before every name in a
-    # case-sensitive archive and after every name in a case-insensitive one. Any other
-    # string is a position, a name or not. A lone surrogate raises UnicodeEncodeError,
-    # a ValueError.
+    # Not empty (spec/format.md section 6.5): listings never return an empty name, so
+    # one is a mistake, not a position from an earlier listing. Any other string is a
+    # position, a name or not. A lone surrogate raises UnicodeEncodeError, a ValueError.
     if not name:
         raise ValueError("after: the name to resume after is empty")
-    return name.encode("utf-8"), _KIND_BYTE[Kind(kind)]
+    a = name.encode("utf-8")
+    # Folded like a path: the stored names it is compared with are folded (section 6.5).
+    return (F.fold(a) if ci else a), _KIND_BYTE[Kind(kind)]
 
 
 class Archive:
-    """A CORFS archive, or a collection of archives read as one, opened for reading.
+    """A CORFS archive opened for reading.
 
     Open it with one of the ``open_*`` class methods; the name says how it is read
-    (memory-mapped, positioned reads, HTTP, any source), and a collection is read with
-    the same methods as a single archive. Paths use ``/``, no leading ``/``, and ``""``
-    is the root directory. A path that cannot be in an archive (``"a//b"``, ``"/a"``)
-    is simply not found.
+    (memory-mapped, positioned reads, HTTP, any source). Paths use ``/``, no leading
+    ``/``, and ``""`` is the root directory. A path that cannot be in an archive
+    (``"a//b"``, ``"/a"``) is simply not found.
 
     All methods may be called from several threads at once. ``close()`` (or leaving a
     ``with`` block) ends the archive; files opened from it keep working until they are
     closed themselves.
     """
 
-    def __init__(self, backend: Backend, *, mapped: bool, info: dict[str, Any]) -> None:
-        # Not for direct use: the open_* methods build the backend.
-        self._backend: Backend | None = backend
+    def __init__(self, core: C.Core, *, mapped: bool) -> None:
+        # Not for direct use: the open_* methods open the core.
+        self._core: C.Core | None = core
         self._mapped = mapped
-        self._info = info
+        self._header = core.header
 
     # ---- opening ------------------------------------------------------------------
 
@@ -337,8 +219,7 @@ class Archive:
         file must not be modified or truncated while open. On a network file system use
         :meth:`open_unmapped` instead: a failed read of a mapping can kill the process.
         """
-        core = C.open_mapped(path, verify_files=verify_files)
-        return cls._single(core, mapped=True)
+        return cls(C.open_mapped(path, verify_files=verify_files), mapped=True)
 
     @classmethod
     def open_unmapped(
@@ -373,15 +254,14 @@ class Archive:
         headers: dict[str, str] | None = None,
         verify_files: bool = True,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
-        prefix_bytes: int = C.DEFAULT_PREFIX_BYTES,
         max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open an archive over HTTP(S) Range requests (standard library only).
 
-        One request to open (two if the root table is not in the first
-        ``prefix_bytes``); a lookup fetches at most one index block (CRC-checked,
-        cached); ``get`` is one more request. An archive no longer than
-        ``prefix_bytes`` arrives whole with the first request and needs no more.
+        One request to open (two if the root table is not in the first 64 KiB); a
+        lookup fetches at most one index block (CRC-checked, cached); ``get`` is one
+        more request. An archive no longer than 64 KiB arrives whole with the first
+        request and needs no more.
         ``max_root_bytes`` as for :meth:`open_unmapped`.
         """
         source = HttpSource(url, timeout=timeout, headers=headers)
@@ -389,7 +269,6 @@ class Archive:
             source,
             verify_files=verify_files,
             cache_bytes=cache_bytes,
-            prefix_bytes=prefix_bytes,
             max_root_bytes=max_root_bytes,
         )
 
@@ -400,222 +279,33 @@ class Archive:
         *,
         verify_files: bool = True,
         cache_bytes: int = C.DEFAULT_CACHE_BYTES,
-        prefix_bytes: int = C.DEFAULT_PREFIX_BYTES,
         max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
     ) -> Archive:
         """Open an archive from any :class:`RangeSource` (the archive closes it when done)."""
-        cache = C.BlockCache(cache_bytes)
         core = C.open_source(
             source,
-            prefix_bytes=prefix_bytes,
             max_root_bytes=max_root_bytes,
-            cache=cache,
-            cache_id=cache.new_id(),
+            cache=C.BlockCache(cache_bytes),
             verify_files=verify_files,
         )
-        return cls._single(core, mapped=False)
-
-    @classmethod
-    def _single(cls, core: C.Core, *, mapped: bool) -> Archive:
-        h = core.header
-        info = {
-            "file_count": h.file_count,
-            "archive_size": h.archive_length,
-            "case_insensitive": core.ci,
-            "collection_rows": None,
-        }
-        return cls(SingleBackend(core), mapped=mapped, info=info)
-
-    @classmethod
-    def open_collection_mapped(
-        cls,
-        path: str | os.PathLike[str],
-        *,
-        verify_files: bool = True,
-        max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
-    ) -> Archive:
-        """Open a collection manifest (``spec/collection.md``) whose archives are memory-mapped.
-
-        Archive references are relative to the manifest's directory. Each archive is
-        opened when first used and checked against its row. If the manifest names at
-        most ``max_open_archives`` distinct archives, each stays open once used;
-        otherwise at most that many are kept, the least recently used closed first.
-        """
-        from . import _collection
-
-        base = os.path.dirname(os.path.abspath(os.fspath(path)))
-
-        def opener(ref: str, cache_id: int, cache: C.BlockCache) -> C.Core:
-            return C.open_mapped(
-                os.path.join(base, *ref.split("/")), verify_files=verify_files, cache_id=cache_id
-            )
-
-        manifest = _collection.read_manifest_file(path)
-        return cls._collection(manifest, opener, max_open_archives, C.DEFAULT_CACHE_BYTES, True)
-
-    @classmethod
-    def open_collection_unmapped(
-        cls,
-        path: str | os.PathLike[str],
-        *,
-        verify_files: bool = True,
-        max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
-        cache_bytes: int = C.DEFAULT_CACHE_BYTES,
-        prefix_bytes: int = C.COLLECTION_PREFIX_BYTES,
-        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
-    ) -> Archive:
-        """As :meth:`open_collection_mapped`, reading each archive as :meth:`open_unmapped`
-        does. All archives share one index-block cache of ``cache_bytes``;
-        ``max_root_bytes`` bounds the root table of each."""
-        from . import _collection
-
-        base = os.path.dirname(os.path.abspath(os.fspath(path)))
-        manifest = _collection.read_manifest_file(path)
-
-        def source_for(ref: str) -> RangeSource:
-            return FileSource(os.path.join(base, *ref.split("/")))
-
-        return cls._remote_collection(
-            manifest,
-            source_for,
-            verify_files,
-            max_open_archives,
-            cache_bytes,
-            prefix_bytes,
-            max_root_bytes,
-        )
-
-    @classmethod
-    def open_collection_url(
-        cls,
-        url: str,
-        *,
-        timeout: float = 30.0,
-        headers: dict[str, str] | None = None,
-        verify_files: bool = True,
-        max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
-        cache_bytes: int = C.DEFAULT_CACHE_BYTES,
-        prefix_bytes: int = C.COLLECTION_PREFIX_BYTES,
-        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
-    ) -> Archive:
-        """Open the manifest at ``url`` (one request) and read each archive over HTTP(S)
-        at the URL its reference resolves to, with the manifest's query string
-        (``spec/collection.md`` section 4)."""
-        from . import _collection
-
-        manifest = _collection.fetch_manifest(url, timeout=timeout, headers=headers)
-
-        def source_for(ref: str) -> RangeSource:
-            return HttpSource(_collection.resolve_url(url, ref), timeout=timeout, headers=headers)
-
-        return cls._remote_collection(
-            manifest,
-            source_for,
-            verify_files,
-            max_open_archives,
-            cache_bytes,
-            prefix_bytes,
-            max_root_bytes,
-        )
-
-    @classmethod
-    def open_collection_remote(
-        cls,
-        manifest: bytes,
-        source_for: Callable[[str], RangeSource],
-        *,
-        verify_files: bool = True,
-        max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
-        cache_bytes: int = C.DEFAULT_CACHE_BYTES,
-        prefix_bytes: int = C.COLLECTION_PREFIX_BYTES,
-        max_root_bytes: int = C.DEFAULT_MAX_ROOT_BYTES,
-    ) -> Archive:
-        """Open a collection from the manifest's bytes; ``source_for(reference)`` gives
-        the :class:`RangeSource` of the archive a row refers to (resolving the
-        reference against the manifest's location is up to the caller)."""
-        return cls._remote_collection(
-            bytes(manifest),
-            source_for,
-            verify_files,
-            max_open_archives,
-            cache_bytes,
-            prefix_bytes,
-            max_root_bytes,
-        )
-
-    @classmethod
-    def _remote_collection(
-        cls,
-        manifest: bytes,
-        source_for: Callable[[str], RangeSource],
-        verify_files: bool,
-        max_open_archives: int,
-        cache_bytes: int,
-        prefix_bytes: int,
-        max_root_bytes: int,
-    ) -> Archive:
-        def opener(ref: str, cache_id: int, cache: C.BlockCache) -> C.Core:
-            return C.open_source(
-                source_for(ref),
-                prefix_bytes=prefix_bytes,
-                max_root_bytes=max_root_bytes,
-                cache=cache,
-                cache_id=cache_id,
-                verify_files=verify_files,
-            )
-
-        return cls._collection(manifest, opener, max_open_archives, cache_bytes, False)
-
-    @classmethod
-    def _collection(
-        cls,
-        manifest: bytes,
-        opener: Any,
-        max_open_archives: int,
-        cache_bytes: int,
-        mapped: bool,
-    ) -> Archive:
-        from . import _collection
-
-        if max_open_archives < 1:
-            raise ValueError("max_open_archives must be at least 1")
-        m = _collection.parse_manifest(manifest)
-        backend = _collection.CollectionBackend(
-            m, opener, max_open_archives, C.BlockCache(cache_bytes)
-        )
-        info = {
-            "file_count": None,
-            "archive_size": None,
-            "case_insensitive": m.case_insensitive,
-            "collection_rows": tuple(m.rows),
-        }
-        return cls(backend, mapped=mapped, info=info)
+        return cls(core, mapped=False)
 
     # ---- information --------------------------------------------------------------
 
     @property
-    def file_count(self) -> int | None:
-        """Number of files (from the header); ``None`` for a collection (counting would
-        open every archive)."""
-        v: int | None = self._info["file_count"]
-        return v
+    def file_count(self) -> int:
+        """Number of files (from the header)."""
+        return self._header.file_count
 
     @property
-    def archive_size(self) -> int | None:
-        """Length of the archive in bytes; ``None`` for a collection."""
-        v: int | None = self._info["archive_size"]
-        return v
+    def archive_size(self) -> int:
+        """Length of the archive in bytes."""
+        return self._header.archive_length
 
     @property
     def case_insensitive(self) -> bool:
         """Whether paths are looked up ignoring ASCII case (``spec/format.md`` section 6.4)."""
-        return bool(self._info["case_insensitive"])
-
-    @property
-    def collection_rows(self) -> tuple[Row, ...] | None:
-        """The manifest's rows for a collection, ``None`` for a single archive."""
-        v: tuple[Row, ...] | None = self._info["collection_rows"]
-        return v
+        return self._header.case_insensitive
 
     @property
     def is_mapped(self) -> bool:
@@ -624,36 +314,66 @@ class Archive:
 
     # ---- reading ------------------------------------------------------------------
 
-    def _live(self) -> Backend:
-        if self._backend is None:
+    def _use(self) -> C.Core:
+        """The core, acquired: the caller releases it, so that a concurrent ``close()``
+        never pulls the bytes from under a read."""
+        if self._core is None:
             raise ValueError("archive is closed")
-        return self._backend
+        return self._core.acquire()
+
+    def _path(self, path: str) -> bytes | None:
+        """``path`` as looked up, or ``None`` if it cannot be in an archive.
+
+        Folded once here for a case-insensitive archive: everything in one is stored
+        folded (``spec/format.md`` section 6.4), so from here on a lookup is the same
+        exact match as without case. Folding keeps a valid path valid (same length,
+        same ``/``)."""
+        p = F.encode_path(path)
+        return F.fold(p) if p is not None and self.case_insensitive else p
 
     def stat(self, path: str) -> Stat | None:
         """What ``path`` is (a file and its size, or a directory), or ``None``."""
-        b = self._live()
-        p = F.encode_path(path)
-        return None if p is None else b.stat(p)
+        core = self._use()
+        try:
+            p = self._path(path)
+            return None if p is None else stat_in(core, p)
+        finally:
+            core.release()
 
     def stored_path(self, path: str) -> str | None:
-        """``path`` as spelled in the archive, or ``None`` if nothing is there.
+        """``path`` as stored in the archive, or ``None`` if nothing is there.
 
-        In a case-sensitive archive that is ``path`` itself; in a case-insensitive one
-        each component's stored spelling (one lookup per component)."""
-        b = self._live()
-        p = F.encode_path(path)
-        if p is None:
+        That is ``path`` itself, lower-cased (ASCII ``A``-``Z`` only) in a
+        case-insensitive archive: the original spelling is not stored
+        (``spec/format.md`` section 6.4). Costs what :meth:`stat` costs."""
+        p = self._path(path)
+        if p is None or self.stat(path) is None:
             return None
-        s = b.stored_path(p)
-        return None if s is None else F.decode_name(s)
+        return p.decode("utf-8")
+
+    def _file(self, path: str) -> tuple[C.Core, F.Extent] | None:
+        """The acquired core and the extent of the file at ``path``; the caller
+        releases the core."""
+        core = self._use()
+        try:
+            p = self._path(path)
+            found = core.lookup(p, F.KIND_FILE) if p else None
+            if found is None:
+                core.release()
+                return None
+            blk, i = found
+            ext = blk.extent(i)
+            core.check_file_extent(ext)
+        except BaseException:
+            core.release()
+            raise
+        return core, ext
 
     def get(self, path: str) -> bytes | None:
         """The bytes of the file at ``path``, or ``None`` if there is no file there
         (also when it is a directory). Checked against the file's CRC-32C unless the
         archive was opened with ``verify_files=False``."""
-        b = self._live()
-        p = F.encode_path(path)
-        found = None if p is None else b.file(p)
+        found = self._file(path)
         if found is None:
             return None
         core, ext = found
@@ -664,9 +384,7 @@ class Archive:
 
     def open_file(self, path: str) -> CorfsFile | None:
         """The file at ``path`` as a read-only, seekable file object, or ``None``."""
-        b = self._live()
-        p = F.encode_path(path)
-        found = None if p is None else b.file(p)
+        found = self._file(path)
         if found is None:
             return None
         core, ext = found
@@ -680,8 +398,9 @@ class Archive:
         after: Entry | tuple[str, Kind] | None = None,
     ) -> Iterator[Entry]:
         """The children of directory ``dir``, lazily: its files, then its directories,
-        each in the archive's key order (by name bytes; in a case-insensitive archive
-        by the lower-cased name followed by ``0xFE``, so ``ab`` before ``a``).
+        each in the archive's key order (by name bytes). In a case-insensitive archive
+        the names are lower case, as stored, and ``dir`` and the name in ``after`` may
+        be spelled in any case.
 
         Memory does not grow with the size of the directory. ``kinds`` selects files or
         directories (and then only that part of the index is read). ``after`` resumes
@@ -692,22 +411,28 @@ class Archive:
         at once). A missing directory is an error rather than an empty listing so
         that a mistyped path is noticed (``spec/format.md`` section 6.5).
         """
-        b = self._live()
-        d = F.encode_path(dir)
+        if self._core is None:
+            raise ValueError("archive is closed")
+        d = self._path(dir)
         kinds = ListKinds(kinds)
-        a = _check_after(after)
+        a = _check_after(after, self.case_insensitive)
         if d is None:
             raise NotFoundError(f"{dir!r}: not a valid directory path")
-        return self._entries(b, d, kinds, a)
+        return self._entries(d, kinds, a)
 
-    @staticmethod
-    def _entries(
-        b: Backend, d: bytes, kinds: ListKinds, a: tuple[bytes, int] | None
-    ) -> Iterator[Entry]:
-        for kind, name, size in b.children(
-            d, bool(kinds & ListKinds.FILES), bool(kinds & ListKinds.DIRS), a
-        ):
-            yield Entry(F.decode_name(name), _BYTE_KIND[kind], size)
+    def _entries(self, d: bytes, kinds: ListKinds, a: tuple[bytes, int] | None) -> Iterator[Entry]:
+        core = self._use()
+        try:
+            produced = False
+            files, dirs = bool(kinds & ListKinds.FILES), bool(kinds & ListKinds.DIRS)
+            for kind, name, size in C.children(core, d, files, dirs, a):
+                produced = True
+                yield Entry(F.decode_name(name), _BYTE_KIND[kind], size)
+            # An empty listing does not tell an empty directory from a missing one.
+            if not produced and not C.is_dir(core, d):
+                raise NotFoundError(f"{d.decode('utf-8')}: no such directory")
+        finally:
+            core.release()
 
     def read_dir(self, dir: str = "") -> builtins.list[Entry]:
         """All children of ``dir`` (as :meth:`list`, collected)."""
@@ -716,15 +441,15 @@ class Archive:
     # ---- lifetime -----------------------------------------------------------------
 
     def close(self) -> None:
-        """Release the archive (or every archive of a collection). Files still open keep
-        their archive until they are closed. Calling it again does nothing."""
-        b, self._backend = self._backend, None
-        if b is not None:
-            b.close()
+        """Release the archive. Files still open keep it until they are closed. Calling
+        it again does nothing."""
+        core, self._core = self._core, None
+        if core is not None:
+            core.release()
 
     @property
     def closed(self) -> bool:
-        return self._backend is None
+        return self._core is None
 
     def __enter__(self) -> Archive:
         return self

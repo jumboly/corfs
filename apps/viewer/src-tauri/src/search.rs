@@ -298,10 +298,7 @@ mod tests {
             };
             let p = write_entries(dir.path(), name, &refs, &["empty", "地図/空"], ci, 128);
             let a = Archive::open_mapped(&p).unwrap();
-            assert!(
-                a.block_count().unwrap_or_default() > 3,
-                "several index blocks"
-            );
+            assert!(a.block_count() > 3, "several index blocks");
             for (scope, pattern) in [
                 ("", "readme"),
                 ("", "*.png"),
@@ -325,13 +322,18 @@ mod tests {
                     |_, _| ControlFlow::Continue(()),
                 )
                 .unwrap();
+                // A case-insensitive archive stores and reports folded paths (spec §6.4).
+                let fold = |s: &str| {
+                    if ci {
+                        s.to_ascii_lowercase()
+                    } else {
+                        s.to_owned()
+                    }
+                };
                 // Model: every path and every ancestor folder, filtered by hand.
                 let mut all: Vec<String> = Vec::new();
-                for f in refs
-                    .iter()
-                    .map(|s| s.to_string())
-                    .chain(["empty", "地図/空"].iter().map(|s| s.to_string()))
-                {
+                for f in refs.iter().chain(["empty", "地図/空"].iter()) {
+                    let f = fold(f);
                     let parts: Vec<&str> = f.split('/').collect();
                     for i in 1..=parts.len() {
                         all.push(parts[..i].join("/"));
@@ -339,16 +341,8 @@ mod tests {
                 }
                 all.sort();
                 all.dedup();
-                let in_scope = |p: &str| {
-                    let fold = |s: &str| {
-                        if ci {
-                            s.to_ascii_lowercase()
-                        } else {
-                            s.to_owned()
-                        }
-                    };
-                    scope.is_empty() || fold(p).starts_with(&format!("{}/", fold(scope)))
-                };
+                let in_scope =
+                    |p: &str| scope.is_empty() || p.starts_with(&format!("{}/", fold(scope)));
                 let mut want: Vec<String> = all
                     .into_iter()
                     .filter(|p| in_scope(p))

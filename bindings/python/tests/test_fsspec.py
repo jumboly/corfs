@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from helpers import Tree, expected_children, pack, random_tree, run_cli
+from helpers import Tree, expected_children, pack, random_tree
 
 import corfs
 
@@ -66,7 +66,7 @@ def check_fs(fs: Any, t: Tree) -> None:
         assert fs.ls(p, detail=False) == [p]
     for d in ["", *t.dirs]:
         assert fs.isdir(d)
-        want = expected_children(t, d, False)
+        want = expected_children(t, d)
         got = fs.ls(d, detail=True)
         assert [x["name"] for x in got] == [f"{d}/{e.name}" if d else e.name for e in want]
         assert [x["size"] for x in got] == [e.size for e in want]
@@ -116,7 +116,7 @@ def test_chained_urls_and_target_protocol(tmp_path: Path) -> None:
         assert f.read().splitlines() == ["a,b", "1,2", "3,4"]
     fs, inner = fsspec.core.url_to_fs("corfs://d0::memory://store/a.corfs")
     assert isinstance(fs, CorfsFileSystem) and inner == "d0"
-    assert fs.ls("d0", detail=False) == [f"d0/{e.name}" for e in expected_children(t, "d0", False)]
+    assert fs.ls("d0", detail=False) == [f"d0/{e.name}" for e in expected_children(t, "d0")]
 
     fs = CorfsFileSystem(fo="/store/a.corfs", target_protocol="memory")
     check_fs(fs, t)
@@ -143,28 +143,6 @@ def test_reads_by_range_on_a_remote_store(tmp_path: Path) -> None:
     assert reads[0][1:] == (0, 65536)
     assert reads[-1][2] - reads[-1][1] == 10  # type: ignore[operator]
     check_fs(CorfsFileSystem(fo="countmem://r/a.corfs"), t)
-
-
-def test_collection_on_any_store(tmp_path: Path) -> None:
-    t = random_tree(22, files=60)
-    root = tmp_path / "c"
-    root.mkdir()
-    pack(t.without("d1"), root / "base.corfs")
-    (root / "sub").mkdir()
-    pack(t.subtree("d1"), root / "sub" / "d1.corfs")
-    run_cli("collection", "create", "w.corfs.json", "=base.corfs", "d1=sub/d1.corfs", cwd=root)
-    mem = fsspec.filesystem("countmem")
-    for name in ["w.corfs.json", "base.corfs", "sub/d1.corfs"]:
-        mem.pipe_file(f"/col/{name}", (root / name).read_bytes())
-    for fo in ["countmem://col/w.corfs.json", str(root / "w.corfs.json")]:
-        fs = CorfsFileSystem(fo=fo)
-        assert fs.archive.collection_rows is not None
-        check_fs(fs, t)
-        fs.close()
-    fs, inner = fsspec.core.url_to_fs("corfs://d1::countmem://col/w.corfs.json")
-    assert fs.ls(inner, detail=False) == [f"d1/{e.name}" for e in expected_children(t, "d1", False)]
-    with pytest.raises(IsADirectoryError):
-        fsspec.open("corfs://d1::countmem://col/w.corfs.json", "rb").open()
 
 
 def test_read_only(tmp_path: Path) -> None:
@@ -204,31 +182,5 @@ def test_existing_archive_and_text_io(tmp_path: Path) -> None:
 def test_missing_container(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         CorfsFileSystem(fo=str(tmp_path / "missing.corfs"))
-    with pytest.raises(FileNotFoundError):
-        CorfsFileSystem(fo="memory://nothing/here.corfs.json")
     with pytest.raises(corfs.CorfsError):
         CorfsFileSystem(fo="memory://nothing/here.corfs")
-
-
-def test_manifests_are_told_by_name() -> None:
-    # The same cases as the CLI's and the viewer's: spec/collection.md section 2.
-    from corfs.fs import is_manifest_name
-
-    for yes in [
-        "/d/world.corfs.json",
-        "m.JSON",
-        "https://h/m.corfs.json?sig=1",
-        "https://h/m.json#x",
-        "/d/a#1.corfs.json",
-        "/d/a?b.json",
-    ]:
-        assert is_manifest_name(yes), yes
-    for no in [
-        "/d/a.corfs",
-        "https://h/a.corfs?x=.json",
-        "https://h/a.corfs#.json",
-        "json",
-        "/d/.jsonx",
-        "/d/a.json#x",
-    ]:
-        assert not is_manifest_name(no), no

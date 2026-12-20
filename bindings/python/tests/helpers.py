@@ -46,10 +46,8 @@ def cli() -> str:
     return path
 
 
-def run_cli(*args: str | os.PathLike[str], cwd: Path | None = None) -> str:
-    res = subprocess.run(
-        [cli(), *map(str, args)], cwd=cwd, capture_output=True, text=True, encoding="utf-8"
-    )
+def run_cli(*args: str | os.PathLike[str]) -> str:
+    res = subprocess.run([cli(), *map(str, args)], capture_output=True, text=True, encoding="utf-8")
     if res.returncode != 0:
         raise AssertionError(f"corfs {args} failed: {res.stderr}")
     return res.stdout
@@ -78,56 +76,34 @@ class Tree:
         for k in range(1, len(parts)):
             self.dirs.add("/".join(parts[:k]))
 
-    def subtree(self, top: str) -> Tree:
-        """Everything at or below ``top`` (full paths kept)."""
-        t = Tree()
-        for p, d in self.files.items():
-            if covers(top, p):
-                t.add_file(p, d)
-        for p in self.dirs:
-            if covers(top, p):
-                t.add_dir(p)
-        return t
-
-    def without(self, top: str) -> Tree:
-        t = Tree()
-        for p, d in self.files.items():
-            if not covers(top, p):
-                t.add_file(p, d)
-        for p in self.dirs:
-            if not covers(top, p):
-                t.add_dir(p)
-        return t
-
-    def merged(self, other: Tree) -> Tree:
-        t = Tree(dict(self.files), set(self.dirs))
-        for p, d in other.files.items():
-            t.add_file(p, d)
-        for p in other.dirs:
-            t.add_dir(p)
-        return t
+    def folded(self) -> Tree:
+        """What a case-insensitive archive of this tree holds: every path lower-cased
+        (ASCII only), the original spelling gone (``spec/format.md`` section 6.4)."""
+        return Tree({fold(p): d for p, d in self.files.items()}, {fold(p) for p in self.dirs})
 
 
-def covers(top: str, p: str) -> bool:
-    return top == "" or p == top or p.startswith(top + "/")
-
-
-def sort_key(name: str, ci: bool) -> bytes:
-    b = name.encode("utf-8")
-    return b.lower() + b"\xfe" if ci else b  # bytes.lower() folds A-Z only, as the spec
+def fold(s: str) -> str:
+    """ASCII lower-casing, as the spec's ``fold`` (``str.lower`` would fold ``É`` too)."""
+    return s.encode("utf-8").lower().decode("utf-8")  # bytes.lower() folds A-Z only
 
 
 def parent_of(p: str) -> str:
     return p.rpartition("/")[0]
 
 
-def expected_children(t: Tree, d: str, ci: bool) -> list[Entry]:
+def expected_children(t: Tree, d: str) -> list[Entry]:
+    """The listing of ``d``: files, then directories, each by the bytes of the name
+    (``spec/format.md`` section 6.5)."""
     files = [p for p in t.files if parent_of(p) == d and p != d]
     dirs = [p for p in t.dirs if parent_of(p) == d and p != d]
     out = []
-    for p in sorted(files, key=lambda p: sort_key(p.rpartition("/")[2], ci)):
+
+    def by_name(p: str) -> bytes:
+        return p.rpartition("/")[2].encode("utf-8")
+
+    for p in sorted(files, key=by_name):
         out.append(Entry(p.rpartition("/")[2], Kind.FILE, len(t.files[p])))
-    for p in sorted(dirs, key=lambda p: sort_key(p.rpartition("/")[2], ci)):
+    for p in sorted(dirs, key=by_name):
         out.append(Entry(p.rpartition("/")[2], Kind.DIR, 0))
     return out
 
@@ -147,7 +123,8 @@ def random_tree(
 ) -> Tree:
     """A random tree. Top-level names are plain ASCII (they become files and ZIP names
     on disk, see :func:`pack`); deeper names use any characters, including names that
-    differ only in case (when ``ci`` is false) and identical contents (for dedup)."""
+    differ only in case (when ``ci`` is false; when it is true, names that fold to the
+    same name cannot share a directory) and identical contents (for dedup)."""
     rng = random.Random(seed)
     t = Tree()
     contents = [rng.randbytes(rng.randint(0, 3000)) for _ in range(20)]
@@ -159,7 +136,7 @@ def random_tree(
             if budget[0] <= 0:
                 return
             name = random_name(rng)
-            key = name.lower() if ci else name
+            key = fold(name) if ci else name
             if key in used:
                 continue
             used.add(key)
@@ -382,17 +359,33 @@ def range_server(root: Path) -> Iterator[RangeServer]:
 
 
 class CountingSource:
-    """Wraps a source and counts reads (each one a request for a remote store)."""
+    """Wraps a source and counts reads (each one a request for a remote store).
 
-    def __init__(self, inner: corfs.RangeSource, log: list[tuple[int, int]] | None = None) -> None:
+    With ``head``, the first read of an open returns at most that many bytes. The test
+    archives are smaller than that read (64 KiB) and would arrive whole with it, after
+    which nothing is read; tests that look at what is read pass ``head``. A real source
+    returns the whole head asked for; this bends that on purpose, in a way the reader
+    accepts because the inner source knows the length (by the time it is asked).
+    """
+
+    def __init__(
+        self,
+        inner: corfs.RangeSource,
+        log: list[tuple[int, int]] | None = None,
+        *,
+        head: int | None = None,
+    ) -> None:
         self.inner = inner
         self.log: list[tuple[int, int]] = [] if log is None else log
+        self.head = head
 
     def read_range(self, offset: int, length: int) -> bytes:
         self.log.append((offset, length))
         return self.inner.read_range(offset, length)
 
     def read_head(self, length: int) -> bytes:
+        if self.head is not None:
+            length = min(length, self.head)
         self.log.append((0, length))
         return self.inner.read_head(length)
 

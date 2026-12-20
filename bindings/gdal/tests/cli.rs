@@ -330,8 +330,7 @@ fn broken_inputs_fail_with_a_message() {
     fs::write(f.root.join("truncated.corfs"), &good[..good.len() / 2]).unwrap();
     let header = *corfs::Archive::open_mapped(&f.root.join("a.corfs"))
         .unwrap()
-        .header()
-        .unwrap();
+        .header();
     let mut bad_root = good.clone();
     let r0 = header.root.offset as usize;
     for b in &mut bad_root[r0 + 4..r0 + 12] {
@@ -440,14 +439,14 @@ fn case_insensitive_archive() {
     if !has_gdal_cli("case_insensitive_archive") {
         return;
     }
-    // Listings keep the stored spelling.
+    // Listings give the stored names, in lower case: the spelling `Dir` is not kept.
     let out = ok(
         Some(&f.plugins),
         &f.root,
         "gdal",
         &["vsi", "list", "/vsicorfs/ci.corfs/"],
     );
-    assert_eq!(out.trim(), "Dir");
+    assert_eq!(out.trim(), "dir");
     let out = ok(
         Some(&f.plugins),
         &f.root,

@@ -1,4 +1,4 @@
-"""An fsspec file system over a CORFS archive or collection (needs ``fsspec``).
+"""An fsspec file system over a CORFS archive (needs ``fsspec``).
 
 Registered as the ``corfs`` protocol through the ``fsspec.specs`` entry point, and
 modelled on fsspec's own archive file systems (``zip``, ``tar``): the container is
@@ -9,94 +9,50 @@ given as ``fo`` (a path or URL on any fsspec file system), optionally with
     with fsspec.open("corfs://map/osaka/roads.shp::s3://bucket/world.corfs") as f: ...
 
 The container is read by range requests through its file system, so nothing is
-downloaded as a whole. A name ending in ``.json`` (any case; for a URL, before any
-query or fragment) is opened as a collection manifest, the rule of
-``spec/collection.md`` section 2 that the ``corfs`` command and the viewer follow too.
-Read-only: every writing
-method raises :class:`~corfs.UnsupportedError`.
+downloaded as a whole. Read-only: every writing method raises
+:class:`~corfs.UnsupportedError`.
 """
 
 from __future__ import annotations
 
 import io
 import os
-import posixpath
 from typing import Any
 
 import fsspec
 from fsspec.spec import AbstractFileSystem
 
-from ._archive import DEFAULT_MAX_OPEN_ARCHIVES, Archive, Kind
-from ._collection import MAX_MANIFEST_LEN, resolve_url
-from ._core import DEFAULT_PREFIX_BYTES
-from ._errors import NotFoundError, UnsupportedError
-from ._source import FsspecSource, RangeSource
+from ._archive import Archive, Kind
+from ._errors import UnsupportedError
+from ._source import FsspecSource
 
 _BUFFER = 64 * 1024
-
-
-def is_manifest_name(path: str) -> bool:
-    """A name ending in ``.json`` (ASCII case ignored) is a collection manifest; for a
-    URL (a name with ``://``), the part before the first ``?`` or ``#`` is looked at,
-    while in other names those are plain characters (``spec/collection.md`` section 2)."""
-    if "://" in path:
-        path = path.split("#", 1)[0].split("?", 1)[0]
-    return path.lower().endswith(".json")
 
 
 def _is_local(fs: Any) -> bool:
     return "file" in (fs.protocol if isinstance(fs.protocol, tuple) else (fs.protocol,))
 
 
-def open_on(
-    fs: Any,
-    path: str,
-    *,
-    mapped: bool = False,
-    verify_files: bool = True,
-    max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
-) -> Archive:
-    """Open the archive or manifest at ``path`` on the fsspec file system ``fs``.
+def open_on(fs: Any, path: str, *, mapped: bool = False, verify_files: bool = True) -> Archive:
+    """Open the archive at ``path`` on the fsspec file system ``fs``.
 
     Local files are read with positioned reads (or memory-mapped with ``mapped=True``);
-    files on other file systems with ``fs.cat_file`` ranges. A collection's archive
-    references resolve against the manifest's location (for an http(s) URL with the
-    rules of ``spec/collection.md`` section 4, query string included).
+    files on other file systems with ``fs.cat_file`` ranges.
     """
     if _is_local(fs):
         local = fs._strip_protocol(path)
-        if is_manifest_name(local):
-            open_c = Archive.open_collection_mapped if mapped else Archive.open_collection_unmapped
-            return open_c(local, verify_files=verify_files, max_open_archives=max_open_archives)
         open_a = Archive.open_mapped if mapped else Archive.open_unmapped
         return open_a(local, verify_files=verify_files)
-    if not is_manifest_name(path):
-        return Archive.open_remote(
-            FsspecSource(fs, path), verify_files=verify_files, prefix_bytes=DEFAULT_PREFIX_BYTES
-        )
-    try:
-        with fs.open(path, "rb") as f:
-            manifest = f.read(MAX_MANIFEST_LEN + 1)
-    except FileNotFoundError as e:
-        raise NotFoundError(f"{path}: no such file") from e
-
-    def source_for(ref: str) -> RangeSource:
-        if path.lower().startswith(("http://", "https://")):
-            return FsspecSource(fs, resolve_url(path, ref))
-        return FsspecSource(fs, posixpath.join(posixpath.dirname(path), ref))
-
-    return Archive.open_collection_remote(
-        manifest, source_for, verify_files=verify_files, max_open_archives=max_open_archives
-    )
+    return Archive.open_remote(FsspecSource(fs, path), verify_files=verify_files)
 
 
 class CorfsFileSystem(AbstractFileSystem):  # type: ignore[misc]
-    """Read-only view of a CORFS archive or collection as an fsspec file system.
+    """Read-only view of a CORFS archive as an fsspec file system.
 
     Parameters
     ----------
     fo:
-        The archive or manifest: a path or URL (resolved with fsspec, or on
+        The archive: a path or URL (resolved with fsspec, or on
         ``target_protocol`` if given), or an already opened :class:`~corfs.Archive`.
     target_protocol, target_options:
         The file system holding ``fo`` and its options, as for fsspec's ``zip``.
@@ -105,8 +61,6 @@ class CorfsFileSystem(AbstractFileSystem):  # type: ignore[misc]
         failed read of a mapping (network file system) kills the process.
     verify_files:
         Check each whole-file read against its CRC-32C (see :class:`~corfs.Archive`).
-    max_open_archives:
-        For a collection, how many archives to keep open.
     """
 
     protocol = "corfs"
@@ -124,7 +78,6 @@ class CorfsFileSystem(AbstractFileSystem):  # type: ignore[misc]
         *,
         mapped: bool = False,
         verify_files: bool = True,
-        max_open_archives: int = DEFAULT_MAX_OPEN_ARCHIVES,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -135,19 +88,13 @@ class CorfsFileSystem(AbstractFileSystem):  # type: ignore[misc]
             return
         url = os.fspath(fo)
         if not url:
-            raise ValueError("fo= must name the archive or manifest")
+            raise ValueError("fo= must name the archive")
         if target_protocol:
             fs = fsspec.filesystem(target_protocol, **(target_options or {}))
             path = fs._strip_protocol(url)
         else:
             fs, path = fsspec.core.url_to_fs(url, **(target_options or {}))
-        self.archive = open_on(
-            fs,
-            path,
-            mapped=mapped,
-            verify_files=verify_files,
-            max_open_archives=max_open_archives,
-        )
+        self.archive = open_on(fs, path, mapped=mapped, verify_files=verify_files)
 
     @classmethod
     def _strip_protocol(cls, path: Any) -> str:

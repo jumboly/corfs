@@ -70,17 +70,17 @@ test('folders first, then files; a small directory is sorted naturally', async (
   await expect(page.getByTestId('ci-badge')).toBeVisible();
   await expect(page.getByTestId('file-list')).toHaveAttribute('data-mode', 'sorted');
   const names = await rows(page).locator('.name').allTextContents();
-  expect(names.slice(0, 7)).toEqual(['deep', 'many', 'MixedCase', 'photos', 'text', 'tiles', '日本語']);
+  expect(names.slice(0, 7)).toEqual(['deep', 'many', 'mixedcase', 'photos', 'text', 'tiles', '日本語']);
   expect(names[7]).toBe('data.bin');
   await expect(count(page)).toHaveText('14 件');
   // Folders appear in the tree too, in the same order.
   const tree = await page.locator('[data-testid="tree-node"]').allTextContents();
-  expect(tree.map((s) => s.trim())).toEqual(['sample.corfs', 'deep', 'many', 'MixedCase', 'photos', 'text', 'tiles', '日本語']);
+  expect(tree.map((s) => s.trim())).toEqual(['sample.corfs', 'deep', 'many', 'mixedcase', 'photos', 'text', 'tiles', '日本語']);
   // Natural order: img2 before img10, mixed case ignored, folders first.
   await clickTree(page, 'photos');
   await expect(count(page)).toHaveText('127 件');
   const photos = await rows(page).locator('.name').allTextContents();
-  expect(photos.slice(0, 8)).toEqual(['Album1', 'album2', 'album10', 'Alpha.png', 'beta.PNG', 'img1.png', 'img2.png', 'img3.png']);
+  expect(photos.slice(0, 8)).toEqual(['album1', 'album2', 'album10', 'alpha.png', 'beta.png', 'img1.png', 'img2.png', 'img3.png']);
 });
 
 test('open, tree, and paging to the end of a 200,000-file directory (key order)', async ({ page }) => {
@@ -148,7 +148,7 @@ test('sorting by each column and direction', async ({ page }) => {
   await page.getByTestId('sort-name').click();
   await expect(name).toHaveAttribute('aria-sort', 'descending');
   await expect.poll(first).toBe('album10');
-  await expect.poll(firstFile).toBe('Zeta.bin');
+  await expect.poll(firstFile).toBe('zeta.bin');
 
   await page.getByTestId('sort-size').click();
   await expect(sizeH).toHaveAttribute('aria-sort', 'ascending');
@@ -158,12 +158,12 @@ test('sorting by each column and direction', async ({ page }) => {
   await expect(rows(page).nth(0)).toHaveAttribute('data-kind', 'dir');
   await page.getByTestId('sort-size').click();
   await expect(sizeH).toHaveAttribute('aria-sort', 'descending');
-  await expect.poll(firstFile).toBe('Zeta.bin');
+  await expect.poll(firstFile).toBe('zeta.bin');
   await page.screenshot({ path: shots('sorted-size-desc-light') });
 
   await page.getByTestId('sort-kind').click();
   await expect(kind).toHaveAttribute('aria-sort', 'ascending');
-  await expect.poll(firstFile).toBe('Zeta.bin'); // BIN < PNG < TXT
+  await expect.poll(firstFile).toBe('zeta.bin'); // BIN < PNG < TXT
   await page.getByTestId('sort-kind').click();
   await expect.poll(firstFile).toBe('notes.txt');
 
@@ -189,12 +189,12 @@ test('type-ahead in a sorted directory and in a key-order one', async ({ page })
   // After a pause, a new prefix; case does not matter.
   await page.waitForTimeout(1100);
   await page.keyboard.type('ZE');
-  await expect(selectedRow(page)).toContainText('Zeta.bin');
+  await expect(selectedRow(page)).toContainText('zeta.bin');
   // No match: a quiet note, the selection stays.
   await page.waitForTimeout(1100);
   await page.keyboard.type('qq');
   await expect(page.getByTestId('typeahead-miss')).toContainText('qq');
-  await expect(selectedRow(page)).toContainText('Zeta.bin');
+  await expect(selectedRow(page)).toContainText('zeta.bin');
 
   // 200,000 files in key order: the list re-anchors at the hit instead of scanning.
   await clickTree(page, 'tiles');
@@ -358,14 +358,14 @@ test('breadcrumbs, path editing and history', async ({ page }) => {
   const more = page.getByTestId('crumb-more');
   await expect(more).toBeVisible();
   await expect(page.locator('[data-testid="crumb"]').first()).toHaveText('sample.corfs');
-  await expect(page.locator('[data-testid="crumb"]').last()).toHaveText('L12');
+  await expect(page.locator('[data-testid="crumb"]').last()).toHaveText('l12');
   await page.screenshot({ path: shots('breadcrumbs-light') });
   await more.click();
   const hidden = page.getByTestId('crumb-hidden');
   await expect(hidden.first()).toHaveText('deep');
   await page.screenshot({ path: shots('breadcrumbs-menu-light') });
   await hidden.first().click();
-  await expect(rows(page).first()).toContainText('L1');
+  await expect(rows(page).first()).toContainText('l1');
   // Segments navigate.
   await page.locator('[data-testid="crumb"]').first().click();
   await expect(rows(page).first()).toContainText('deep');
@@ -385,18 +385,18 @@ test('breadcrumbs, path editing and history', async ({ page }) => {
   await expect(selectedRow(page)).toContainText('sjis.txt');
   await expect(page.getByTestId('forward')).toBeDisabled();
 
-  // ⌘L edits the path; Esc cancels; Enter jumps (any case: stored spelling shown).
+  // ⌘L edits the path; Esc cancels; Enter jumps (any case: the stored, folded path shown).
   await page.keyboard.press('Meta+KeyL');
   const input = page.getByTestId('path-input');
   await expect(input).toBeFocused();
   await expect(input).toHaveValue('text/sjis.txt');
   await input.press('Escape');
   await expect(page.getByTestId('breadcrumbs')).toBeVisible();
-  await jump(page, 'mixedcase/README.txt');
-  await expect(page.getByTestId('detail-path')).toHaveText('MixedCase/ReadMe.TXT');
-  await expect(page.locator('[data-testid="crumb"]').last()).toHaveText('MixedCase');
-  await expect(selectedRow(page)).toContainText('ReadMe.TXT');
-  await expect(page.locator('[data-testid="tree-node"][data-path="MixedCase"]')).toBeVisible();
+  await jump(page, 'MixedCase/HELLO.txt');
+  await expect(page.getByTestId('detail-path')).toHaveText('mixedcase/hello.txt');
+  await expect(page.locator('[data-testid="crumb"]').last()).toHaveText('mixedcase');
+  await expect(selectedRow(page)).toContainText('hello.txt');
+  await expect(page.locator('[data-testid="tree-node"][data-path="mixedcase"]')).toBeVisible();
 });
 
 test('path bar: miss, invalid, Japanese, deep path', async ({ page }) => {
@@ -420,7 +420,7 @@ test('path bar: miss, invalid, Japanese, deep path', async ({ page }) => {
 
   await jump(page, '/deep/L1/L2/L3/L4/L5/L6/L7/L8/L9/L10/L11/L12/');
   await expect(rows(page).first()).toContainText('leaf.txt');
-  await expect(page.locator('[data-testid="tree-node"][data-path$="/L12"]')).toBeVisible();
+  await expect(page.locator('[data-testid="tree-node"][data-path$="/l12"]')).toBeVisible();
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: shots('deep-tree-dark') });
 
@@ -462,9 +462,9 @@ test('copy paths from the context menu and with shortcuts', async ({ page, brows
   await page.keyboard.press('Meta+Alt+Shift+KeyC');
   await expect.poll(clip).toBe('/vsicorfs//Users/you/data/sample.corfs/photos/img2.png');
   // A folder, and nothing selected (the directory shown).
-  await clickTree(page, 'MixedCase');
+  await clickTree(page, 'mixedcase');
   await page.keyboard.press('Meta+Alt+KeyC');
-  await expect.poll(clip).toBe('MixedCase');
+  await expect.poll(clip).toBe('mixedcase');
 });
 
 test('Quick Look: Space opens, arrows move through files, Esc closes', async ({ page }) => {
@@ -484,13 +484,13 @@ test('Quick Look: Space opens, arrows move through files, Esc closes', async ({ 
   await expect(ql.locator('header .name')).toHaveText('img3.png');
   for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowLeft');
   // Stops at the first file: folders are not stepped into.
-  await expect(ql.locator('header .name')).toHaveText('Alpha.png');
+  await expect(ql.locator('header .name')).toHaveText('alpha.png');
   await page.keyboard.press('ArrowUp');
-  await expect(ql.locator('header .name')).toHaveText('Alpha.png');
+  await expect(ql.locator('header .name')).toHaveText('alpha.png');
   await page.keyboard.press('Escape');
   await expect(ql).toHaveCount(0);
   await expect(page.getByTestId('file-list')).toBeFocused();
-  await expect(selectedRow(page)).toContainText('Alpha.png');
+  await expect(selectedRow(page)).toContainText('alpha.png');
   // Text in Quick Look, closed with Space. (Reached by type-ahead: the row is off-screen;
   // Space right after typing would belong to the typed prefix.)
   await page.keyboard.type('notes');
@@ -553,7 +553,7 @@ test('preview variants and details', async ({ page }) => {
   forbidDialogs(page);
   await openSample(page);
 
-  await clickRow(page, 'README.txt');
+  await clickRow(page, 'readme.txt');
   const preview = page.getByTestId('preview');
   await expect(preview).toHaveAttribute('data-kind', 'text');
   await expect(page.getByTestId('preview-body')).toContainText('CORFS サンプルアーカイブ');
@@ -590,7 +590,7 @@ test('preview variants and details', async ({ page }) => {
   await clickRow(page, 'empty.txt');
   await expect(preview).toContainText('空のファイル');
 
-  await clickRow(page, 'README.txt');
+  await clickRow(page, 'readme.txt');
   await page.getByTestId('save').click();
   await expect(page.getByTestId('banner')).toContainText('保存しました');
 });

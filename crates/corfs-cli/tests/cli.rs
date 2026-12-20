@@ -433,11 +433,11 @@ fn ignore_case_pack_and_info() {
     ok(corfs(&[&"pack", &src, &ar, &"--ignore-case"]));
     assert!(ok(corfs(&[&"info", &ar])).contains("case:          insensitive"));
     assert_eq!(ok(corfs(&[&"cat", &ar, &"MAP/osaka/roads.shp"])), "shp");
-    // Names keep their spelling.
-    assert_eq!(ok(corfs(&[&"list", &ar, &"MAP"])), "Osaka/\n");
-    assert_eq!(ok(corfs(&[&"list", &ar])), "Map/Osaka/ROADS.SHP\n");
+    // Paths are stored in lower case: the original spelling is not kept.
+    assert_eq!(ok(corfs(&[&"list", &ar, &"MAP"])), "osaka/\n");
+    assert_eq!(ok(corfs(&[&"list", &ar])), "map/osaka/roads.shp\n");
     let url = serve(fs::read(&ar).unwrap());
-    assert_eq!(ok(corfs(&[&"list", &url])), "Map/Osaka/ROADS.SHP\n");
+    assert_eq!(ok(corfs(&[&"list", &url])), "map/osaka/roads.shp\n");
     assert_eq!(ok(corfs(&[&"cat", &url, &"map/OSAKA/roads.shp"])), "shp");
     let out = tmp.path().join("out");
     ok(corfs(&[&"extract", &ar, &out]));
@@ -445,7 +445,7 @@ fn ignore_case_pack_and_info() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(names, ["Map"]);
+    assert_eq!(names, ["map"]);
     let plain = tmp.path().join("p.corfs");
     ok(corfs(&[&"pack", &src, &plain]));
     assert!(ok(corfs(&[&"info", &plain])).contains("case:          sensitive"));
@@ -453,6 +453,61 @@ fn ignore_case_pack_and_info() {
         corfs(&[&"cat", &plain, &"map/osaka/roads.shp"]),
         "cat folded",
     );
+}
+
+/// `--ignore-case` writes what a case-sensitive pack of the same folder with its names
+/// in lower case writes, but for the header's flags and its CRC: the paths are
+/// folded, and nothing else differs (spec/format.md 6.4).
+#[test]
+fn ignore_case_is_the_lower_case_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = [
+        ("Map/Osaka/ROADS.SHP", "shp"),
+        ("Map/Osaka/roads.dbf", "dbf"),
+        ("Map/Kyoto/Roads.shp", "shp"),
+        ("README.md", "readme"),
+        ("a-B/C.txt", "c"),
+        ("Ａ全角/É.txt", "non-ASCII letters stay as they are"),
+        ("aB0/x", ""),
+    ];
+    let (mixed, lower) = (tmp.path().join("mixed"), tmp.path().join("lower"));
+    for (root, fold) in [(&mixed, false), (&lower, true)] {
+        for (p, d) in files {
+            let p = if fold {
+                p.to_ascii_lowercase()
+            } else {
+                p.into()
+            };
+            let p = root.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, d).unwrap();
+        }
+        fs::create_dir_all(root.join(if fold { "empty/dir" } else { "Empty/DIR" })).unwrap();
+    }
+    let (ci, cs) = (tmp.path().join("ci.corfs"), tmp.path().join("cs.corfs"));
+    let small = ["--block-size", "64"];
+    ok(corfs(&[
+        &"pack",
+        &mixed,
+        &ci,
+        &"--ignore-case",
+        &small[0],
+        &small[1],
+    ]));
+    ok(corfs(&[&"pack", &lower, &cs, &small[0], &small[1]]));
+    let (ci, cs) = (fs::read(&ci).unwrap(), fs::read(&cs).unwrap());
+    assert_eq!(ci.len(), cs.len());
+    // Header bytes 12..16 are the flags (bit 0: case-insensitive), 60..64 its CRC.
+    let differ: Vec<usize> = (0..ci.len()).filter(|&i| ci[i] != cs[i]).collect();
+    assert!(!differ.is_empty());
+    assert!(
+        differ
+            .iter()
+            .all(|i| (12..16).contains(i) || (60..64).contains(i)),
+        "{differ:?}"
+    );
+    assert_eq!(ci[12] & 1, 1);
+    assert_eq!(cs[12] & 1, 0);
 }
 
 /// Packs `files` (path, contents) and `dirs` into a new archive at `ar`, with `extra`
@@ -497,7 +552,7 @@ fn diff_output_summary_and_exit_status() {
     );
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
-        "4 added, 3 removed, 1 modified, 0 respelled\n"
+        "4 added, 3 removed, 1 modified\n"
     );
 
     // The same contents in another layout: identical.
@@ -511,22 +566,25 @@ fn diff_output_summary_and_exit_status() {
 }
 
 #[test]
-fn diff_ignore_case_respelled_and_mixed_modes() {
+fn diff_ignore_case_spellings_and_mixed_modes() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (tmp.path().join("a.corfs"), tmp.path().join("b.corfs"));
     let ic = ["--ignore-case"];
     pack_tree(tmp.path(), &a, &[("Map/ROADS.SHP", "s")], &[], &ic);
     pack_tree(tmp.path(), &b, &[("Map/roads.shp", "s")], &[], &ic);
+    // Both store `map/roads.shp`: another spelling of the input is no change.
     let out = corfs(&[&"diff", &a, &b]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "identical\n");
+    let c = tmp.path().join("c.corfs");
+    pack_tree(tmp.path(), &c, &[("MAP/Roads.SHP", "t")], &[], &ic);
+    let out = corfs(&[&"diff", &a, &c]);
     assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "M map/roads.shp\n");
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        "R Map/ROADS.SHP -> Map/roads.shp\n"
-    );
-    assert!(
-        String::from_utf8(out.stderr)
-            .unwrap()
-            .contains("1 respelled")
+        String::from_utf8(out.stderr).unwrap(),
+        "0 added, 0 removed, 1 modified\n"
     );
 
     let plain = tmp.path().join("plain.corfs");
@@ -739,462 +797,4 @@ fn merge_joins_archives_with_paths_kept() {
     assert!(!x.exists());
     let err = fail(corfs(&[&"merge", &"-o", &x]));
     assert!(err.contains("required"), "{err}");
-}
-
-// ---- Collections ------------------------------------------------------------------------
-
-/// Serves the files under `root` with `Range` support on 127.0.0.1 (200 with the whole
-/// file without `Range`, 404 for others), one request per connection; returns the base
-/// URL, ending in `/`. Queries are ignored, so tests can check that a manifest's query
-/// reaches its archives' URLs harmlessly.
-fn serve_dir(root: std::path::PathBuf) -> String {
-    use std::io::{BufRead, BufReader, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut range = None;
-            let mut target = String::new();
-            let mut r = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
-                if let Some(t) = line.strip_prefix("GET ") {
-                    target = t.split(' ').next().unwrap().to_owned();
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                    let (a, b) = v.trim().split_once('-').unwrap();
-                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
-                }
-                line.clear();
-            }
-            let path = target.split('?').next().unwrap().trim_start_matches('/');
-            let Ok(data) = fs::read(root.join(path)) else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                );
-                continue;
-            };
-            // A plain GET (a manifest's) is answered whole with 200, as by a static
-            // host that does not serve ranges of a compressed response.
-            let Some((a, b)) = range else {
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-                    data.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&data);
-                continue;
-            };
-            let b = b.min(data.len() - 1);
-            let body = &data[a..=b];
-            let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"1\"\r\n\
-                 Content-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\n\r\n",
-                data.len(),
-                body.len()
-            );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body);
-        }
-    });
-    format!("http://{addr}/")
-}
-
-/// spec/collection.md §11.1: a base and a newer region in a subdirectory.
-fn osaka(t: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let base = t.join("base-v1.corfs");
-    pack_tree(
-        t,
-        &base,
-        &[
-            ("map/kinki/osaka/roads.shp", "old roads"),
-            ("map/kinki/osaka/old.shp", "old"),
-            ("map/kinki/kyoto/roads.shp", "kyoto"),
-            ("readme.txt", "read me"),
-        ],
-        &[],
-        &[],
-    );
-    fs::create_dir(t.join("sub")).unwrap();
-    let region = t.join("sub").join("osaka-v2.corfs");
-    pack_tree(
-        t,
-        &region,
-        &[
-            ("map/kinki/osaka/roads.shp", "new roads"),
-            ("map/kinki/osaka/rail.shp", "rail"),
-        ],
-        &[],
-        &[],
-    );
-    (base, region)
-}
-
-#[test]
-fn collection_create_check_and_read() {
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path();
-    let (base, region) = osaka(t);
-    let m = t.join("m.corfs.json");
-    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
-    let s = ok(corfs(&[
-        &"collection",
-        &"create",
-        &m,
-        &row("map/kinki/osaka", &region),
-        &row("", &base),
-    ]));
-    assert_eq!(s, "rows:          2\narchives:      2\n");
-    let text = fs::read_to_string(&m).unwrap();
-    // The reference into the subdirectory is written with '/' on every OS.
-    assert!(
-        text.contains(r#""archive": "sub/osaka-v2.corfs""#),
-        "{text}"
-    );
-    let parsed = corfs::collection::Manifest::parse(text.as_bytes()).unwrap();
-    assert_eq!(parsed.rows[0].path, "", "canonical order");
-    assert_eq!(parsed.rows[0].size, fs::metadata(&base).unwrap().len());
-    assert_eq!(parsed.to_json(), text);
-    // The library opens and reads it.
-    let a = corfs::Archive::open_collection_mapped(&m).unwrap();
-    assert_eq!(
-        a.get("map/kinki/osaka/roads.shp")
-            .unwrap()
-            .unwrap()
-            .as_ref(),
-        b"new roads"
-    );
-    assert_eq!(a.get("map/kinki/osaka/old.shp").unwrap(), None);
-
-    // Same rows in another order, from a file (CRLF, a blank line) or stdin, relative
-    // to the working directory: the same bytes.
-    let m2 = t.join("m2.corfs.json");
-    ok(corfs(&[
-        &"collection",
-        &"create",
-        &m2,
-        &row("", &base),
-        &row("map/kinki/osaka", &region),
-    ]));
-    assert_eq!(fs::read(&m2).unwrap(), text.as_bytes());
-    let list = t.join("rows.tsv");
-    fs::write(
-        &list,
-        format!(
-            "map/kinki/osaka\t{}\r\n\r\n\t{}\r\n",
-            region.display(),
-            base.display()
-        ),
-    )
-    .unwrap();
-    let m3 = t.join("m3.corfs.json");
-    ok(corfs(&[
-        &"collection",
-        &"create",
-        &m3,
-        &"--rows-from",
-        &list,
-    ]));
-    assert_eq!(fs::read(&m3).unwrap(), text.as_bytes());
-    let out = Command::new(env!("CARGO_BIN_EXE_corfs"))
-        .current_dir(t)
-        .args(["collection", "create", "m4.corfs.json", "=base-v1.corfs"])
-        .args(["--rows-from", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut c| {
-            use std::io::Write;
-            c.stdin
-                .take()
-                .unwrap()
-                .write_all(b"map/kinki/osaka\tsub/osaka-v2.corfs\n")?;
-            c.wait_with_output()
-        })
-        .unwrap();
-    ok(out);
-    assert_eq!(fs::read(t.join("m4.corfs.json")).unwrap(), text.as_bytes());
-
-    // Reading commands take the manifest.
-    let s = ok(corfs(&[&"info", &m]));
-    assert_eq!(
-        s,
-        "collection:    2 rows, 2 archives\ncase:          sensitive\n\
-         row:           \"\" -> base-v1.corfs\n\
-         row:           \"map/kinki/osaka\" -> sub/osaka-v2.corfs\n"
-    );
-    assert_eq!(ok(corfs(&[&"list", &m, &""])), "readme.txt\nmap/\n");
-    assert_eq!(ok(corfs(&[&"list", &m, &"map/kinki"])), "kyoto/\nosaka/\n");
-    assert_eq!(
-        ok(corfs(&[&"list", &m, &"map/kinki/osaka"])),
-        "rail.shp\nroads.shp\n"
-    );
-    assert_eq!(
-        ok(corfs(&[&"cat", &m, &"map/kinki/osaka/roads.shp"])),
-        "new roads"
-    );
-    assert_eq!(
-        ok(corfs(&[&"cat", &m, &"map/kinki/kyoto/roads.shp"])),
-        "kyoto"
-    );
-    assert!(fail(corfs(&[&"cat", &m, &"map/kinki/osaka/old.shp"])).contains("no such file"));
-
-    // Whole-archive commands refuse it, saying why.
-    let out_dir = t.join("out");
-    let runs: [(&str, Output); 6] = [
-        ("list", corfs(&[&"list", &m])),
-        ("verify", corfs(&[&"verify", &m])),
-        ("extract", corfs(&[&"extract", &m, &out_dir])),
-        ("diff", corfs(&[&"diff", &base, &m])),
-        ("merge", corfs(&[&"merge", &m, &"-o", &t.join("x.corfs")])),
-        ("check", corfs(&[&"collection", &"check", &m, &"--full"])),
-    ];
-    for (cmd, out) in runs {
-        if cmd == "check" {
-            assert_eq!(ok(out), "ok: 2 rows, 2 archives, 6 files verified\n");
-            continue;
-        }
-        let err = fails_cleanly(out, cmd);
-        assert!(err.contains("a collection manifest"), "{cmd}: {err}");
-    }
-    assert!(!out_dir.exists());
-    assert_eq!(
-        ok(corfs(&[&"collection", &"check", &m])),
-        "ok: 2 rows, 2 archives\n"
-    );
-
-    // Over HTTP, with a query string carried to the archives.
-    let url = format!("{}m.corfs.json?sig=1", serve_dir(t.to_owned()));
-    assert_eq!(ok(corfs(&[&"info", &url])), ok(corfs(&[&"info", &m])));
-    assert_eq!(
-        ok(corfs(&[&"list", &url, &"map/kinki/osaka"])),
-        "rail.shp\nroads.shp\n"
-    );
-    assert_eq!(
-        ok(corfs(&[&"cat", &url, &"map/kinki/osaka/roads.shp"])),
-        "new roads"
-    );
-    assert_eq!(
-        ok(corfs(&[&"collection", &"check", &url])),
-        "ok: 2 rows, 2 archives\n"
-    );
-    assert!(fail(corfs(&[&"collection", &"check", &url, &"--full"])).contains("local"));
-}
-
-#[test]
-fn collection_create_errors() {
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path();
-    let (base, region) = osaka(t);
-    let ci = t.join("ci.corfs");
-    pack_tree(t, &ci, &[("q", "q")], &[], &["--ignore-case"]);
-    let spaced = t.join("a b.corfs");
-    fs::copy(&base, &spaced).unwrap();
-    let not_corfs = t.join("text.corfs");
-    fs::write(
-        &not_corfs,
-        "not an archive, but long enough for a header ".repeat(3),
-    )
-    .unwrap();
-    let inner = t.join("inner");
-    fs::create_dir(&inner).unwrap();
-    let tsv = t.join("bad.tsv");
-    fs::write(&tsv, "x\ty.corfs\nno tab here\n").unwrap();
-    let m = t.join("m.corfs.json");
-    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
-    let cases: Vec<(Vec<String>, &Path, &str)> = vec![
-        (
-            vec![row("", &base)],
-            &inner,
-            "not in the manifest's directory",
-        ),
-        (vec![row("", &spaced)], t, "cannot be written in a manifest"),
-        (vec![row("", &base), row("q", &ci)], t, "--ignore-case"),
-        (vec![row("a//b", &base)], t, "not a valid archive path"),
-        (vec![row("/a", &base)], t, "not a valid archive path"),
-        (vec![row("", &t.join("missing.corfs"))], t, "missing.corfs"),
-        (vec![row("", &not_corfs)], t, "not a CORFS archive"),
-        (vec!["no-equals-sign".into()], t, "PATH=ARCHIVE"),
-        (vec!["x=".into()], t, "PATH=ARCHIVE"),
-        (vec![], t, "no rows"),
-        (vec![row("a", &base), row("a", &region)], t, "same path"),
-        (
-            vec!["--rows-from".into(), tsv.display().to_string()],
-            t,
-            "line 2",
-        ),
-    ];
-    for (args, dir, want) in cases {
-        let out_m = dir.join("m.corfs.json");
-        let mut a: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"collection", &"create", &out_m];
-        for x in &args {
-            a.push(x);
-        }
-        let err = fails_cleanly(corfs(&a), &format!("{args:?}"));
-        assert!(err.contains(want), "{args:?}: {err}");
-        assert!(!out_m.exists(), "{args:?} wrote a manifest");
-    }
-    // An existing manifest is not replaced (as `pack` does not replace an archive).
-    fs::write(&m, "keep").unwrap();
-    let err = fails_cleanly(
-        corfs(&[&"collection", &"create", &m, &row("", &base)]),
-        "exists",
-    );
-    assert!(err.contains("already exists"), "{err}");
-    assert_eq!(fs::read_to_string(&m).unwrap(), "keep");
-    // A row whose archive has nothing below it: written, with a warning.
-    let typo = t.join("typo.corfs.json");
-    let out = corfs(&[
-        &"collection",
-        &"create",
-        &typo,
-        &row("map/kinki/osak", &region),
-    ]);
-    let err = stderr_of(&out);
-    ok(out);
-    assert!(
-        err.contains("warning: row \"map/kinki/osak\"") && err.contains("nothing"),
-        "{err}"
-    );
-}
-
-#[test]
-fn collection_check_catches_missing_and_mismatched_archives() {
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path();
-    let (base, region) = osaka(t);
-    let m = t.join("m.corfs.json");
-    let row = |p: &str, a: &Path| format!("{p}={}", a.display());
-    ok(corfs(&[
-        &"collection",
-        &"create",
-        &m,
-        &row("", &base),
-        &row("map/kinki/osaka", &region),
-        &row("map/kinki/kyoto", &base),
-    ]));
-    let text = fs::read_to_string(&m).unwrap();
-    let check = |m: &Path| corfs(&[&"collection", &"check", &m]);
-    // Edits of the manifest: the archives stay, the rows no longer match them.
-    let crc = corfs::Archive::open_mapped(&region)
-        .unwrap()
-        .header()
-        .unwrap()
-        .root
-        .crc32c;
-    let edits = [
-        (
-            format!("\"root_crc32c\": {crc}"),
-            format!("\"root_crc32c\": {}", crc ^ 1),
-            "sub/osaka-v2.corfs (row \"map/kinki/osaka\")",
-            "root CRC-32C",
-        ),
-        (
-            "\"case_insensitive\": false".into(),
-            "\"case_insensitive\": true".into(),
-            "base-v1.corfs (rows \"\", \"map/kinki/kyoto\")",
-            "case-sensitive, the manifest says case-insensitive",
-        ),
-    ];
-    for (i, (from, to, which, why)) in edits.iter().enumerate() {
-        let e = t.join(format!("e{i}.corfs.json"));
-        assert!(text.contains(from.as_str()));
-        fs::write(&e, text.replace(from.as_str(), to)).unwrap();
-        let err = fail(check(&e));
-        assert!(
-            err.contains(&format!("corfs: {which}: ")) && err.contains(why),
-            "{err}"
-        );
-        assert!(err.contains("archives failed the check"), "{err}");
-    }
-    // Another archive in place of the region (another size), and the base gone: both
-    // reported in one run.
-    fs::rename(&region, t.join("old-region.corfs")).unwrap();
-    let other = t.join("other.corfs");
-    pack_tree(
-        t,
-        &other,
-        &[("map/kinki/osaka/x", "a longer file")],
-        &[],
-        &[],
-    );
-    fs::rename(&other, &region).unwrap();
-    fs::rename(&base, t.join("gone.corfs")).unwrap();
-    let err = fail(check(&m));
-    assert!(err.contains("its size is"), "{err}");
-    assert!(
-        err.contains("base-v1.corfs (rows \"\", \"map/kinki/kyoto\"): "),
-        "{err}"
-    );
-    assert!(err.contains("2 of 2 archives failed the check"), "{err}");
-    // A reading command fails on first use of the missing archive, not with "no file".
-    let err = fails_cleanly(corfs(&[&"cat", &m, &"readme.txt"]), "cat missing");
-    assert!(err.contains("base-v1.corfs"), "{err}");
-}
-
-/// spec/collection.md §11.2: regions made apart, joined by `corfs merge`, the rows
-/// re-pointed by a new manifest: reading gives the same.
-#[test]
-fn collection_regions_merged_read_the_same() {
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path();
-    let (a, b) = (t.join("r-56.corfs"), t.join("r-57.corfs"));
-    pack_tree(
-        t,
-        &a,
-        &[
-            ("tiles/14/56/25/1/2.png", "a12"),
-            ("tiles/14/56/25/1/3.png", "a13"),
-        ],
-        &[],
-        &[],
-    );
-    pack_tree(t, &b, &[("tiles/14/57/25/9/9.png", "b99")], &[], &[]);
-    let row = |p: &str, x: &Path| format!("{p}={}", x.display());
-    let m1 = t.join("v1.corfs.json");
-    ok(corfs(&[
-        &"collection",
-        &"create",
-        &m1,
-        &row("tiles/14/56/25", &a),
-        &row("tiles/14/57/25", &b),
-    ]));
-    let ab = t.join("r-14.corfs");
-    ok(corfs(&[&"merge", &a, &b, &"-o", &ab]));
-    let m2 = t.join("v2.corfs.json");
-    ok(corfs(&[
-        &"collection",
-        &"create",
-        &m2,
-        &row("tiles/14/56/25", &ab),
-        &row("tiles/14/57/25", &ab),
-    ]));
-    assert_eq!(
-        ok(corfs(&[&"collection", &"check", &m2])),
-        "ok: 2 rows, 1 archives\n"
-    );
-    let reads = |m: &Path| {
-        let mut s = String::new();
-        for dir in [
-            "",
-            "tiles",
-            "tiles/14",
-            "tiles/14/56/25/1",
-            "tiles/14/57/25/9",
-        ] {
-            s += &ok(corfs(&[&"list", &m, &dir]));
-        }
-        for f in [
-            "tiles/14/56/25/1/2.png",
-            "tiles/14/56/25/1/3.png",
-            "tiles/14/57/25/9/9.png",
-        ] {
-            s += &ok(corfs(&[&"cat", &m, &f]));
-        }
-        s
-    };
-    let before = reads(&m1);
-    assert!(before.contains("a12a13b99"), "{before}");
-    assert_eq!(reads(&m2), before);
 }

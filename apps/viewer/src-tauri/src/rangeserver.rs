@@ -12,8 +12,6 @@
 //! - `/norange/<file name>`: always `200` with the whole file (a server that ignores
 //!   Range).
 //! - `/stall/<file name>`: never answers (holds the connection for a while).
-//! - `/<relative path>` of another file in the same directory, served as the file is
-//!   (for a collection's manifest and its archives); no `..` or empty components.
 //! - anything else: `404`.
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -100,27 +98,17 @@ fn handle(stream: TcpStream, file: &Path) -> std::io::Result<()> {
     // Names with spaces or non-ASCII characters arrive percent-encoded.
     let path = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
     let mut w = stream;
-    let dir = file.parent().unwrap_or(Path::new(""));
-    let sibling = |p: &str| {
-        // No `..` or empty components: nothing outside the directory is served.
-        let ok = !p.split('/').any(|c| c.is_empty() || c == "." || c == "..");
-        Some(dir.join(p)).filter(|f| ok && f.is_file())
-    };
-    let (mode, served) = match path.strip_prefix('/') {
-        Some(p) if p == name => ("plain", file.to_path_buf()),
-        Some(p) if p == format!("norange/{name}") => ("norange", file.to_path_buf()),
-        Some(p) if p == format!("stall/{name}") => ("stall", file.to_path_buf()),
-        Some(p) => match sibling(p) {
-            Some(f) => ("plain", f),
-            None => return reply(&mut w, 404, &[], &[]),
-        },
-        None => return reply(&mut w, 404, &[], &[]),
+    let mode = match path.strip_prefix('/') {
+        Some(p) if p == name => "plain",
+        Some(p) if p == format!("norange/{name}") => "norange",
+        Some(p) if p == format!("stall/{name}") => "stall",
+        _ => return reply(&mut w, 404, &[], &[]),
     };
     if mode == "stall" {
         std::thread::sleep(Duration::from_secs(10));
         return Ok(());
     }
-    let mut f = std::fs::File::open(served)?;
+    let mut f = std::fs::File::open(file)?;
     let len = f.metadata()?.len();
     let range = range
         .filter(|_| mode == "plain")

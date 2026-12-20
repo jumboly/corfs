@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(r["dedupedFiles"], 1, "dup.bin equals f0000.bin");
         assert_eq!(r["archiveBytes"], std::fs::metadata(&dst).unwrap().len());
         let a = Archive::open_mapped(&dst).unwrap();
-        assert!(a.is_case_insensitive());
+        assert!(a.header().case_insensitive);
         a.verify().unwrap();
         assert_eq!(names_in(&out), vec!["a.corfs"], "no temporary files left");
         // The destination exists now: refused up front, and by the library too.

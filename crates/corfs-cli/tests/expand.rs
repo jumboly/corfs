@@ -646,6 +646,18 @@ fn collisions_are_errors() {
             &["--ignore-case"],
             &["roads/A", "roads/a", "ignoring case"],
         ),
+        // Two directories, or a file and a directory, equal ignoring case: a
+        // case-insensitive archive stores both at one lower-case path.
+        (
+            vec![("roads.zip", zip(vec![("Map/a", f("1")), ("map/b", f("2"))]))],
+            &["--ignore-case"],
+            &["roads/Map", "roads/map", "ignoring case"],
+        ),
+        (
+            vec![("roads.zip", zip(vec![("MAP", f("1")), ("map/b", f("2"))]))],
+            &["--ignore-case"],
+            &["roads/MAP", "roads/map", "ignoring case"],
+        ),
     ];
     for (items, opts, needles) in cases {
         let s = Scratch::new();

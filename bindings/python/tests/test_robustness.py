@@ -10,7 +10,7 @@ import tracemalloc
 from pathlib import Path
 
 import pytest
-from helpers import BytesSource, RangeServer, Tree, pack
+from helpers import BytesSource, CountingSource, RangeServer, Tree, pack
 from test_fixtures import FIXTURES
 
 import corfs
@@ -61,10 +61,10 @@ def open_all_ways(data: bytes, tmp: Path) -> list[corfs.Archive]:
         out.append(corfs.Archive.open_mapped(path))
     with contextlib.suppress(corfs.CorfsError):
         out.append(corfs.Archive.open_remote(BytesSource(data, known_size=False)))
-    # The fixtures fit in the default first read and are then read from it; with the
-    # header only, blocks and files are fetched.
+    # The fixtures fit in the first read and are then read from it; with the header
+    # only, blocks and files are fetched (the capped head needs the size known).
     with contextlib.suppress(corfs.CorfsError):
-        out.append(corfs.Archive.open_remote(BytesSource(data, known_size=False), prefix_bytes=64))
+        out.append(corfs.Archive.open_remote(CountingSource(BytesSource(data), head=64)))
     return out
 
 

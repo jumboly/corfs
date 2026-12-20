@@ -1,5 +1,5 @@
-"""The golden fixtures of the Rust crate (``crates/corfs/tests/fixtures``), read with
-the models documented in ``crates/corfs/tests/golden.rs``."""
+"""The golden fixtures of the Rust crate (``crates/corfs/tests/fixtures``), compared
+with models of what they hold (listed here from the CLI's ``corfs list``)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ def golden_model() -> Tree:
 
 
 def ci_model() -> Tree:
+    """The tree packed into ``v1-case-insensitive.corfs``; the archive holds it
+    lower-cased (``check_archive`` folds it), so ``É.txt`` and ``é.txt`` stay apart."""
     t = Tree()
     for p, d in {
         "README.md": b"read me\n",
@@ -84,8 +86,8 @@ def test_listing_starts_in_the_block_before_the_matching_root_key(
     open_archive: Opener, tmp_path: Path
 ) -> None:
     """In ``v1.corfs``, ``n/00``..``n/09`` end the block before the first root key under
-    ``n/`` + ``0x00``, which is ``n/10`` (spec section 5). Starting at that root key, as
-    the unique-match search of section 6.4 may, would drop ten files."""
+    ``n/`` + ``0x00``, which is ``n/10`` (spec section 5). Starting the listing at that
+    root key would drop ten files."""
     import corfs
 
     data = (FIXTURES / "v1.corfs").read_bytes()
@@ -105,8 +107,8 @@ def test_listing_starts_in_the_block_before_the_matching_root_key(
     # With the first read reaching only the header, the blocks the listing reads are
     # visible: the one before root key j is among them.
     log: list[tuple[int, int]] = []
-    source = CountingSource(corfs.FileSource(copy), log)
-    with corfs.Archive.open_remote(source, prefix_bytes=64) as a:
+    source = CountingSource(corfs.FileSource(copy), log, head=64)
+    with corfs.Archive.open_remote(source) as a:
         log.clear()
         names = [e.name for e in a.list("n", kinds=corfs.ListKinds.FILES)]
         assert names == want

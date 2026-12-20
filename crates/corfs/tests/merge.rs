@@ -184,14 +184,11 @@ fn overlaps_are_errors() {
         &out,
         &["d/x", "a file in", "a directory in"],
     );
-    // Two spellings of one path in a case-insensitive merge.
+    // Case-insensitive inputs hold lower-case paths: two spellings given to the
+    // writers are one path, a file in both.
     let m = pack_tree(d, "m", &[("Map/a", Some("1"))], true);
-    let n = pack_tree(d, "n", &[("map/b", Some("2"))], true);
-    merge_fails(
-        &[m.clone(), n.clone()],
-        &out,
-        &["Map", "map", "ignoring case"],
-    );
+    let n = pack_tree(d, "n", &[("MAP/A", Some("2"))], true);
+    merge_fails(&[m.clone(), n.clone()], &out, &["map/a", "a file in both"]);
     // Different case modes.
     merge_fails(
         &[a.clone(), m.clone()],
@@ -213,13 +210,20 @@ fn overlaps_are_errors() {
         .is_err()
     );
     assert_eq!(fs::read(&dst).unwrap(), b"keep");
-    // The same spelling in both case-insensitive inputs is one directory.
-    let n2 = pack_tree(d, "n2", &[("Map/b", Some("2"))], true);
+    // Directories spelled differently in case-insensitive inputs are one directory.
+    let n2 = pack_tree(d, "n2", &[("mAP/b", Some("2"))], true);
     fs::remove_file(&dst).unwrap();
     merge(&[m, n2], &dst, WriteOptions::default(), none).unwrap();
     let ar = corfs::Archive::open_mapped(&dst).unwrap();
-    assert!(ar.header().unwrap().case_insensitive);
+    assert!(ar.header().case_insensitive);
     assert_eq!(ar.get("MAP/B").unwrap().as_deref(), Some(&b"2"[..]));
+    let names: Vec<String> = ar
+        .read_dir("map")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["a", "b"]);
 }
 
 #[test]

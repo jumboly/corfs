@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(ar) = Archive::open_mapped(temp()) else {
         return;
     };
-    let _ = ar.index_bytes().unwrap();
+    let _ = ar.index_bytes();
     let verified = ar.verify().is_ok();
     let path = input_path(data);
     let all = ar.entries().ok().and_then(|e| collect(e, bytes.len()));
@@ -55,7 +55,7 @@ fuzz_target!(|data: &[u8]| {
         all.is_some() || !verified,
         "entries() fails on a verified archive"
     );
-    let ci = ar.header().unwrap().case_insensitive;
+    let ci = ar.header().case_insensitive;
     let fold = |s: &str| {
         if ci {
             s.to_ascii_lowercase()

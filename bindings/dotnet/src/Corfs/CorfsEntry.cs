@@ -37,7 +37,7 @@ namespace Corfs
         /// <summary>
         /// The path inside the archive (<c>"dir/file.txt"</c>; <c>""</c> for the root). From a listing, the
         /// directory as passed plus the name as stored; from <see cref="CorfsArchive.GetEntry"/>, the path as passed
-        /// (in a case-insensitive archive it may differ in case from the stored name).
+        /// (in a case-insensitive archive it may differ in case from the stored path, which is in lower case).
         /// </summary>
         public string FullName { get; }
 

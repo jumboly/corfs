@@ -1,15 +1,10 @@
 #![no_main]
 //! A sorted key set split into blocks at fuzzer-chosen sizes: a prefix scan (with an
 //! optional resume point and early stop) must equal a naive filter over all keys, in
-//! at most one feed per root entry. The other mode builds a case-insensitive index
-//! (spec §6.4) from mixed-case paths and checks lookups in random case variants,
-//! including keys that start a block, against a model (the §5 global lower_bound).
+//! at most one feed per root entry.
 use arbitrary::{Result, Unstructured};
-use corfs_core::{
-    Extent, Kind, PrefixScan, Table, TableBuilder, entry_key, find_block, find_in_block, query_key,
-};
+use corfs_core::{Extent, PrefixScan, Table, TableBuilder};
 use libfuzzer_sys::fuzz_target;
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -49,67 +44,7 @@ fn split(u: &mut Unstructured, keys: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<Vec<u8>
     Ok((root.finish(), blocks))
 }
 
-const NAMES: &[&str] = &[
-    "a", "A", "ab", "aB", "Ab", "a.b", "A-b", "b", "É", "é", "Ｚ", "z0",
-];
-
-fn case_insensitive(u: &mut Unstructured) -> Result<()> {
-    // Mixed-case paths, one spelling per folded path, none below a file.
-    let mut by_fold: BTreeMap<String, String> = BTreeMap::new();
-    for _ in 0..u.int_in_range(0..=40)? {
-        let depth = u.int_in_range(1..=3)?;
-        let parts: Vec<&str> = (0..depth)
-            .map(|_| u.choose(NAMES).copied())
-            .collect::<Result<_>>()?;
-        let p = parts.join("/");
-        by_fold.entry(p.to_ascii_lowercase()).or_insert(p);
-    }
-    let folded: Vec<String> = by_fold.keys().cloned().collect();
-    let under = |p: &str, q: &str| p.starts_with(q) && p.as_bytes().get(q.len()) == Some(&b'/');
-    by_fold.retain(|f, _| !folded.iter().any(|q| under(q, f)));
-    let mut keys: Vec<Vec<u8>> = by_fold
-        .values()
-        .map(|p| entry_key(Kind::File, p.as_bytes(), true))
-        .collect();
-    keys.sort();
-    let (root_bytes, blocks) = split(u, &keys)?;
-    let root = Table::parse(&root_bytes).unwrap();
-    let find = |q: &str| -> Option<Vec<u8>> {
-        let qk = query_key(Kind::File, q.as_bytes(), true);
-        let b = find_block(&root, &qk, true).unwrap()?;
-        let block = Table::parse(&blocks[b]).unwrap();
-        let (i, _) = find_in_block(&block, &qk, true).unwrap()?;
-        let mut c = block.cursor(i).unwrap();
-        Some(c.next().unwrap().unwrap().0.to_vec())
-    };
-    // Every path in a random case variant, plus probes that may or may not exist.
-    let mut probes: Vec<String> = by_fold.values().cloned().collect();
-    for _ in 0..8 {
-        let parts: Vec<&str> = (0..u.int_in_range(1..=3)?)
-            .map(|_| u.choose(NAMES).copied())
-            .collect::<Result<_>>()?;
-        probes.push(parts.join("/"));
-    }
-    for p in probes {
-        let q: String = p
-            .chars()
-            .map(|c| match u.arbitrary::<bool>() {
-                Ok(true) => c.to_ascii_uppercase(),
-                _ => c.to_ascii_lowercase(),
-            })
-            .collect();
-        let want = by_fold
-            .get(&q.to_ascii_lowercase())
-            .map(|p| entry_key(Kind::File, p.as_bytes(), true));
-        assert_eq!(find(&q), want, "{q:?} in {:?}", by_fold.values());
-    }
-    Ok(())
-}
-
 fn run(u: &mut Unstructured) -> Result<()> {
-    if u.arbitrary()? {
-        return case_insensitive(u);
-    }
     let mut set = BTreeSet::new();
     for _ in 0..u.int_in_range(0..=80)? {
         let mut k = bytes(u, 7)?;

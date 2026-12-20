@@ -132,7 +132,12 @@ pub fn unfit_table(table: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// In-memory range source; out-of-range requests fail like a 416 would.
-pub struct MemSource(pub Vec<u8>);
+/// An in-memory object. The second field caps what the first request of an open
+/// returns (`u64::MAX` for none): the fuzzed archives are smaller than that request
+/// (64 KiB) and would arrive whole, so a cap is how the reads that fetch blocks and
+/// the root's second request get exercised. A capped source reports its length, so
+/// that the short answer is not taken for the whole object.
+pub struct MemSource(pub Vec<u8>, pub u64);
 
 impl RangeSource for MemSource {
     fn read_range(&self, offset: u64, len: u64) -> corfs::Result<Vec<u8>> {
@@ -142,8 +147,13 @@ impl RangeSource for MemSource {
     }
 
     fn read_prefix(&self, max_len: u64) -> corfs::Result<Vec<u8>> {
+        let max_len = max_len.min(self.1);
         let n = usize::try_from(max_len).map_or(self.0.len(), |m| m.min(self.0.len()));
         Ok(self.0[..n].to_vec())
+    }
+
+    fn total_len(&self) -> Option<u64> {
+        (self.1 < u64::MAX).then_some(self.0.len() as u64)
     }
 }
 
@@ -181,7 +191,8 @@ fn extent_range(a: &[u8], at: usize) -> Option<Range<usize>> {
 /// root → root CRC and length in the header → header CRC) so that mutations reach
 /// the table parsers instead of dying at a checksum comparison. Best effort:
 /// overlapping extents can still leave a mismatch, which is fine. `toggle_ci` flips
-/// the case-insensitive header flag (spec §6.4) so both lookup modes are reached.
+/// the case-insensitive header flag (spec §6.4) so that folded lookups and the check
+/// for upper case in a flagged archive are reached.
 pub fn fix_crcs(a: &mut [u8], toggle_ci: bool) {
     if a.len() < HEADER_LEN {
         return;

@@ -8,7 +8,6 @@
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::natural;
-use crate::sorted::starts_with_ignore_ascii_case;
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
 
@@ -17,7 +16,7 @@ use std::ops::ControlFlow;
 pub const MAX_LIMIT: usize = 1000;
 
 /// Where a page ends: the last entry it returned. Opaque to the UI, which only hands
-/// it back. Names are as spelled in the archive; lookups fold them where needed.
+/// it back. Names are as stored in the archive (folded in a case-insensitive one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub name: String,
@@ -151,72 +150,47 @@ pub fn list_dir(
 
 /// The first entry of `kind` in `dir`, in key order, whose name starts with `prefix`
 /// (ASCII case ignored in a case-insensitive archive, exact bytes otherwise): one
-/// positioned listing, plus one lookup in a case-sensitive archive, whatever the size
-/// of the directory.
+/// positioned listing, plus one lookup, whatever the size of the directory.
 ///
-/// How the start is derived from the listing cursor. `list`
-/// resumes "after every key of name `n`", i.e. at the smallest key greater than
-/// `n + 0x00` (case-sensitive) or `fold(n) + FE FF` (case-insensitive, spec §6.4).
-/// Within one kind, the names starting with `p` are exactly the keys starting with
-/// `p` (folded `p`), a contiguous run; the first of them is the first key ≥ `p`.
-/// - Case-sensitive: with `n = p` the listing starts at the first key > `p`, which
-///   is the answer unless `p` itself is a name (nothing lies between `p` and
-///   `p + 0x00`). So `p` is looked up first.
-/// - Case-insensitive: the exact name `p` sorts *after* the longer names starting with
-///   `p` (its key continues with `FE`), so `n = p` would skip the whole run. Instead
-///   `n` is `fold(p)` with its last character `c` replaced by the character just before
-///   it, `c'`. Every key from `fold(n) + FE FF` up to `fold(p)` would have to continue
-///   `fold(n)` with a byte above `FE` (impossible: `FF` is not in UTF-8 and the spelling
-///   after `FE` is UTF-8), or start with a character strictly between `c'` and `c`
-///   (none exists; UTF-8 byte order is code point order). Two adjustments keep that
-///   true: before U+E000 comes U+D7FF (no surrogates in a `str`), and if `c'` is
-///   `A`-`Z` it is replaced by `@`, because folded keys never contain `A`-`Z` while
-///   `fold` would turn `c'` into a lower-case letter far above `c`.
+/// How the start is derived from the listing cursor. `list` resumes "after every key
+/// of name `n`", i.e. at the smallest key greater than `n + 0x00` (spec §6.5). Within
+/// one kind, the names starting with `p` are exactly the keys starting with `p`, a
+/// contiguous run; the first of them is the first key ≥ `p`. With `n = p` the listing
+/// starts at the first key > `p`, which is the answer unless `p` itself is a name
+/// (nothing lies between `p` and `p + 0x00`). So `p` is looked up first.
+///
+/// A case-insensitive archive stores folded names in the same order (spec §6.4), so
+/// folding `p` first is all it needs.
 pub fn seek(a: &corfs::Archive, dir: &str, kind: Kind, prefix: &str) -> AppResult<Option<Item>> {
     check_path(dir)?;
     if prefix.is_empty() || prefix.contains(['/', '\0']) {
         return Ok(None);
     }
-    let ci = a.is_case_insensitive();
+    // Folded here rather than left to the library, because the result is compared with
+    // the stored (folded) names below and the exact name `p` must be the stored one.
+    let p = if a.header().case_insensitive {
+        prefix.to_ascii_lowercase()
+    } else {
+        prefix.to_owned()
+    };
     let want = match kind {
         Kind::File => corfs::Kind::File,
         Kind::Dir => corfs::Kind::Dir,
     };
-    let first_after = |n: &str| -> AppResult<Option<Item>> {
-        let mut hit = None;
-        let _stopped = a.list(dir, Some(want), Some((n, want)), |name, m| {
-            hit = Some(Item::new(name, m));
-            ControlFlow::Break(())
-        })?;
-        Ok(hit)
-    };
-    if ci {
-        let n = before(&prefix.to_ascii_lowercase());
-        let hit = first_after(&n)?;
-        return Ok(hit.filter(|h| starts_with_ignore_ascii_case(&h.name, prefix)));
-    }
-    let own = join(dir, prefix);
+    let own = join(dir, &p);
     let own_stat = match corfs_core::validate_path(own.as_bytes()) {
         Ok(()) => a.stat(&own)?,
         Err(_) => None,
     };
     if let Some(m) = own_stat.filter(|m| m.kind() == want) {
-        return Ok(Some(Item::new(prefix, m)));
+        return Ok(Some(Item::new(&p, m)));
     }
-    let hit = first_after(prefix)?;
-    Ok(hit.filter(|h| h.name.starts_with(prefix)))
-}
-
-/// `p` with its last character replaced by the one just before it (see [`seek`]).
-fn before(p: &str) -> String {
-    let mut s = p.to_owned();
-    let Some(c) = s.pop() else { return s };
-    let prev = match c {
-        '\u{E000}' => '\u{D7FF}',
-        _ => char::from_u32(u32::from(c).saturating_sub(1)).unwrap_or('\0'),
-    };
-    s.push(if prev.is_ascii_uppercase() { '@' } else { prev });
-    s
+    let mut hit = None;
+    let _stopped = a.list(dir, Some(want), Some((&p, want)), |name, m| {
+        hit = Some(Item::new(name, m));
+        ControlFlow::Break(())
+    })?;
+    Ok(hit.filter(|h| h.name.starts_with(&p)))
 }
 
 /// A page that starts at `hit` (inclusive) and continues in list order. This is how
@@ -244,7 +218,7 @@ pub fn page_from(a: &corfs::Archive, dir: &str, hit: Item, limit: usize) -> AppR
 }
 
 /// The entry named `name` in `dir` (any ASCII case in a case-insensitive archive),
-/// with its stored spelling.
+/// with its stored name (folded in a case-insensitive archive, spec §6.4).
 pub fn child(a: &corfs::Archive, dir: &str, name: &str) -> AppResult<Option<Item>> {
     if name.is_empty() || name.contains('/') {
         return Ok(None);
@@ -260,9 +234,9 @@ pub fn child(a: &corfs::Archive, dir: &str, name: &str) -> AppResult<Option<Item
     Ok(Some(Item::new(stored, s)))
 }
 
-/// What `path` is, with its stored path. `stored_path` searches the same keys as
-/// `stat` (and more in a case-insensitive archive), so the blocks `stat` reads are
-/// read again from the cache: a remote archive makes no extra request.
+/// What `path` is, with its stored path. `stored_path` repeats the lookup of `stat`,
+/// so its blocks come from the cache: a remote archive makes no extra request. The
+/// library is asked rather than folding here, so the rule stays in one place.
 fn stat_stored(a: &corfs::Archive, path: &str) -> AppResult<Option<(corfs::Stat, String)>> {
     let Some(s) = a.stat(path)? else {
         return Ok(None);
@@ -273,8 +247,8 @@ fn stat_stored(a: &corfs::Archive, path: &str) -> AppResult<Option<(corfs::Stat,
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stat {
     pub kind: Kind,
-    /// As stored in the archive (the spelling the user typed may differ in a
-    /// case-insensitive archive).
+    /// As stored in the archive: in a case-insensitive archive the folded path,
+    /// whatever case the user typed.
     pub path: String,
     pub len: Option<u64>,
     /// File data position and checksum; `None` for a directory.
@@ -307,6 +281,7 @@ pub fn stat(a: &corfs::Archive, path: &str) -> AppResult<Stat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sorted::starts_with_ignore_ascii_case;
     use crate::testutil::{pack, pack_with, write_entries};
     use corfs::Archive;
 
@@ -339,9 +314,9 @@ mod tests {
         dirs
     }
 
-    /// Mixed-case names (both `a` and `A` in a case-sensitive archive), names that
-    /// prefix each other (the case-insensitive `ab` before `a` order), Japanese names,
-    /// characters around the folding boundary, many index blocks.
+    /// Mixed-case names (both `a` and `A` in a case-sensitive archive; written in
+    /// upper case and stored folded in a case-insensitive one), names that prefix each
+    /// other, Japanese names, characters around the folding boundary, many index blocks.
     fn big(ci: bool) -> (tempfile::TempDir, corfs::Archive, Vec<Item>) {
         let dir = tempfile::tempdir().unwrap();
         let mut files: Vec<String> = (0..300).map(|i| format!("big/F{i:04}.txt")).collect();
@@ -371,12 +346,17 @@ mod tests {
         let p = write_entries(dir.path(), "big.corfs", &f, &d, ci, 256);
         let raw = Archive::open_mapped(&p).unwrap();
         assert!(
-            raw.block_count().unwrap_or_default() > 20,
+            raw.block_count() > 20,
             "test needs many blocks, got {}",
-            raw.block_count().unwrap_or_default()
+            raw.block_count()
         );
         let expect = expected(&raw, "big");
         let a = raw;
+        if ci {
+            // Written as `Sub000`, `Mz`, `F0000.txt`…: listed folded (spec §6.4).
+            assert!(expect.iter().all(|e| e.name == e.name.to_ascii_lowercase()));
+            assert!(expect.iter().any(|e| e.name == "sub000"));
+        }
         assert_eq!(expect.len(), 300 + extra.len() + 5 + 44);
         (dir, a, expect)
     }
@@ -539,16 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn cursor_before_a_prefix() {
-        assert_eq!(before("ab"), "aa");
-        assert_eq!(before("a"), "`");
-        assert_eq!(before("["), "@", "Z would fold to z");
-        assert_eq!(before("x\u{E000}"), "x\u{D7FF}");
-        assert_eq!(before("東"), "\u{6770}");
-        assert_eq!(before("\u{1}"), "\0");
-    }
-
-    #[test]
     fn child_finds_any_spelling() {
         for ci in [false, true] {
             let (_d, a, expect) = big(ci);
@@ -622,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn stat_gives_stored_spelling_offset_and_crc() {
+    fn stat_gives_folded_path_offset_and_crc() {
         let dir = tempfile::tempdir().unwrap();
         let p = pack(
             dir.path(),
@@ -633,7 +603,7 @@ mod tests {
         let a = Archive::open_mapped(&p).unwrap();
         let s = stat(&a, "map/roads.shp").unwrap();
         assert_eq!(s.kind, Kind::File);
-        assert_eq!(s.path, "Map/ROADS.SHP");
+        assert_eq!(s.path, "map/roads.shp", "stored folded, not as written");
         assert_eq!(s.len, Some(5));
         let bytes = std::fs::read(&p).unwrap();
         let off = s.offset.unwrap() as usize;
@@ -642,7 +612,7 @@ mod tests {
         let d = stat(&a, "mAp").unwrap();
         assert_eq!(
             (d.kind, d.path.as_str(), d.offset),
-            (Kind::Dir, "Map", None)
+            (Kind::Dir, "map", None)
         );
         assert_eq!(stat(&a, "").unwrap().kind, Kind::Dir);
         assert_eq!(stat(&a, "map/nope").unwrap_err().kind, ErrorKind::NotFound);
@@ -653,7 +623,11 @@ mod tests {
         };
         let rest = list_dir(&a, "map", Some(&c), 10, false).unwrap();
         assert_eq!(rest.entries.len(), 1);
-        assert_eq!(rest.entries[0].name, "ROADS.SHP");
+        assert_eq!(rest.entries[0].name, "roads.shp");
+        // Any spelling finds the same entry.
+        for p in ["MAP/ROADS.SHP", "Map/Roads.shp", "map/roads.shp"] {
+            assert_eq!(stat(&a, p).unwrap(), s, "{p}");
+        }
     }
 
     /// CRC-32C (Castagnoli), bitwise; only to check what the archive reports.
