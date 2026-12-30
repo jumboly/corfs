@@ -312,7 +312,10 @@ fn extract_case_collision_fails_without_overwriting() {
         let msg = err.to_string();
         // The message names the archive path that could not be written and says why.
         assert!(msg.contains(second), "{msg}");
-        assert!(msg.to_lowercase().contains("exists"), "{msg}");
+        assert!(
+            matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists),
+            "{err:?}"
+        );
         assert!(msg.contains("map to the same name"), "{msg}");
         // The first file was written intact; the second did not replace it.
         assert_eq!(fs::read(out.join(first)).unwrap(), b"upper", "{msg}");
