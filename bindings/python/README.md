@@ -138,6 +138,22 @@ with fs.open("map/osaka/roads.dbf", "rb") as f:
 - ローカルの入れ物は位置指定読み出しで開く（安全側）。速さが要るローカルディスクでは `mapped=True`。ほかに `verify_files`。
   開いた `Archive` を `fo=` に渡すこともできる。
 
+### Fiona の `opener=` に渡さない
+
+Fiona の `opener=` に fsspec のファイルシステムを渡して Shapefile を読むと、**例外が出ないまま地物が 0 件になり**、座標参照系も失われることがある
+（`fiona.open(..., opener=fs)`、GeoPandas の `read_file(..., engine="fiona", opener=fs)`）。`len(layer)` は正しい件数を返すので、それでは気づけない。
+CORFS を使わず fsspec のローカルファイルシステム（`file`）を渡しても起きる。原因は未特定
+（[#4](https://github.com/jumboly/corfs/issues/4)。確認した版: Fiona 1.10.1（同梱の GDAL 3.9.2）、fsspec 2026.9.0、macOS arm64）。
+
+代わりに、GDAL のプラグイン（導入は [`bindings/gdal/README.md`](../gdal/README.md)）を入れて `/vsicorfs/` のパスを pyogrio で読む。
+
+```python
+gpd.read_file("/vsicorfs/dataset.corfs/map/osaka/roads.shp", engine="pyogrio")   # gpd は geopandas
+```
+
+上と同じ環境（pyogrio 0.13.0）の 3 件のサンプルで、地物・属性・座標参照系が元データと一致した。ほかの版・OS の wheel との組み合わせは未検証で、
+1 つのプロセスに別々の GDAL が複数あるとき（Fiona と pyogrio の wheel を両方 import するなど）の制約もある（同 README）。
+
 ## 整合性検査と CRC
 
 | 対象 | いつ検査するか |
