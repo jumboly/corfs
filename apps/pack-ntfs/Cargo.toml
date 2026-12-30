@@ -1,0 +1,26 @@
+[package]
+name = "corfs-pack-ntfs"
+# Not part of a release, so not numbered with the rest of the repository.
+version = "0.0.0"
+description = "Pack files straight out of the NTFS volume in a VHD, VHDX or raw disk image"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+# What ntfs-ng needs. The rest of the repository keeps its own, older one.
+rust-version = "1.99"
+publish = false
+
+# Not a member of the root workspace (see the root Cargo.toml): an empty table makes
+# this crate its own workspace root, with its own Cargo.lock and target dir.
+[workspace]
+
+[dependencies]
+corfs = { path = "../../crates/corfs" }
+clap = { version = "4", features = ["derive"] }
+# Pinned: a young crate whose releases are to be looked at before they read anyone's data.
+ntfs-ng = "=0.1.2"
+# The checksums of VHDX structures.
+crc32c = "0.6"
+
+[dev-dependencies]
+tempfile = "3"
+flate2 = "1"
