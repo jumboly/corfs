@@ -26,12 +26,12 @@
   `Archive.open_mapped` / `open_unmapped` / `open_url` / `open_remote`、fsspec の `corfs://`（エントリーポイントで登録）。
   CI（`python.yml`）は Linux・macOS・Windows × Python 3.10・3.14 で、任意の依存なし／`fsspec`・`crc32c` ありの両方。詳細は 8 節。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
-  テストの CI は無い（ローカルでのテストと実アプリの自己診断のみ。リリースのワークフローがビルドと `npm test`・`npm run check` を行う）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
-- リモートのエラーの種類（#22、2026-12-30）: `Error::Remote` に `RemoteErrorKind` を持たせた（Rust の API の非互換な変更。C ABI などは変えていない）。`dev` に実装済みで、0.3.0 で出す。
-- S3 の非公開オブジェクト（#18、2026-12-30）: feature `s3`（`Archive::open_url`、`remote::S3Source`）。`dev` に実装済みで、0.3.0 で出す。
+  テストの CI（`viewer.yml`）は Linux と Windows。macOS はリリースのワークフローでのビルドのみ。実アプリの自己診断と Playwright は手元で行う。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
+- リモートのエラーの種類（#22、2026-12-30）: `Error::Remote` に `RemoteErrorKind` を持たせた（Rust の API の非互換な変更。C ABI などは変えていない）。0.3.0 で公開した。
+- S3 の非公開オブジェクト（#18、2026-12-30）: feature `s3`（`Archive::open_url`、`remote::S3Source`）。0.3.0 で公開した。
   Lambda・ECS Fargate・EC2 と、`aws login` でログインした Windows の PC から、実際の S3 で読めることを確かめた。確かめていない項目は `docs/operations.md` にある。
 - crates.io: `corfs-core`・`corfs`・`corfs-cli` の 0.3.0 を 2026-12-30 に公開した。手順は `docs/release.md`。
-- Windows の位置指定読み出し（#17、2026-12-30）: 並行する読み出しで最大 4 つのハンドルを使い分ける。完了（0.3.0 で出す）。
+- Windows の位置指定読み出し（#17、2026-12-30）: 並行する読み出しで最大 4 つのハンドルを使い分ける。0.3.0 で公開した。
 - NTFS のイメージからの直接の pack（`apps/pack-ntfs/`、#20、2026-12-30）: VHD・VHDX をマウントせずに読む独立したツール。完了。配布物には入れない。
   正常に取り外されていない NTFS はエラーにする。CI（`pack-ntfs.yml`）は Linux と Windows。実データの VHD・VHDX 各 1 つで、全 35 本が以前に作ったアーカイブとバイト単位で一致した。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
@@ -49,7 +49,7 @@
   第 2 段階（PMTiles・MBTiles）も実装した（2026-12-13）。`--expand pmtiles,mbtiles`（`--tile-compression keep|decompress`）で
   `header.json`・`metadata.json`・`{z}/{x}/{y}.{拡張子}`（XYZ）に展開する。残りは tar（第 3 段階）。
 - リリースの仕組み（2026-12-14）: `.github/workflows/release.yml`。タグ `v<版>` 1 本で全部品の配布物（CLI、C / C++、GDAL プラグイン、.NET、Python、ビューアー）を作り、
-  下書きの GitHub Release に添付する。`dev` ではリリースの手前（配布物・`SHA256SUMS`・Release のコマンドの表示）まで動く。手順は `docs/release.md`。 `v0.1.0` と `v0.1.1` を 2026-12-15 に、`v0.2.0` を 2026-12-30 に公開した
+  下書きの GitHub Release に添付する。`dev` ではリリースの手前（配布物・`SHA256SUMS`・Release のコマンドの表示）まで動く。手順は `docs/release.md`。 `v0.1.0` と `v0.1.1` を 2026-12-15 に、`v0.2.0` と `v0.3.0` を 2026-12-30 に公開した
   （どれもタグから起動したワークフローで作った）。
   ビューアーの Windows 向けにポータブル版の zip（`corfs-viewer-<版>-windows-x86_64-portable.zip`）を足した（`v0.1.1` から。`v0.1.0` には含まれない）。
 - フォーマットのレビュー（issue #1）: 2〜9・11〜14 は `dev` で対応した（2026-12-14。仕様の文、Python の ETag 固定、CRC の検査の表、CLI の順序、マニフェストの基準と 200 応答、
@@ -61,14 +61,12 @@
 - 大文字・小文字を区別しないモード（issue #10、2026-12-16 決定）: 区別しないアーカイブはパスを小文字化して格納し、元の表記を保存しない形に改めた（C 案。`spec/format.md` 6.4・6.5）。
   仕様、Rust 側（`corfs-core`・`corfs`・CLI、ファジングの種）、Python、ビューアーを実装し、`dev` と `main` に反映した（PR #11、#14）。
   互換でない変更だが版番号は変えていない: 旧形式の区別しないアーカイブは作り直しが要る（新しいリーダーでは「見つからない」になり、`verify` は拒否する）。
-- リポジトリ: https://github.com/jumboly/corfs （公開）。作業ブランチは `dev`。`main` は PR #23（2026-12-30、0.2.0）までを反映済みで、
-  その後の `dev` の内容（#17、#18、#20、#22、0.3.0 の準備）は未反映。
+- リポジトリ: https://github.com/jumboly/corfs （公開）。作業ブランチは `dev`。`main` への反映は PR のマージで行う。
 
 **利用者の判断・作業を待っているもの**（こちらからは進めない）
 
 - QGIS でのプラグインの確認（利用者が後で試す。手順は `bindings/gdal/README.md`）。
 - Docker を起動しての Linux 検証（musl + mimalloc の計測を含む）— 保留。
-- 0.3.0 のリリースと crates.io への公開（`docs/release.md`）。
 - 実際の Azure / GCS と、S3 の残りの項目（`docs/operations.md`）、GDAL・Python からの S3 での検証 — 保留。
 - 実際の GIS データでの検証 — Shapefile の 2 組（計約 2,530 万ファイル）で索引の大きさとリクエスト数を数えた（2026-12-30、`docs/benchmark.md` の C 節）。
   計数とは別に、全 35 本が Windows での全体検証（`corfs verify`）に合格した（2026-12-30）。

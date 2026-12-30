@@ -333,10 +333,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - run: npm ci
-      # The fast checks of the frontend; the Rust tests would compile the app a second
-      # time (test profile) and are left to the local runs listed in the README.
-      - run: npm test
-      - run: npm run check
       # tauri.release.conf.json adds this file to the bundles. Not in tauri.conf.json: the
       # app would then not compile, in development too, before the file is generated.
       - name: Third-party licenses

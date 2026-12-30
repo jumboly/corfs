@@ -314,9 +314,11 @@ mod tests {
         let a = &r.get(id).unwrap().archive;
         assert_eq!(info.index_bytes, a.index_bytes());
         assert!(info.index_bytes >= info.root_length);
+        // GDAL wants `/`, also on Windows.
+        let slashes = p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
         assert_eq!(
             info.gdal_prefix.as_deref(),
-            Some(format!("/vsicorfs/{}", p.display()).as_str())
+            Some(format!("/vsicorfs/{slashes}").as_str())
         );
         // The same file opens with its fingerprint; a rewritten one does not.
         let (_, again) = r.open(&p, Some(&info.fingerprint)).unwrap();

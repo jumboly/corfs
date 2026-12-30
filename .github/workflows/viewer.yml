@@ -1,0 +1,65 @@
+# Tests apps/viewer. Separate from ci.yml because the app is outside the workspace and
+# needs Node.js and, on Linux, WebKitGTK. Linux and Windows only: release.yml builds the
+# app for macOS too.
+name: viewer
+
+on:
+  push:
+    # Only here: main and the tags get what was tested on dev.
+    branches: [dev]
+    paths:
+      - "apps/viewer/**"
+      - "crates/**"
+      - ".github/workflows/viewer.yml"
+      - "!**/*.md"
+  pull_request:
+    paths:
+      - "apps/viewer/**"
+      - "crates/**"
+      - ".github/workflows/viewer.yml"
+      - "!**/*.md"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+    working-directory: apps/viewer
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/viewer/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/viewer/package-lock.json
+      # As in release.yml.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci
+      - run: npm test
+      - run: npm run check
+      # The app embeds the built frontend, so it does not compile without it.
+      - run: npm run build
+      - run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
+      - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
