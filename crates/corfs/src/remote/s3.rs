@@ -6,9 +6,12 @@ use super::{RangeSource, RemoteErrorKind};
 use crate::{Error, Result};
 use std::fmt;
 use std::io::Read;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
+use ureq::RequestBuilder;
 use ureq::config::AutoHeaderValue;
 use ureq::http::{HeaderValue, Response, Uri};
+use ureq::typestate::WithoutBody;
 
 mod sign;
 #[cfg(test)]
@@ -45,11 +48,15 @@ pub type S3CredentialsFn = dyn Fn() -> std::result::Result<S3Credentials, Box<dy
 /// For [`S3Source::new`].
 #[derive(Default)]
 pub struct S3Options {
-    /// The region of the bucket.
+    /// The region of the bucket. By default `AWS_REGION` or `AWS_DEFAULT_REGION`, and if
+    /// neither is set, S3 is asked with one more request, which finds no bucket in China or
+    /// GovCloud. A wrong region is corrected in the same way, once.
     pub region: Option<String>,
     /// `https://host` or `http://host:port` of an S3-compatible service, to use instead of
     /// AWS. The bucket then goes into the path, not into the host name.
     pub endpoint: Option<String>,
+    /// By default the environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+    /// and `AWS_SESSION_TOKEN`.
     pub credentials: Option<Box<S3CredentialsFn>>,
 }
 
@@ -65,9 +72,16 @@ pub struct S3Source {
     key_path: String,
     /// `scheme://host[:port]`
     endpoint: Option<String>,
-    region: String,
+    region: Mutex<Region>,
     credentials: Box<S3CredentialsFn>,
     object: Object,
+}
+
+struct Region {
+    name: Option<String>,
+    /// S3 gave the name. It is not asked again, so a server that refuses its own answer
+    /// cannot keep us asking.
+    from_s3: bool,
 }
 
 /// Where a bucket is reached.
@@ -82,6 +96,17 @@ impl S3Source {
     /// key as it is: `%`, `+` and spaces are characters of the key, not an encoding, and
     /// `//` or `..` have no meaning. Makes no request.
     pub fn new(url: &str, options: S3Options) -> Result<S3Source> {
+        Self::with_env(url, options, |name| std::env::var(name).ok())
+    }
+
+    /// `var` reads an environment variable, so that tests need not change the real ones.
+    fn with_env(
+        url: &str,
+        options: S3Options,
+        var: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Result<S3Source> {
+        // Empty means unset, as for the AWS CLI.
+        let var = move |name: &str| var(name).filter(|v| !v.is_empty());
         let bad = |why: &str| Error::InvalidInput(format!("{url}: {why}"));
         let (bucket, key) = url
             .split_once("://")
@@ -100,26 +125,29 @@ impl S3Source {
         let endpoint = options.endpoint.as_deref().map(origin).transpose()?;
         let region = options
             .region
-            .ok_or_else(|| bad("S3Options::region is not set"))?;
-        if !is_region(&region) {
-            return Err(Error::InvalidInput(format!(
-                "{region:?}: not a region name"
-            )));
+            .or_else(|| var("AWS_REGION"))
+            .or_else(|| var("AWS_DEFAULT_REGION"));
+        if let Some(name) = region.as_deref().filter(|r| !is_region(r)) {
+            return Err(Error::InvalidInput(format!("{name:?}: not a region name")));
         }
         let credentials = options
             .credentials
-            .ok_or_else(|| bad("S3Options::credentials is not set"))?;
+            .unwrap_or_else(|| Box::new(move || env_credentials(&var).map_err(Into::into)));
         Ok(S3Source {
             bucket: bucket.to_owned(),
             key_path: format!("/{}", sign::encode_key(key)),
             endpoint,
-            region,
+            region: Mutex::new(Region {
+                name: region,
+                from_s3: false,
+            }),
             credentials,
             object: Object::default(),
         })
     }
 
-    fn address(&self, region: &str) -> Address {
+    /// `None` is the global address, which knows the buckets of the ordinary regions.
+    fn address(&self, region: Option<&str>) -> Address {
         let path = format!("/{}", self.bucket);
         if let Some(endpoint) = &self.endpoint {
             return Address {
@@ -127,8 +155,11 @@ impl S3Source {
                 path,
             };
         }
-        let suffix = if region.starts_with("cn-") { ".cn" } else { "" };
-        let host = format!("s3.{region}.amazonaws.com{suffix}");
+        let host = match region {
+            Some(r) if r.starts_with("cn-") => format!("s3.{r}.amazonaws.com.cn"),
+            Some(r) => format!("s3.{r}.amazonaws.com"),
+            None => "s3.amazonaws.com".to_owned(),
+        };
         // The certificate is for one label before `s3`, so a name with a dot needs the
         // path; so do old names that are not a host name.
         let label = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
@@ -145,22 +176,75 @@ impl S3Source {
         }
     }
 
-    /// One signed GET. A status that S3 explains in the body becomes an error here; the
-    /// others are for [`Object`].
-    fn send(&self, headers: Headers) -> Attempt<Response<ureq::Body>> {
-        let credentials = (self.credentials)().map_err(|e| {
-            Failure::Fatal(
-                RemoteErrorKind::Denied,
-                format!("cannot get AWS credentials: {e}"),
-            )
-        })?;
-        let resp = self.get(headers, &self.region, &credentials)?;
-        let status = resp.status().as_u16();
-        if matches!(status, 200 | 206 | 412 | 416) {
-            return Ok(resp);
+    /// The region to sign for. Finds it out if there is none yet, or if `refused` is the
+    /// one that S3 just refused; `None` if there is nothing better than that.
+    fn region(&self, refused: Option<&str>) -> Attempt<Option<String>> {
+        // Held while asking, so that concurrent reads wait for the one answer.
+        let mut region = self.region.lock().unwrap_or_else(PoisonError::into_inner);
+        if region.name.as_deref() == refused {
+            if region.from_s3 {
+                return Ok(None);
+            }
+            let name = self.ask_region(refused)?;
+            // A refusal that asking did not explain is not asked about again.
+            region.from_s3 = name.is_some() || refused.is_some();
+            if name.is_none() || name.as_deref() == refused {
+                return Ok(None);
+            }
+            region.name = name;
         }
-        let code = error_code(resp);
-        Err(s3_failure(status, code.as_deref()))
+        Ok(region.name.clone())
+    }
+
+    /// `HeadBucket`, unsigned: its answer has the region also when it is a refusal.
+    /// `near` is a region in the same partition (China is one of its own), if known.
+    fn ask_region(&self, near: Option<&str>) -> Attempt<Option<String>> {
+        let Address { origin, path } = self.address(near);
+        let resp = with_config(agent().head(format!("{origin}{path}")))
+            .call()
+            .map_err(call_failure)?;
+        let region = resp
+            .headers()
+            .get("x-amz-bucket-region")
+            .and_then(|v| v.to_str().ok())
+            .filter(|r| is_region(r));
+        match (region, resp.status().as_u16()) {
+            (Some(region), _) => Ok(Some(region.to_owned())),
+            (None, status @ (404 | 429 | 500..)) => Err(status_failure(
+                status,
+                format!("HTTP {status} when asking for the region of the bucket"),
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    /// One signed GET, or two when the first one shows that the region is wrong. A status
+    /// that S3 explains in the body becomes an error here; the others are for [`Object`].
+    fn send(&self, headers: Headers) -> Attempt<Response<ureq::Body>> {
+        let mut refused: Option<(String, Failure)> = None;
+        loop {
+            // First, since without them there is no use in asking for the region.
+            let credentials = (self.credentials)().map_err(|e| {
+                Failure::Fatal(
+                    RemoteErrorKind::Denied,
+                    format!("cannot get AWS credentials: {e}"),
+                )
+            })?;
+            let Some(region) = self.region(refused.as_ref().map(|(r, _)| r.as_str()))? else {
+                return Err(refused.map_or_else(no_region, |(_, failure)| failure));
+            };
+            let resp = self.get(headers, &region, &credentials)?;
+            let status = resp.status().as_u16();
+            if matches!(status, 200 | 206 | 412 | 416) {
+                return Ok(resp);
+            }
+            let code = error_code(resp);
+            let failure = s3_failure(status, code.as_deref(), &region);
+            if !is_wrong_region(status, code.as_deref()) {
+                return Err(failure);
+            }
+            refused = Some((region, failure));
+        }
     }
 
     fn get(
@@ -169,7 +253,7 @@ impl S3Source {
         region: &str,
         credentials: &S3Credentials,
     ) -> Attempt<Response<ureq::Body>> {
-        let Address { origin, path } = self.address(region);
+        let Address { origin, path } = self.address(Some(region));
         let path = format!("{path}{}", self.key_path);
         let host = origin.split_once("://").map_or("", |(_, host)| host);
         let mut signed: Vec<(&'static str, String)> =
@@ -184,16 +268,7 @@ impl S3Source {
             .map_or(0, |d| d.as_secs());
         sign::sign(&mut signed, &path, region, credentials, now);
 
-        let mut req = agent()
-            .get(format!("{origin}{path}"))
-            .config()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            // Followed, a redirect would take the session token to another host.
-            .max_redirects(0)
-            .accept(AutoHeaderValue::None)
-            .accept_encoding(AutoHeaderValue::None)
-            .build();
+        let mut req = with_config(agent().get(format!("{origin}{path}")));
         for (name, value) in signed {
             let mut value = HeaderValue::from_str(&value).map_err(|_| {
                 Failure::Fatal(
@@ -221,6 +296,28 @@ impl RangeSource for S3Source {
     fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
         self.object.read_prefix(max_len, &|h| self.send(h))
     }
+}
+
+fn with_config(req: RequestBuilder<WithoutBody>) -> RequestBuilder<WithoutBody> {
+    req.config()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        // Followed, a redirect would take the session token to another host.
+        .max_redirects(0)
+        .accept(AutoHeaderValue::None)
+        .accept_encoding(AutoHeaderValue::None)
+        .build()
+}
+
+fn env_credentials(
+    var: impl Fn(&str) -> Option<String>,
+) -> std::result::Result<S3Credentials, String> {
+    let get = |name| var(name).ok_or_else(|| format!("environment variable {name} is not set"));
+    Ok(S3Credentials {
+        access_key_id: get("AWS_ACCESS_KEY_ID")?,
+        secret_access_key: get("AWS_SECRET_ACCESS_KEY")?,
+        session_token: var("AWS_SESSION_TOKEN"),
+    })
 }
 
 /// `endpoint` as `scheme://host[:port]`, checked to be no more than that.
@@ -260,10 +357,29 @@ fn error_code(resp: Response<ureq::Body>) -> Option<String> {
     plain.then(|| code.to_owned())
 }
 
-fn s3_failure(status: u16, code: Option<&str>) -> Failure {
+fn no_region() -> Failure {
+    Failure::Fatal(
+        RemoteErrorKind::Other,
+        "the server does not tell the region of the bucket; set AWS_REGION or S3Options::region"
+            .into(),
+    )
+}
+
+/// How S3 answers a request that went to, or was signed for, another region.
+fn is_wrong_region(status: u16, code: Option<&str>) -> bool {
+    matches!(
+        (status, code),
+        (301 | 307, _) | (400, Some("AuthorizationHeaderMalformed"))
+    )
+}
+
+fn s3_failure(status: u16, code: Option<&str>, region: &str) -> Failure {
     let mut message = format!("HTTP {status}");
     if let Some(code) = code {
         message += &format!(" ({code})");
+    }
+    if is_wrong_region(status, code) {
+        message += &format!(", signed for region {region}");
     }
     match (status, code) {
         // S3 does not tell these apart for a caller who may not list the bucket. Another

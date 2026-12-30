@@ -344,7 +344,7 @@ fn options(endpoint: Option<&str>) -> S3Options {
 fn addresses() {
     let address = |bucket: &str, region: &str, endpoint| {
         let s = S3Source::new(&format!("s3://{bucket}/k"), options(endpoint)).unwrap();
-        let a = s.address(region);
+        let a = s.address(Some(region));
         a.origin + &a.path
     };
     for (bucket, region, endpoint, expected) in [
@@ -382,6 +382,8 @@ fn addresses() {
     ] {
         assert_eq!(address(bucket, region, endpoint), expected);
     }
+    let s = S3Source::new("s3://my-b1/k", options(None)).unwrap();
+    assert_eq!(s.address(None).origin, "https://my-b1.s3.amazonaws.com");
 }
 
 #[test]
@@ -419,5 +421,181 @@ fn bad_arguments_are_refused() {
                 ..options(None)
             },
         );
+    }
+}
+
+/// The variables that a source finds, instead of the real environment.
+fn env(vars: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
+    |name| {
+        let mut found = vars.iter().filter(|(n, _)| *n == name);
+        found.next().map(|(_, v)| (*v).to_owned())
+    }
+}
+
+#[test]
+fn environment_variables() {
+    let source = |endpoint, vars| {
+        let options = S3Options {
+            endpoint: Some(endpoint),
+            ..Default::default()
+        };
+        S3Source::with_env("s3://bucket/k", options, env(vars))
+    };
+    let srv = Server::start(|r| ranged(b"0123456789", r));
+    for (vars, region) in [
+        (
+            &[
+                ("AWS_ACCESS_KEY_ID", "AKID"),
+                ("AWS_SECRET_ACCESS_KEY", SECRET),
+                ("AWS_SESSION_TOKEN", TOKEN),
+                ("AWS_REGION", "r-1"),
+                ("AWS_DEFAULT_REGION", "r-2"),
+            ],
+            "r-1",
+        ),
+        (
+            &[
+                ("AWS_ACCESS_KEY_ID", "AKID"),
+                ("AWS_SECRET_ACCESS_KEY", SECRET),
+                ("AWS_SESSION_TOKEN", TOKEN),
+                ("AWS_REGION", ""),
+                ("AWS_DEFAULT_REGION", "r-2"),
+            ],
+            "r-2",
+        ),
+    ] {
+        let s = source(srv.endpoint(), vars).unwrap();
+        s.read_range(0, 5).unwrap();
+        let log = srv.take_log();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].is_signed(region, &credentials()), "{:?}", log[0]);
+    }
+
+    // Without credentials nothing is sent, not even the question for the region.
+    for (vars, missing) in [
+        (&[][..], "AWS_ACCESS_KEY_ID"),
+        (
+            &[("AWS_ACCESS_KEY_ID", "AKID"), ("AWS_SECRET_ACCESS_KEY", "")],
+            "AWS_SECRET_ACCESS_KEY",
+        ),
+    ] {
+        let s = source(srv.endpoint(), vars).unwrap();
+        let (kind, why) = remote_err(s.read_range(0, 5));
+        assert_eq!(kind, RemoteErrorKind::Denied);
+        assert!(why.contains(missing), "{why}");
+        assert!(srv.take_log().is_empty());
+    }
+
+    let bad = source(srv.endpoint(), &[("AWS_REGION", "evil.example/")]);
+    assert!(matches!(bad.err(), Some(Error::InvalidInput(_))));
+}
+
+/// A bucket in the region "right", which HEAD tells as `told`.
+fn regional(refusal: (u16, &'static str), told: Option<&'static str>) -> Server {
+    Server::start(move |r| {
+        if r.method == "HEAD" {
+            assert_eq!(r.path, "/bucket");
+            for name in ["authorization", "x-amz-security-token"] {
+                assert_eq!(r.header(name), None);
+            }
+            let headers = told.map(|t| ("x-amz-bucket-region", t.to_owned()));
+            return (403, headers.into_iter().collect(), vec![]);
+        }
+        if r.is_signed("right", &credentials()) {
+            ranged(b"0123456789", r)
+        } else {
+            s3_error(refusal.0, refusal.1)
+        }
+    })
+}
+
+fn methods(srv: &Server) -> Vec<String> {
+    srv.take_log().into_iter().map(|r| r.method).collect()
+}
+
+#[test]
+fn the_region_is_found_out_or_corrected_once() {
+    let malformed = (400, "AuthorizationHeaderMalformed");
+    // Not known: asked before the first read, and only then.
+    let srv = regional(malformed, Some("right"));
+    let options = S3Options {
+        endpoint: Some(srv.endpoint()),
+        credentials: Some(Box::new(|| Ok(credentials()))),
+        ..Default::default()
+    };
+    let s = S3Source::with_env("s3://bucket/k", options, env(&[])).unwrap();
+    assert_eq!(s.read_range(0, 5).unwrap(), b"01234");
+    assert_eq!(s.read_range(5, 5).unwrap(), b"56789");
+    assert_eq!(methods(&srv), ["HEAD", "GET", "GET"]);
+
+    // Wrong: corrected, and kept.
+    for refusal in [
+        malformed,
+        (301, "PermanentRedirect"),
+        (307, "TemporaryRedirect"),
+    ] {
+        let srv = regional(refusal, Some("right"));
+        let s = srv.source("k", "wrong");
+        assert_eq!(s.read_range(0, 5).unwrap(), b"01234");
+        assert_eq!(s.read_range(5, 5).unwrap(), b"56789");
+        assert_eq!(methods(&srv), ["GET", "HEAD", "GET", "GET"]);
+    }
+
+    // The answer does not help: another wrong one, the one we had, none, or one that is
+    // not a region (it would become part of a host name). Asked once all the same.
+    for (told, first) in [
+        (Some("wrong-too"), &["GET", "HEAD", "GET"][..]),
+        (Some("wrong"), &["GET", "HEAD"]),
+        (None, &["GET", "HEAD"]),
+        (Some("evil.example/"), &["GET", "HEAD"]),
+    ] {
+        let srv = regional(malformed, told);
+        let s = srv.source("k", "wrong");
+        let (kind, why) = remote_err(s.read_range(0, 5));
+        assert_eq!(kind, RemoteErrorKind::Other);
+        assert!(why.contains("AuthorizationHeaderMalformed"), "{why}");
+        assert!(why.contains("region wrong"), "{why}");
+        assert_eq!(methods(&srv), first, "{told:?}");
+        remote_err(s.read_range(0, 5));
+        assert_eq!(methods(&srv), ["GET"], "{told:?}");
+    }
+
+    // A refusal for another reason is not about the region.
+    let srv = regional((403, "AccessDenied"), Some("right"));
+    remote_err(srv.source("k", "wrong").read_range(0, 5));
+    assert_eq!(methods(&srv), ["GET"]);
+}
+
+#[test]
+fn concurrent_reads_ask_for_the_region_once() {
+    let srv = regional((301, "PermanentRedirect"), Some("right"));
+    let s = srv.source("k", "wrong");
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert_eq!(s.read_range(0, 5).unwrap(), b"01234"));
+        }
+    });
+    let heads = methods(&srv).iter().filter(|m| *m == "HEAD").count();
+    assert_eq!(heads, 1);
+}
+
+#[test]
+fn an_unknown_region_that_the_server_does_not_tell() {
+    for (status, kind, requests) in [
+        (400, RemoteErrorKind::Other, 1),
+        (404, RemoteErrorKind::NotFound, 1),
+        (503, RemoteErrorKind::Other, 3),
+    ] {
+        let srv = Server::start(move |_| (status, vec![], vec![]));
+        let options = S3Options {
+            endpoint: Some(srv.endpoint()),
+            credentials: Some(Box::new(|| Ok(credentials()))),
+            ..Default::default()
+        };
+        let s = S3Source::with_env("s3://bucket/k", options, env(&[])).unwrap();
+        let (got, why) = remote_err(s.read_range(0, 5));
+        assert_eq!(got, kind, "{why}");
+        assert!(why.contains("region"), "{why}");
+        assert_eq!(methods(&srv), vec!["HEAD"; requests]);
     }
 }
