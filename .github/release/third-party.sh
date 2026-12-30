@@ -24,7 +24,8 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Only the name and the version of {p}: a path crate's goes on with its local path.
 # Proc macros and what they use are listed too, although they only run in the compiler.
-cargo tree --edges normal --prefix none --format '{p}|{l}' "$@" > "$tmp/tree"
+# The workflows set CARGO_TERM_COLOR=always, and the escape codes would end up in the list.
+cargo tree --color never --edges normal --prefix none --format '{p}|{l}' "$@" > "$tmp/tree"
 sed -e '/^$/d' -e 's/ (\*)$//' "$tmp/tree" | awk -F'|' '{ split($1, p, " "); print p[1], substr(p[2], 2), $2 }' \
     | grep -v '^corfs[a-z-]* ' | sort -u > "$tmp/crates"
 
