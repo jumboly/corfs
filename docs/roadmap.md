@@ -85,7 +85,7 @@
 - ネットワークファイルシステム（NFS・SMB 等）上のアーカイブ向けに、ファイルを位置指定で読む `RangeSource`（mmap と違い、通信障害がクラッシュでなくエラーになる）。**実装済み。**
   - 使い分け: ローカルディスクは mmap（`Archive::open_mapped`）、ネットワークファイルシステムは位置指定読み出し。
   - どちらで開くかは利用側が明示的に選ぶ。ライブラリは置き場所を自動判定しない（割り当てドライブやマウントはパスから確実に見分けられず、誤判定するとクラッシュしうる側に倒れるため）。
-  - 作ったもの: `corfs::remote::FileSource`（feature 不要。Unix は `read_exact_at`、Windows は `seek_read` の繰り返し）を `Archive::open_remote` で使う。
+  - 作ったもの: `corfs::remote::FileSource`（feature 不要。Unix は `read_exact_at`、Windows は `seek_read` の繰り返しで、最大 4 ハンドル）を `Archive::open_remote` で使う。
     当初は `Archive` に専用のコンストラクターを足さなかったが、開き方を名前で選ばせるため `Archive::open_unmapped` を足した（2026-12-13）。C ABI `corfs_archive_open_unmapped`、C++ `archive::open_unmapped`、.NET `CorfsArchive.OpenUnmapped`。
     読み出しの仕組み（ブロックキャッシュ・CRC・単一フライト）はリモートと共通。全走査（`entries`・`verify`・取り出し・差分）は `Unsupported` のまま。
   - テストはローカルディスク上のファイルでのみ（mmap と結果が一致すること、存在しない・切り詰めた・開いた後に壊した・切り詰めたファイル、複数スレッド、読み出し回数）。

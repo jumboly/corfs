@@ -4,6 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod windows;
+
 /// A [`RangeSource`] over a file, read with positioned reads (`pread`) instead of a
 /// memory mapping.
 ///
@@ -22,7 +25,10 @@ use std::path::{Path, PathBuf};
 /// reported as an I/O error (`UnexpectedEof`), and changed bytes are caught where a
 /// CRC is checked (index blocks, [`Archive::get`](crate::Archive::get)).
 pub struct FileSource {
+    #[cfg(not(windows))]
     file: fs::File,
+    #[cfg(windows)]
+    file: windows::Handles,
     path: PathBuf,
     len: u64,
 }
@@ -31,6 +37,8 @@ impl FileSource {
     pub fn open(path: &Path) -> Result<FileSource> {
         let file = fs::File::open(path).map_err(|e| io_at(path, e))?;
         let len = file.metadata().map_err(|e| io_at(path, e))?.len();
+        #[cfg(windows)]
+        let file = windows::Handles::new(file);
         Ok(FileSource {
             file,
             path: path.to_owned(),
@@ -38,8 +46,10 @@ impl FileSource {
         })
     }
 
-    /// Fills `buf` from `offset`. Positioned reads leave no shared cursor to guard,
-    /// so threads read through one handle without a lock.
+    /// Fills `buf` from `offset`. On Unix `pread` leaves no shared cursor to guard, so
+    /// threads read through one handle at the same time. On Windows the system runs the
+    /// reads of one handle one after another, whatever offsets they name, so threads
+    /// reading at the same time are given different handles (see `windows::Handles`).
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -47,22 +57,9 @@ impl FileSource {
         }
         #[cfg(windows)]
         {
-            // `seek_read` may return fewer bytes than asked (std has no
-            // `read_exact` counterpart on Windows), so loop until full. It also moves
-            // the handle's cursor, which nothing here relies on.
-            let (mut buf, mut offset) = (buf, offset);
-            while !buf.is_empty() {
-                match std::os::windows::fs::FileExt::seek_read(&self.file, buf, offset) {
-                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                    Ok(n) => {
-                        buf = std::mem::take(&mut buf).get_mut(n..).unwrap_or_default();
-                        offset = offset.saturating_add(n as u64);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(())
+            self.file.with_idle(&self.path, |file| {
+                windows::seek_read_exact(file, buf, offset)
+            })
         }
         #[cfg(not(any(unix, windows)))]
         {
