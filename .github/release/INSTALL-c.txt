@@ -1,7 +1,8 @@
 corfs-c: C library for reading CORFS archives, with the header-only C++17 wrapper
 
-The archive format is a draft: archives written by this version may not be readable
-by a later one.
+The archive format (version 1) is frozen: later versions will keep reading valid
+version 1 archives. Archives written by 0.1.1 or earlier may follow an older draft:
+check them with "corfs verify", and rebuild any that it rejects.
 
 Contents:
   include/corfs.h     C header (the rules are in its leading comment)
@@ -26,4 +27,4 @@ Unsigned binaries: on macOS, remove the quarantine attribute of a downloaded lib
 
 Documentation: bindings/c/README.md and bindings/cpp/README.md in
 https://github.com/jumboly/corfs
-THIRD-PARTY.txt lists the Rust crates compiled into the library, with their licenses.
+THIRD-PARTY.txt lists the third-party code compiled into the library, with its licenses.

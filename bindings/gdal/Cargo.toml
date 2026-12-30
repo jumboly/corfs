@@ -1,6 +1,6 @@
 [package]
 name = "corfs-gdal"
-version = "0.1.1"
+version = "0.2.0"
 description = "GDAL virtual file system (/vsicorfs/) plugin for CORFS archives"
 edition = "2024"
 license = "MIT OR Apache-2.0"

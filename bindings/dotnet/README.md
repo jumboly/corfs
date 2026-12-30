@@ -120,9 +120,10 @@ P/Invoke は `corfs_c` を読み込む（Windows: `corfs_c.dll`、Linux: `libcor
 - NuGet パッケージでは `runtimes/<RID>/native/` に同梱する（.NET (Core) はこれを自動で見つける）。リリースの配布物 `Corfs.<版>.nupkg`
   （[Releases](https://github.com/jumboly/corfs/releases)）は `linux-x64`・`osx-arm64`・`osx-x64`・`win-x64` の 4 つを持つ（CI の `.github/workflows/release.yml` が
   各 OS でビルドしたものを集め、`-p:CorfsRuntimesDir=<dir>` で渡す。`<dir>/<RID>/native/<ファイル>` の形をそのまま入れる）。
+  組み込まれた crate のライセンス一覧 `THIRD-PARTY.txt` は `.github/release/third-party.sh` で作り、`-p:CorfsThirdParty=<ファイル>` で渡す（手元の `dotnet pack` では入らない）。
   手元の `dotnet pack` は、この機械で cargo が作ったライブラリ 1 つだけを SDK の RID（例: `osx-arm64`）の下に入れる。
   nuget.org への公開はしていない。配布物はダウンロードしたディレクトリをパッケージのソースにして入れる:
-  `dotnet add package Corfs --version 0.1.1 --source <nupkg を置いたディレクトリ>`（または `nuget.config` にそのディレクトリを足す）。
+  `dotnet add package Corfs --version 0.2.0 --source <nupkg を置いたディレクトリ>`（または `nuget.config` にそのディレクトリを足す）。
 - **.NET Framework**: ネイティブライブラリのビット数とプロセスのビット数を合わせる。cargo の既定（x86_64-pc-windows-msvc）は 64 bit なので、
   アプリは `PlatformTarget` を `x64` にするか、AnyCPU なら「32 ビットを優先」（`Prefer32Bit`）を外す。32 bit のプロセスでは `BadImageFormatException` になる。
   SDK 形式の .NET Framework の実行プロジェクトは RID を推定して `runtimes/win-x64/native/` をコピーするはずだが、`packages.config` 形式のプロジェクトは
@@ -140,8 +141,8 @@ dotnet pack src/Corfs/Corfs.csproj -o out    # target/debug のライブラリ�
 
 `-p:CorfsProfile=release` で `target/release` のものを使う（`cargo build --release` が必要）。
 
-- テスト用のアーカイブは、テスト実行の最初に `target/<profile>/corfs pack` で一時ディレクトリに作る（フォーマットはまだ凍結前なので、
-  バイナリをリポジトリに置くと古くなる。実際のライターで作ればその心配がない）。
+- テスト用のアーカイブは、テスト実行の最初に `target/<profile>/corfs pack` で一時ディレクトリに作る（フォーマットの凍結前に決めた方法で、
+  バイナリをリポジトリに置くと古くなるおそれがあったため。実際のライターで作ればその心配がない）。
 - `tests/Corfs.Tests`: `net8.0`・`net10.0`（ライブラリの `net8.0` ビルドを通る）と、Windows では `net48`（`netstandard2.0` ビルドを .NET Framework で通る）。
   `RollForward=Major` なので、.NET 8 ランタイムが無い機械では `net8.0` のテストも新しいランタイムで動く。
 - `tests/Corfs.Tests.NetStandard`: 同じテストのソースを `net10.0` でビルドし、ライブラリの `netstandard2.0` ビルドを参照する

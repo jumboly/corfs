@@ -23,7 +23,7 @@ pub struct Req {
     /// The `Authorization` header, if sent.
     pub auth: Option<String>,
     pub status: u16,
-    /// Body bytes actually written.
+    /// Body bytes of the answer.
     pub sent: u64,
 }
 
@@ -185,9 +185,12 @@ fn serve(s: &Shared, conn: TcpStream) -> std::io::Result<()> {
         let fault = *s.fault.lock().unwrap();
         let expected = s.auth.lock().unwrap().clone();
         let redirect = s.redirect.lock().unwrap().clone();
+        // Built in memory and logged before it is sent: a client that has the whole answer
+        // may read the log at once.
+        let mut answer = Vec::new();
         let (status, sent, keep) = if expected.is_some() && auth != expected {
             write!(
-                out,
+                answer,
                 "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"corfs\"\r\nContent-Length: 0\r\n\r\n"
             )?;
             (401, 0, true)
@@ -196,12 +199,12 @@ fn serve(s: &Shared, conn: TcpStream) -> std::io::Result<()> {
             .and_then(|(from, to)| Some(format!("{to}{}", target.strip_prefix(from.as_str())?)))
         {
             write!(
-                out,
+                answer,
                 "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
             )?;
             (302, 0, true)
         } else {
-            respond(s, &mut out, &method, &target, range.as_deref(), fault)?
+            respond(s, &mut answer, &method, &target, range.as_deref(), fault)?
         };
         s.log.lock().unwrap().push(Req {
             method,
@@ -211,16 +214,18 @@ fn serve(s: &Shared, conn: TcpStream) -> std::io::Result<()> {
             status,
             sent,
         });
+        out.write_all(&answer)?;
         if close || !keep {
+            let _ = out.shutdown(std::net::Shutdown::Both);
             return Ok(());
         }
     }
 }
 
-/// Writes one response; returns (status, body bytes sent, keep the connection).
+/// Writes one response to `out`; returns (status, body bytes, keep the connection).
 fn respond(
     s: &Shared,
-    out: &mut TcpStream,
+    out: &mut Vec<u8>,
     method: &str,
     target: &str,
     range: Option<&str>,
@@ -278,7 +283,6 @@ fn respond(
     if fault == Fault::Truncate {
         let half = &body[..body.len() / 2];
         out.write_all(half)?;
-        let _ = out.shutdown(std::net::Shutdown::Both);
         return Ok((status, half.len() as u64, false));
     }
     out.write_all(body)?;

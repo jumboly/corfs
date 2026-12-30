@@ -21,6 +21,7 @@ on:
       - "bindings/gdal/package.sh"
       - "bindings/dotnet/src/Corfs/Corfs.csproj"
       - "apps/viewer/src-tauri/tauri.conf.json"
+      - "apps/viewer/src-tauri/tauri.release.conf.json"
       - "docs/release-notes/**"
   workflow_dispatch:
 
@@ -162,6 +163,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*
@@ -170,7 +172,13 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - run: dotnet pack bindings/dotnet/src/Corfs/Corfs.csproj -c Release -o dist -p:CorfsRuntimesDir="$PWD/rt"
+      # One list for the native libraries of all platforms.
+      - run: |
+          .github/release/third-party.sh --locked -p corfs-c --target x86_64-unknown-linux-gnu \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin --target x86_64-pc-windows-msvc > THIRD-PARTY.txt
+      - run: |
+          dotnet pack bindings/dotnet/src/Corfs/Corfs.csproj -c Release -o dist \
+            -p:CorfsRuntimesDir="$PWD/rt" -p:CorfsThirdParty="$PWD/THIRD-PARTY.txt"
       - name: Inspect
         run: |
           unzip -l dist/*.nupkg
@@ -289,13 +297,16 @@ jobs:
           - os: linux
             runner: ubuntu-22.04
             bundles: deb
+            targets: --target x86_64-unknown-linux-gnu
           - os: macos
             runner: macos-15
             bundles: app
             target: universal-apple-darwin
+            targets: --target aarch64-apple-darwin --target x86_64-apple-darwin
           - os: windows
             runner: windows-2022
             bundles: nsis
+            targets: --target x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     # A job's `defaults.run` replaces the workflow's, so the shell is repeated here.
     defaults:
@@ -326,9 +337,17 @@ jobs:
       # time (test profile) and are left to the local runs listed in the README.
       - run: npm test
       - run: npm run check
+      # tauri.release.conf.json adds this file to the bundles. Not in tauri.conf.json: the
+      # app would then not compile, in development too, before the file is generated.
+      - name: Third-party licenses
+        run: |
+          npm run build
+          mkdir -p src-tauri/target
+          ../../.github/release/third-party.sh --npm dist/.vite/license.md --locked --manifest-path src-tauri/Cargo.toml \
+            ${{ matrix.targets }} > src-tauri/target/THIRD-PARTY.txt
       # The Tauri CLI that `cargo tauri` runs, from npm as a prebuilt binary rather than
       # compiled with `cargo install`.
-      - run: npx --yes @tauri-apps/cli@2.12.0 build --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+      - run: npx --yes @tauri-apps/cli@2.12.0 build --config src-tauri/tauri.release.conf.json --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
       - name: Package
         run: |
           v=${{ needs.versions.outputs.version }}
@@ -346,7 +365,8 @@ jobs:
             ls -l src-tauri/target/release/*.exe
             p="corfs-viewer-$v-windows-x86_64-portable"
             s=$(mktemp -d) && mkdir "$s/$p"
-            cp src-tauri/target/release/corfs-viewer.exe ../../LICENSE-APACHE ../../LICENSE-MIT "$s/$p/"
+            cp src-tauri/target/release/corfs-viewer.exe src-tauri/target/THIRD-PARTY.txt \
+              ../../LICENSE-APACHE ../../LICENSE-MIT "$s/$p/"
             cp ../../.github/release/INSTALL-viewer-windows.txt "$s/$p/INSTALL.txt"
             # Windows' own tar, as in .github/release/package.sh: entry names with "/".
             tar=$(cygpath -u "$SYSTEMROOT")/System32/tar.exe
@@ -401,6 +421,22 @@ jobs:
           # Entry names with "\" unpack as odd file names outside Windows.
           for z in dist/*.zip; do
             if unzip -Z1 "$z" | grep -F '\'; then echo "$z: entry names with a backslash"; exit 1; fi
+          done
+          # Everything with compiled code holds the licenses of what is compiled in (the Python
+          # package is only its own source). 7z also unpacks the NSIS installer.
+          for f in dist/*; do
+            d=$(mktemp -d)
+            case "$f" in
+            *.whl | dist/corfs-$v.tar.gz) continue ;;
+            *.tar.gz) tar -C "$d" -xzf "$f" ;;
+            *.deb) dpkg-deb -x "$f" "$d" ;;
+            *) 7z x -o"$d" "$f" > /dev/null ;;
+            esac
+            t=$(find "$d" -name THIRD-PARTY.txt)
+            [ -n "$t" ] && grep -q '^crc32c [0-9]' "$t" && grep -q 'Permission is hereby granted' "$t" ||
+              { echo "$f: THIRD-PARTY.txt is missing or incomplete"; exit 1; }
+            case "$f" in *viewer*) grep -q '@tauri-apps/api' "$t" || { echo "$f: no npm packages in THIRD-PARTY.txt"; exit 1; } ;; esac
+            echo "$f: ${t#"$d"/}, $(wc -c < "$t") bytes"
           done
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Release command (not run here)

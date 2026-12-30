@@ -21,3 +21,4 @@ WebView2 keeps its data in %LOCALAPPDATA%\local.corfs.viewer. To remove the view
 delete the unpacked folder and these two folders.
 
 Source and documentation: https://github.com/jumboly/corfs
+THIRD-PARTY.txt lists the third-party code compiled into the program, with its licenses.

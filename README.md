@@ -29,7 +29,7 @@ Numbers: synthetic data, one development machine, warm cache; request counts wer
 - **Not a file system.** Programs read archives through a CORFS library or plugin; existing applications do not see the files inside as they are.
   With the [GDAL plugin](bindings/gdal/README.md), GDAL-based tools open paths such as `/vsicorfs/dataset.corfs/map/osaka/roads.shp`.
 - **Read-only, and only paths and contents are stored.** To change something, build a new archive. No timestamps, owners, permissions or symbolic links.
-- **Early development.** The format (version 1) is a draft: archives written today may not be readable by a later version. All test data is synthetic. Status: [`docs/roadmap.md`](docs/roadmap.md).
+- **Early development.** The library APIs, the C ABI and the CLI may still change. The format (version 1) is frozen since 2026-12-30: later versions will keep reading valid version 1 archives ([what is guaranteed](spec/format.md), in Japanese). Archives written before that, including by v0.1.1 or earlier, may follow an older draft: check them with a current `corfs verify`, and rebuild any that it rejects. The automated tests use synthetic data; 35 archives of real data (two data sets) also passed `corfs verify`. Status: [`docs/roadmap.md`](docs/roadmap.md).
 - **Operating assumptions** (updating, shared folders, HTTP caching, `extract` limits): [`docs/operations.md`](docs/operations.md).
 
 ## Quick start

@@ -12,13 +12,19 @@
 //! `corfs::pack_source` owns the order and the errors, as it does for a plain
 //! directory.
 //!
+//! `--only` packs some of those directories, to finish a split that was stopped or to
+//! remake one archive: what it writes is, byte for byte, what the whole split writes for
+//! them, and it refuses whatever the whole split refuses.
+//!
 //! What can be refused is refused before anything is written: the output directory
 //! must be new or empty and not inside the source, there must be a directory at the
-//! depth, and with `--ignore-case` no two of those directories may be the same path
-//! ignoring case. A failure while packing leaves the archives already written under the
-//! output directory; a note on stderr says so, and removing them is left to the caller
-//! (the next run refuses the non-empty directory, so they cannot be mixed into a
-//! second attempt by accident).
+//! depth, every `--only` must name one of them, and with `--ignore-case` no two of those
+//! directories may be the same path ignoring case. A failure while packing leaves the
+//! archives already written under the output directory (with none written, the empty
+//! directories this run made are removed); a note on stderr says so, and
+//! the caller either removes them or packs the rest into another directory with `--only`
+//! (the next run refuses the non-empty directory, so they cannot be mixed into a second
+//! attempt by accident).
 
 use corfs::{DirSource, Error, PackEntry, PackSource, Progress, Result, Stats, WriteOptions};
 use std::fs;
@@ -132,16 +138,18 @@ fn discover(src: &Path, depth: usize) -> Result<(Vec<String>, u64)> {
     Ok((split, left_out))
 }
 
-/// Plans the archives of the split of `src` at `depth` into `out_dir`, refusing a
-/// split with nothing to pack before an archive is written. Also returns how many
-/// files are left out (above the depth).
+/// Plans the archives of the split of `src` at `depth` into `out_dir` (those of the
+/// directories in `only`, unless it is empty), refusing a split with nothing to pack
+/// before an archive is written. Also returns how many files are left out (above the
+/// depth).
 fn plan(
     src: &Path,
     out_dir: &Path,
     depth: usize,
+    only: &[String],
     case_insensitive: bool,
 ) -> Result<(Vec<Planned>, u64)> {
-    let (dirs, left_out) = discover(src, depth)?;
+    let (mut dirs, left_out) = discover(src, depth)?;
     if dirs.is_empty() {
         // Succeeding with no archive would hide that nothing of the tree went in.
         return Err(invalid(format!(
@@ -152,7 +160,9 @@ fn plan(
     if case_insensitive {
         // An --ignore-case archive holds its paths in lower case, so two directories
         // spelled differently in case only would make two archives of the same paths.
-        // Refused here rather than when the second is written, so that nothing is.
+        // Refused here rather than when the second is written, so that nothing is, and
+        // before `only` narrows the list: two runs with one of them each would make the
+        // same two archives without either run seeing both.
         let mut folded: Vec<(String, &String)> =
             dirs.iter().map(|p| (p.to_ascii_lowercase(), p)).collect();
         folded.sort();
@@ -165,6 +175,17 @@ fn plan(
             )));
         }
     }
+    if !only.is_empty() {
+        // Skipping a name that matches nothing would leave an archive missing unnoticed.
+        if let Some(missing) = only.iter().find(|o| !dirs.contains(o)) {
+            return Err(invalid(format!(
+                "--only {missing}: {} has no directory at depth {depth} with this path \
+                 (give it relative to there, spelled as found, with '/' between names)",
+                src.display()
+            )));
+        }
+        dirs.retain(|d| only.contains(d));
+    }
     let planned = dirs
         .iter()
         .map(|p| Planned {
@@ -175,16 +196,75 @@ fn plan(
     Ok((planned, left_out))
 }
 
+/// Collects the temporary files of a pack under `dir`, down to `depth` levels: a split
+/// writes them beside its archives, so none of its own are deeper, and the bound keeps
+/// a wrong directory given as the output from being searched whole. What cannot be
+/// read is skipped, since this only adds a hint to an error.
+fn find_temp(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth > 1 {
+                find_temp(&path, depth - 1, found);
+            }
+        } else if path.extension().is_some_and(|x| x == "corfs-tmp") {
+            found.push(path);
+        }
+    }
+}
+
+/// The refusal of a non-empty output directory. It points out temporary files, which
+/// a crash or a power cut leaves behind: they are hidden by name on Unix and easy to
+/// miss elsewhere. They are not removed, since a pack still running may own them.
+fn not_empty(out_dir: &Path, depth: usize) -> Error {
+    let mut temp = Vec::new();
+    find_temp(out_dir, depth, &mut temp);
+    let hint = match temp.iter().min() {
+        Some(first) => format!(
+            "; it holds {} temporary file(s) (*.corfs-tmp) of a pack that was stopped or \
+             is still running, such as {}: delete them if no pack is running",
+            temp.len(),
+            first.display()
+        ),
+        None => String::new(),
+    };
+    invalid(format!(
+        "{}: the output directory is not empty{hint}",
+        out_dir.display()
+    ))
+}
+
+/// Removes the directories made for the first `archive`, whose pack failed: left empty in
+/// `out_dir`, they would make the next run refuse it as not empty. `out_dir` was empty or
+/// missing (`out_existed`) when the run began, so what is below it on the way to the
+/// archive is this run's. `remove_dir` keeps a directory that holds anything; a failure is
+/// ignored, since the error to report is the pack's.
+fn remove_made_dirs(archive: &Path, out_dir: &Path, out_existed: bool) {
+    let below = archive.ancestors().skip(1).take_while(|d| *d != out_dir);
+    for d in below.chain((!out_existed).then_some(out_dir)) {
+        let _ = fs::remove_dir(d);
+    }
+}
+
+/// Called with which archive is being written and of how many (from 1), and the progress
+/// over all of them: the counts run on, so that a rate since the start stays true.
+type OnProgress<'a> = dyn FnMut((usize, usize), &Progress<'_>) -> ControlFlow<()> + 'a;
+
 /// Packs `src` split at `depth` into archives under `out_dir`, each named after its
 /// directory (`tiles/14` becomes `tiles/14.corfs`), and returns each archive's file
-/// and statistics in path order. See the module comment for what is refused up front
-/// and what a failure partway leaves behind.
+/// and statistics in path order. With `only` not empty, just the directories it names.
+/// See the module comment for what is refused up front and what a failure partway leaves
+/// behind.
 pub fn run(
     src: &Path,
     out_dir: &Path,
     depth: usize,
+    only: &[String],
     opts: WriteOptions,
-    progress: &mut dyn FnMut(&Progress<'_>) -> ControlFlow<()>,
+    progress: &mut OnProgress<'_>,
 ) -> Result<Vec<(PathBuf, Stats)>> {
     if depth == 0 {
         return Err(invalid(
@@ -193,18 +273,16 @@ pub fn run(
     }
     // The output directory is created by this run or must be empty: what a failed
     // run left behind is never mixed into another attempt.
-    match fs::read_dir(out_dir) {
+    let out_existed = match fs::read_dir(out_dir) {
         Ok(mut entries) => {
             if entries.next().is_some() {
-                return Err(invalid(format!(
-                    "{}: the output directory is not empty",
-                    out_dir.display()
-                )));
+                return Err(not_empty(out_dir, depth));
             }
+            true
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(io_at(out_dir, e)),
-    }
+    };
     // The archives must not land inside the source (the walk would read them into
     // themselves). Compared on canonical paths, through the parent when `out_dir`
     // does not exist yet.
@@ -224,7 +302,7 @@ pub fn run(
             out_dir.display()
         )));
     }
-    let (planned, left_out) = plan(src, out_dir, depth, opts.case_insensitive)?;
+    let (planned, left_out) = plan(src, out_dir, depth, only, opts.case_insensitive)?;
     if left_out > 0 {
         // Not an error: the files above the depth are often a readme or an index that
         // is not meant to be split; one line says they are not in any archive.
@@ -236,24 +314,40 @@ pub fn run(
     fs::create_dir_all(out_dir).map_err(|e| io_at(out_dir, e))?;
 
     let mut stats = Vec::with_capacity(planned.len());
-    for p in &planned {
+    let (mut files, mut bytes) = (0, 0);
+    for (i, p) in planned.iter().enumerate() {
+        let (files_before, bytes_before) = (files, bytes);
         let packed = p
             .archive
             .parent()
             .map_or(Ok(()), |d| fs::create_dir_all(d).map_err(|e| io_at(d, e)))
             .and_then(|()| {
                 let mut source = Pruned::new(src, &p.archive, p.target.clone())?;
-                corfs::pack_source(&mut source, &p.archive, opts, &mut *progress)
+                corfs::pack_source(&mut source, &p.archive, opts, |now| {
+                    files = files_before + now.files;
+                    bytes = bytes_before + now.bytes;
+                    let now = Progress {
+                        files,
+                        bytes,
+                        ..*now
+                    };
+                    progress((i + 1, planned.len()), &now)
+                })
             });
         match packed {
             Ok(s) => stats.push((p.archive.clone(), s)),
             Err(e) => {
-                eprintln!(
-                    "corfs: note: {} archive(s) already written under {} remain; \
-                     remove them before trying again",
-                    stats.len(),
-                    out_dir.display()
-                );
+                if !stats.is_empty() {
+                    eprintln!(
+                        "corfs: note: {} archive(s) already written under {} remain: \
+                         remove them to start over, or pack the rest into another \
+                         directory with --only",
+                        stats.len(),
+                        out_dir.display()
+                    );
+                } else {
+                    remove_made_dirs(&p.archive, out_dir, out_existed);
+                }
                 return Err(e);
             }
         }

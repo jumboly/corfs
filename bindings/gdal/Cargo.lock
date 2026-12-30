@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "corfs"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "corfs-core",
@@ -63,14 +63,14 @@ dependencies = [
 
 [[package]]
 name = "corfs-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crc32c",
 ]
 
 [[package]]
 name = "corfs-gdal"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "corfs",
  "libc",
