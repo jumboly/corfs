@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
+    # Only here: main and the tags get what was tested on dev.
+    branches: [dev]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
 
 env:
   CARGO_TERM_COLOR: always

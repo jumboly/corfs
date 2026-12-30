@@ -1,5 +1,10 @@
 # CORFS — Cloud Optimized Read-Only File Store
 
+[![CI](https://github.com/jumboly/corfs/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/jumboly/corfs/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/corfs)](https://crates.io/crates/corfs)
+[![docs.rs](https://img.shields.io/docsrs/corfs)](https://docs.rs/corfs)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+
 English | [日本語](README.ja.md)
 
 Pack a large set of small, unchanging files into one archive, and read any file in it by its path, without extracting — from a local disk, a shared folder, or over HTTP.
