@@ -30,7 +30,7 @@
 - リモートのエラーの種類（#22、2026-12-30）: `Error::Remote` に `RemoteErrorKind` を持たせた（Rust の API の非互換な変更。C ABI などは変えていない）。`dev` に実装済みで、0.3.0 で出す。
 - S3 の非公開オブジェクト（#18、2026-12-30）: feature `s3`（`Archive::open_url`、`remote::S3Source`）。`dev` に実装済みで、0.3.0 で出す。
   Lambda・ECS Fargate・EC2 と、`aws login` でログインした Windows の PC から、実際の S3 で読めることを確かめた。確かめていない項目は `docs/operations.md` にある。
-- crates.io（2026-12-30）: `corfs-core`・`corfs`・`corfs-cli` を 0.3.0 から出す準備をした。まだ公開していない。手順は `docs/release.md`。
+- crates.io: `corfs-core`・`corfs`・`corfs-cli` の 0.3.0 を 2026-12-30 に公開した。手順は `docs/release.md`。
 - Windows の位置指定読み出し（#17、2026-12-30）: 並行する読み出しで最大 4 つのハンドルを使い分ける。完了（0.3.0 で出す）。
 - NTFS のイメージからの直接の pack（`apps/pack-ntfs/`、#20、2026-12-30）: VHD・VHDX をマウントせずに読む独立したツール。完了。配布物には入れない。
   正常に取り外されていない NTFS はエラーにする。CI（`pack-ntfs.yml`）は Linux と Windows。実データの VHD・VHDX 各 1 つで、全 35 本が以前に作ったアーカイブとバイト単位で一致した。
