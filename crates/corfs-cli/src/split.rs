@@ -21,8 +21,9 @@
 //! depth, every `--only` must name one of them, and with `--ignore-case` no two of those
 //! directories may be the same path ignoring case. A failure while packing leaves the
 //! archives already written under the output directory; a note on stderr says so, and
-//! removing them is left to the caller (the next run refuses the non-empty directory,
-//! so they cannot be mixed into a second attempt by accident).
+//! the caller either removes them or packs the rest into another directory with `--only`
+//! (the next run refuses the non-empty directory, so they cannot be mixed into a second
+//! attempt by accident).
 
 use corfs::{DirSource, Error, PackEntry, PackSource, Progress, Result, Stats, WriteOptions};
 use std::fs;
@@ -322,12 +323,15 @@ pub fn run(
         match packed {
             Ok(s) => stats.push((p.archive.clone(), s)),
             Err(e) => {
-                eprintln!(
-                    "corfs: note: {} archive(s) already written under {} remain; \
-                     remove them before trying again",
-                    stats.len(),
-                    out_dir.display()
-                );
+                if !stats.is_empty() {
+                    eprintln!(
+                        "corfs: note: {} archive(s) already written under {} remain: \
+                         remove them to start over, or pack the rest into another \
+                         directory with --only",
+                        stats.len(),
+                        out_dir.display()
+                    );
+                }
                 return Err(e);
             }
         }

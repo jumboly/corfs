@@ -393,21 +393,35 @@ fn any_directory_name_is_an_archive_name() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn a_failure_partway_leaves_the_archives_written() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     write(&src, "a/x.txt", "x");
     write(&src, "b/y.txt", "y");
-    // A symlink inside a split directory: its pack refuses it, after the archive of
-    // "a" has been written (directories are packed in path order).
+    // The pack of "b" fails after the archive of "a" has been written (directories are
+    // packed in path order).
+    #[cfg(unix)]
     std::os::unix::fs::symlink("y.txt", src.join("b/link")).unwrap();
+    // A symbolic link needs a privilege on Windows; holding a file open without sharing
+    // does not, and the pack cannot read it.
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).share_mode(0);
+        opts.open(src.join("b/y.txt")).unwrap()
+    };
     let out = tmp.path().join("out");
     let e = fail(split(&src, &out, "1", &[]));
+    #[cfg(unix)]
     assert!(e.contains("not a regular file or directory"), "{e}");
     assert!(e.contains("1 archive(s) already written"), "{e}");
+    assert!(e.contains("with --only"), "{e}");
     assert_eq!(archives(&out), ["a.corfs"]);
+    // With none written there is nothing to say about them.
+    let e = fail(split(&src, &tmp.path().join("none"), "1", &["--only", "b"]));
+    assert!(!e.contains("already written"), "{e}");
     // And the leftovers block a second attempt until removed.
     let e = fail(split(&src, &out, "1", &[]));
     assert!(e.contains("not empty"), "{e}");
