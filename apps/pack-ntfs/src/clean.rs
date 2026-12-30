@@ -132,8 +132,8 @@ fn parse(page: &[u8]) -> Option<RestartPage> {
         return None;
     }
     let number = le16(page, usa)?;
-    let mut sectors = page.chunks_exact(SECTOR);
-    if !sectors.all(|s| le16(s, SECTOR - 2) == Some(number)) {
+    let (sectors, _) = page.as_chunks::<SECTOR>();
+    if !sectors.iter().all(|s| le16(s, SECTOR - 2) == Some(number)) {
         return None;
     }
     let version = (le16(page, 0x1C)?, le16(page, 0x1A)?);
