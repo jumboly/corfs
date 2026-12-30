@@ -1,5 +1,5 @@
-//! Archives opened by URL (stage 3a): which URLs are accepted, the request counter that
-//! wraps `corfs::remote::HttpSource`, and how its failures are told apart.
+//! Archives opened by URL (stage 3a): which URLs are accepted, and the request counter
+//! that wraps `corfs::remote::HttpSource`.
 //!
 //! Rules (docs/viewer-plan.md §3 段階 3a):
 //! - `http://` and `https://` only, no authentication (credentials in the URL are
@@ -153,44 +153,6 @@ fn open_source(source: impl RangeSource + 'static) -> AppResult<(Archive, Arc<St
     Ok((archive, stats))
 }
 
-/// The kind of a failed request. `corfs::Error::Remote` carries only a message (the
-/// `HttpSource` wording, see `crates/corfs/src/remote/http.rs`, with ureq's error text
-/// for transport failures), so the kinds are told apart by that text. Anything not
-/// recognised is the general `Http`, still shown with the full message.
-pub fn classify(message: &str) -> ErrorKind {
-    let m = message.to_ascii_lowercase();
-    // `HTTP <code>` with the code not followed by another digit.
-    let status = |codes: &[&str]| {
-        codes.iter().any(|c| {
-            let pat = format!("http {c}");
-            m.match_indices(&pat).any(|(i, _)| {
-                !m.as_bytes()
-                    .get(i + pat.len())
-                    .is_some_and(u8::is_ascii_digit)
-            })
-        })
-    };
-    if m.contains("ignored the range request") {
-        ErrorKind::HttpNoRange
-    } else if m.contains("archive changed on the server") {
-        ErrorKind::Changed
-    } else if status(&["404", "410"]) {
-        ErrorKind::HttpNotFound
-    } else if status(&["401", "403"]) {
-        ErrorKind::HttpDenied
-    } else if m.contains("timeout") || m.contains("timed out") {
-        ErrorKind::HttpTimeout
-    } else if m.contains("connection failed")
-        || m.contains("host not found")
-        || m.contains("connection refused")
-        || m.contains("dns")
-    {
-        ErrorKind::HttpUnreachable
-    } else {
-        ErrorKind::Http
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,34 +197,6 @@ mod tests {
         }
         assert!(has_query("https://h/a.corfs?sig=1"));
         assert!(!has_query("https://h/a.corfs"));
-    }
-
-    #[test]
-    fn failures_are_told_apart() {
-        use ErrorKind::*;
-        for (msg, kind) in [
-            ("bytes 0-65535: HTTP 404", HttpNotFound),
-            ("bytes 0-65535: HTTP 410", HttpNotFound),
-            ("bytes 0-65535: HTTP 403", HttpDenied),
-            ("bytes 0-65535: HTTP 401", HttpDenied),
-            (
-                "bytes 0-65535: server ignored the Range request (HTTP 200)",
-                HttpNoRange,
-            ),
-            ("bytes 0-9: timeout: global", HttpTimeout),
-            (
-                "bytes 0-9: io: Connection refused (os error 61)",
-                HttpUnreachable,
-            ),
-            ("bytes 0-9: host not found", HttpUnreachable),
-            ("bytes 0-9: connection failed", HttpUnreachable),
-            ("bytes 0-9: archive changed on the server (412)", Changed),
-            ("bytes 0-9: HTTP 503", Http),
-            ("bytes 0-9: HTTP 4040", Http),
-            ("bytes 0-9: Content-Range None does not match", Http),
-        ] {
-            assert_eq!(classify(msg), kind, "{msg}");
-        }
     }
 
     /// Real requests against the local server: the kinds the user sees for the

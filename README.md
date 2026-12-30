@@ -34,7 +34,7 @@ Numbers: synthetic data, one development machine, warm cache; request counts wer
 
 ## Quick start
 
-Get `corfs` from [Releases](https://github.com/jumboly/corfs/releases), or build it in a clone of this repository with `cargo install --path crates/corfs-cli`.
+Get `corfs` from [Releases](https://github.com/jumboly/corfs/releases), or build it with `cargo install corfs-cli`.
 All commands: [`docs/cli.md`](docs/cli.md) (in Japanese) and `corfs --help`.
 
 ```shell
@@ -78,7 +78,7 @@ PMTiles wins on two counts: its index is about 18 times smaller, and with one th
 | Component | What it is | Docs (in Japanese) |
 |---|---|---|
 | CLI (`corfs`) | Pack, list, read, verify, extract, diff, merge; split into several archives | [`docs/cli.md`](docs/cli.md) |
-| Rust (`corfs` crate) | Writer and reader: memory map, positioned reads, HTTP (feature `http`) | `cargo doc -p corfs --open` |
+| Rust (`corfs` crate) | Writer and reader: memory map, positioned reads, HTTP (feature `http`), private objects on S3 (feature `s3`) | [`crates/corfs`](crates/corfs/README.md) (in English), `cargo doc -p corfs --all-features --open` |
 | C ABI | Shared library and header `corfs.h` | [`bindings/c`](bindings/c/README.md) |
 | C++ | Header-only C++17 wrapper | [`bindings/cpp`](bindings/cpp/README.md) |
 | .NET | `netstandard2.0` (.NET Framework 4.6.2+) and `net8.0` | [`bindings/dotnet`](bindings/dotnet/README.md) |
@@ -86,7 +86,8 @@ PMTiles wins on two counts: its index is about 18 times smaller, and with one th
 | GDAL plugin | `/vsicorfs/` virtual file system (single archives) | [`bindings/gdal`](bindings/gdal/README.md) |
 | Viewer | Desktop app (Tauri): browse, preview, create, verify, extract | [`apps/viewer`](apps/viewer/README.md) |
 
-Nothing is published to crates.io, PyPI or NuGet: use the files attached to a [release](https://github.com/jumboly/corfs/releases) (Linux x86_64, macOS universal, Windows x86_64), or build from this repository.
+The Rust crates are on crates.io from 0.3.0: `corfs` (the library), `corfs-core` (the format, without I/O) and `corfs-cli` (the command). Their APIs may change between 0.x versions.
+Nothing is published to PyPI or NuGet: for the rest, use the files attached to a [release](https://github.com/jumboly/corfs/releases) (Linux x86_64, macOS universal, Windows x86_64), or build from this repository.
 The release files are not signed; to start the viewer on macOS or Windows, see [`apps/viewer`](apps/viewer/README.md#unsigned-builds).
 
 Rust:
@@ -99,6 +100,15 @@ let fs = Archive::open_mapped("dataset.corfs".as_ref())?;
 let bytes = fs.get("map/osaka/roads.shp")?;          // Option<Cow<[u8]>>: no copy from the mapping
 for e in fs.read_dir("map/osaka")? { println!("{}", e.name); }
 ```
+
+A private object on S3 (feature `s3`; Rust only, not in the command-line tool), without a presigned URL:
+
+```rust
+let fs = Archive::open_url("s3://bucket/path/dataset.corfs")?;
+```
+
+It needs the permission `s3:GetObject` only (with SSE-KMS, also those on the key), and finds the credentials by itself on AWS Lambda, ECS and EC2, and on a PC through the login of the AWS CLI; EKS is not supported.
+The order of the search, a warning about `trace` logs, and what was tried on AWS and what was not: [`docs/operations.md`](docs/operations.md#s3-の非公開オブジェクトrust-の-feature-s3) (in Japanese).
 
 Python (`pip install "git+https://github.com/jumboly/corfs#subdirectory=bindings/python"`):
 

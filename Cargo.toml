@@ -1,9 +1,10 @@
 [workspace]
 members = ["crates/*", "benchmarks", "bindings/c"]
-exclude = ["poc", "bindings/gdal", "apps/viewer/src-tauri", "benchmarks/compare"]
+exclude = ["poc", "bindings/gdal", "apps/pack-ntfs", "apps/viewer/src-tauri", "benchmarks/compare"]
 resolver = "3"
 
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/jumboly/corfs"
 rust-version = "1.85"

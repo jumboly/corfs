@@ -34,7 +34,7 @@
 
 ## すぐ試す
 
-`corfs` は [Releases](https://github.com/jumboly/corfs/releases) の配布物を使うか、このリポジトリを clone した場所で `cargo install --path crates/corfs-cli` でビルドします。
+`corfs` は [Releases](https://github.com/jumboly/corfs/releases) の配布物を使うか、`cargo install corfs-cli` でビルドします。
 すべてのコマンド: [`docs/cli.md`](docs/cli.md) と `corfs --help`。
 
 ```shell
@@ -78,7 +78,7 @@ PMTiles が優れている点が 2 つあります。索引が約 18 分の 1 �
 | 部品 | 内容 | 文書 |
 |---|---|---|
 | CLI（`corfs`） | 作成、一覧、読み出し、検証、展開、差分、結合、複数のアーカイブへの分割 | [`docs/cli.md`](docs/cli.md) |
-| Rust（`corfs` クレート） | 作成と読み出し: mmap、位置指定読み出し、HTTP（feature `http`） | `cargo doc -p corfs --open` |
+| Rust（`corfs` クレート） | 作成と読み出し: mmap、位置指定読み出し、HTTP（feature `http`）、S3 の非公開オブジェクト（feature `s3`） | [`crates/corfs`](crates/corfs/README.md)（英語）、`cargo doc -p corfs --all-features --open` |
 | C ABI | 共有ライブラリとヘッダー `corfs.h` | [`bindings/c`](bindings/c/README.md) |
 | C++ | ヘッダーのみの C++17 ラッパー | [`bindings/cpp`](bindings/cpp/README.md) |
 | .NET | `netstandard2.0`（.NET Framework 4.6.2 以降）と `net8.0` | [`bindings/dotnet`](bindings/dotnet/README.md) |
@@ -86,7 +86,8 @@ PMTiles が優れている点が 2 つあります。索引が約 18 分の 1 �
 | GDAL プラグイン | 仮想ファイルシステム `/vsicorfs/`（単一のアーカイブ） | [`bindings/gdal`](bindings/gdal/README.md) |
 | ビューアー | デスクトップアプリ（Tauri）: 閲覧、プレビュー、作成、検証、展開 | [`apps/viewer`](apps/viewer/README.md) |
 
-crates.io、PyPI、NuGet には公開していません。[Releases](https://github.com/jumboly/corfs/releases) の配布物（Linux x86_64、macOS universal、Windows x86_64）を使うか、このリポジトリからビルドします。
+Rust のクレートは 0.3.0 から crates.io にあります: `corfs`（ライブラリ）、`corfs-core`（I/O を持たないフォーマットの処理）、`corfs-cli`（コマンド）。0.x の間は API が変わることがあります。
+PyPI と NuGet には公開していません。ほかの部品は、[Releases](https://github.com/jumboly/corfs/releases) の配布物（Linux x86_64、macOS universal、Windows x86_64）を使うか、このリポジトリからビルドします。
 配布物は署名していません。macOS と Windows でビューアーを起動する手順は [`apps/viewer`](apps/viewer/README.md#unsigned-builds) にあります。
 
 Rust:
@@ -99,6 +100,15 @@ let fs = Archive::open_mapped("dataset.corfs".as_ref())?;
 let bytes = fs.get("map/osaka/roads.shp")?;          // Option<Cow<[u8]>>: no copy from the mapping
 for e in fs.read_dir("map/osaka")? { println!("{}", e.name); }
 ```
+
+S3 の非公開オブジェクトは、署名付き URL を使わずに読めます（feature `s3`。Rust のライブラリだけで、CLI には入っていません）。
+
+```rust
+let fs = Archive::open_url("s3://bucket/path/dataset.corfs")?;
+```
+
+必要な権限は `s3:GetObject` だけです（SSE-KMS で暗号化したオブジェクトでは、鍵の権限も）。認証情報は、AWS Lambda・ECS・EC2 と、AWS CLI でログインした PC では自動で見つけます。EKS には対応していません。
+探す順番、`trace` ログの注意、AWS で確かめたことと確かめていないことは [`docs/operations.md`](docs/operations.md#s3-の非公開オブジェクトrust-の-feature-s3) にあります。
 
 Python（`pip install "git+https://github.com/jumboly/corfs#subdirectory=bindings/python"`）:
 

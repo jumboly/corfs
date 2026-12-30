@@ -46,7 +46,7 @@ CPU キャッシュ、OS のページキャッシュと先読み、ストレー�
 
 ```text
 corfs-cli   (bin: corfs)     pack (--expand: ZIP・PMTiles・MBTiles の読み出しはここ) / merge / info / list / cat / extract / verify / diff
-corfs       (lib)            ArchiveWriter・pack_dir・pack_source・merge / Archive (mmap または Range。HttpSource は feature "http"、FileSource は常に) / extract
+corfs       (lib)            ArchiveWriter・pack_dir・pack_source・merge / Archive (mmap または Range。HttpSource は feature "http"、S3Source は "s3"、FileSource は常に) / extract
 corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / エントリーキー / PrefixScan / validate_path / crc32c
 ```
 
@@ -64,10 +64,12 @@ corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / エントリーキ�
 spec/                 フォーマット仕様            何にも依存しない
 crates/               基盤（core / corfs / cli）  仕様にのみ従う
 bindings/             他環境への橋渡し（GDAL VSI、C ABI、.NET など）   基盤に依存
-apps/                 アプリケーション（ビューアー、マウント）          基盤に依存
+apps/                 アプリケーション（ビューアー、マウント、pack-ntfs）基盤に依存
 ```
 
 - **基盤は `bindings/` と `apps/` を知らない。** これらのための機能・型・feature を基盤に入れない。必要なものは、基盤の汎用 API として成り立つ形でだけ追加する。
+- `apps/pack-ntfs` は、VHD・VHDX・生のイメージの中の NTFS を直接読んで pack する独立したツール（#20）。NTFS の読み出しに使う `ntfs-ng` が若く、Rust 1.99 を要るので、
+  CLI には入れず、独自のワークスペースと `Cargo.lock` を持たせ、配布物にも入れない。分割は `corfs-cli` の `split.rs` と同じ規則を小さく書き直したもので、一致はテストが比べる。
 - 重い依存を持つもの（Tauri、各 OS のドライバー開発キットなど）は workspace の `default-members` から外し、基盤のビルドとテストを重くしない。
 - フォーマット確定後、次のいずれかに当てはまるものは別リポジトリへ切り出す: 公開周期が基盤と大きく違う / ビルドの仕組みや配布先が別（npm、NuGet、PyPI）/
   Issue や貢献者の層が違う / ライセンス上、切り離した方が安全。候補の順はビューアー、マウント、言語ラッパー。
@@ -135,8 +137,18 @@ FST はキーが 10〜15 倍小さい。それでも採らなかった。
   HTTP の接続: プロセス内のすべての `HttpSource` が 1 つの接続プール（ureq のエージェント）を共有し、接続を使い回す（同じホストに 16 本、全体で 32 本まで待機させ、15 秒使わなければ閉じる）。
   ソースごとにプールを持つと、多数のアーカイブを開く利用側ではアーカイブごと（閉じて開き直すたびにも）接続と TLS の握手をやり直し、
   同時に待機本数を超える要求が続くと 1 要求ごとに接続を張り直して、閉じた接続がクライアント側のポートを数分ふさぐ（Windows の動的ポートは約 16,000 個）。
+- S3 の非公開オブジェクト（feature `s3`、#18）: `remote::S3Source` は、`HttpSource` と同じ要求に SigV4 の署名を足したもの。版の固定・再試行・接続プール・応答の検査は `HttpSource` と同じコードで、同期のまま。
+  AWS SDK は使わない（必要なのは範囲を指定した GET だけなのに、依存が増え、非同期の実行環境も要るため）。署名は、TLS で既に使っている `ring` で計算する。
+  対象は Rust のライブラリだけで、CLI・C ABI・.NET には入れない。Python と GDAL は fsspec と `/vsis3/` に任せる。
+  - `Archive::open_url` は `s3://`・`https://`・`http://` だけを受け付ける。ローカルのパスを断るのは、mmap と位置指定読み出しのどちらで開くかを推測しないため（下の項目）。
+  - 認証情報は、環境変数 → AWS CLI → ECS → EC2 の順に探す（使い方は `docs/operations.md`）。用意されている取得元が失敗したら、次へ進まずに止める。
+    進むと、ログイン切れが「EC2 の窓口が応答しない」という別のエラーに化けるか、意図しない権限で読んでしまう。EKS を断るのも同じ理由（Pod でなくノードの権限で読むおそれがある）。
+  - SSO・ロールの引き受け・`~/.aws` の解釈は AWS CLI に任せ、自前では持たない。それ以外の環境のために、認証情報を返す関数（`S3Options::credentials`）を受け取る。
+  - リダイレクトは追わない（トークンが別のホストへ渡るため）。秘密鍵・トークン・`Authorization` は、エラーと `Debug` に出さない。ureq の `trace` ログには出るが、こちらからは止めていないので、文書で注意する。
 - ネットワークファイルシステム（NFS・SMB・EFS など）上のアーカイブ: `remote::FileSource`（位置指定読み出しの `RangeSource`）を `open_remote` で使う。
   mmap は通信障害で SIGBUS / 構造化例外になりプロセスが落ちるが、位置指定読み出しはエラーを返す。読み出しの仕組み（キャッシュ・CRC・単一フライト）はリモートと共通で、新しい経路は作らない。
+  Windows は 1 つのファイル オブジェクトへの同期読み出しを 1 つずつ処理するので、読み出しが重なったときだけ同じパスを開き直し、最大 4 つのハンドルを使い分ける（#17）。
+  開き直したものは、ファイル ID（`FileIdInfo`）が最初のハンドルと同じときだけ使う（差し替えられた別のファイルを混ぜない）。ID が違う・取れないときは最初のハンドルだけで読む。
   どちらで開くかは利用側が明示的に選ぶ。割り当てドライブやマウントはパスから確実には見分けられず、誤判定すると落ちうる側に倒れるため、ライブラリは判定しない。
 - リモートの `get_many(paths)`: 各パスを `get` と同じ経路で引いた後、隙間が `merge_gap_bytes`（既定 64 KiB、時間では未検証の推測値）以下の本体を 1 リクエスト（最大 16 MiB）にまとめて取得し、ファイルごとに切り分けて CRC 照合する。
   同一の本体（重複排除）は 1 回だけ取得する。どれか 1 つでも失敗すれば全体がエラー。ローカルでは `get` の繰り返しになる（mmap の `get` はリクエストもコピーも無い）。
@@ -266,7 +278,8 @@ v0.1.1 で仕様と実装を持ったが、仕様・実装ともに削除した�
 
 状態は `git log` が正。今後の作業の順位と計画は `docs/roadmap.md` にまとめてある。ここには、そこに載らない未解決事項だけを置く。
 
-- [ ] 非同期リモート API、S3 署名付きアクセス（現状は同期 HTTP のみ。公開バケット・署名付き URL・CDN は HTTP で読める。GDAL 経由の利用では GDAL 側に任せられる）
+- [ ] 非同期リモート API（現状は同期のみ）
+- [ ] S3 の未確認の項目（`docs/operations.md` の「S3 の非公開オブジェクト」）
 - [ ] ファジングの継続実行（CI・長時間。現状は手動で各ターゲット数分。9 節）
 - [ ] Linux での実データの検証（合成データのテストは CI の Linux・macOS・Windows で通過）
 - [ ] 実際の GIS データでの時間の計測（実データ 2 組・計 35 本で済んだのは、索引とリクエスト数の計数と、Windows での `corfs verify` まで。`docs/benchmark.md` の C 節）

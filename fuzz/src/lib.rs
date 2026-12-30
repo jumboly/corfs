@@ -1,7 +1,7 @@
 //! Helpers shared by the fuzz targets. Kept deliberately small: each target is a
 //! few lines on top of these.
 
-use corfs::remote::RangeSource;
+use corfs::remote::{RangeSource, RemoteErrorKind};
 use corfs::{Archive, DirEntry, Kind, Stat};
 use corfs_core::{Extent, HEADER_LEN, MAX_BLOCK_LEN, Table, TableBuilder, crc32c};
 use std::ops::ControlFlow;
@@ -141,8 +141,11 @@ pub struct MemSource(pub Vec<u8>, pub u64);
 
 impl RangeSource for MemSource {
     fn read_range(&self, offset: u64, len: u64) -> corfs::Result<Vec<u8>> {
-        let r = byte_range(offset, len, self.0.len() as u64)
-            .ok_or_else(|| corfs::Error::Remote("range out of bounds".into()))?;
+        let r =
+            byte_range(offset, len, self.0.len() as u64).ok_or_else(|| corfs::Error::Remote {
+                kind: RemoteErrorKind::Other,
+                message: "range out of bounds".into(),
+            })?;
         Ok(self.0[r].to_vec())
     }
 

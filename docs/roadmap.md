@@ -27,6 +27,13 @@
   CI（`python.yml`）は Linux・macOS・Windows × Python 3.10・3.14 で、任意の依存なし／`fsspec`・`crc32c` ありの両方。詳細は 8 節。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
   テストの CI は無い（ローカルでのテストと実アプリの自己診断のみ。リリースのワークフローがビルドと `npm test`・`npm run check` を行う）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
+- リモートのエラーの種類（#22、2026-12-30）: `Error::Remote` に `RemoteErrorKind` を持たせた（Rust の API の非互換な変更。C ABI などは変えていない）。`dev` に実装済みで、0.3.0 で出す。
+- S3 の非公開オブジェクト（#18、2026-12-30）: feature `s3`（`Archive::open_url`、`remote::S3Source`）。`dev` に実装済みで、0.3.0 で出す。
+  Lambda・ECS Fargate・EC2 と、`aws login` でログインした Windows の PC から、実際の S3 で読めることを確かめた。確かめていない項目は `docs/operations.md` にある。
+- crates.io（2026-12-30）: `corfs-core`・`corfs`・`corfs-cli` を 0.3.0 から出す準備をした。まだ公開していない。手順は `docs/release.md`。
+- Windows の位置指定読み出し（#17、2026-12-30）: 並行する読み出しで最大 4 つのハンドルを使い分ける。完了（0.3.0 で出す）。
+- NTFS のイメージからの直接の pack（`apps/pack-ntfs/`、#20、2026-12-30）: VHD・VHDX をマウントせずに読む独立したツール。完了。配布物には入れない。
+  正常に取り外されていない NTFS はエラーにする。CI（`pack-ntfs.yml`）は Linux と Windows。実データの VHD・VHDX 各 1 つで、全 35 本が以前に作ったアーカイブとバイト単位で一致した。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
   （データセット A での SQLite・PMTiles・ZIP・通常ファイルとの比較: 容量、構築、オープン、読み出し、一覧、マルチスレッド）。
   Phase 2（大規模インデックス、キャッシュミス時の検索、部分読み出し、重複排除）と Phase 3（リモートの計数、地理的な局所性）は未着手。
@@ -42,8 +49,8 @@
   第 2 段階（PMTiles・MBTiles）も実装した（2026-12-13）。`--expand pmtiles,mbtiles`（`--tile-compression keep|decompress`）で
   `header.json`・`metadata.json`・`{z}/{x}/{y}.{拡張子}`（XYZ）に展開する。残りは tar（第 3 段階）。
 - リリースの仕組み（2026-12-14）: `.github/workflows/release.yml`。タグ `v<版>` 1 本で全部品の配布物（CLI、C / C++、GDAL プラグイン、.NET、Python、ビューアー）を作り、
-  下書きの GitHub Release に添付する。`dev` ではリリースの手前（配布物・`SHA256SUMS`・Release のコマンドの表示）まで動く。手順は `docs/release.md`。 `v0.1.0` と `v0.1.1` を 2026-12-15 に公開した
-  （どちらもタグから起動したワークフローで作った）。
+  下書きの GitHub Release に添付する。`dev` ではリリースの手前（配布物・`SHA256SUMS`・Release のコマンドの表示）まで動く。手順は `docs/release.md`。 `v0.1.0` と `v0.1.1` を 2026-12-15 に、`v0.2.0` を 2026-12-30 に公開した
+  （どれもタグから起動したワークフローで作った）。
   ビューアーの Windows 向けにポータブル版の zip（`corfs-viewer-<版>-windows-x86_64-portable.zip`）を足した（`v0.1.1` から。`v0.1.0` には含まれない）。
 - フォーマットのレビュー（issue #1）: 2〜9・11〜14 は `dev` で対応した（2026-12-14。仕様の文、Python の ETag 固定、CRC の検査の表、CLI の順序、マニフェストの基準と 200 応答、
   展開先の制限の文書、先読みの再利用、一覧の末尾、ルートテーブルの警告）。10 は制限として文書に書いただけ（NUL 区切りなどの出力は無い）。
@@ -54,14 +61,15 @@
 - 大文字・小文字を区別しないモード（issue #10、2026-12-16 決定）: 区別しないアーカイブはパスを小文字化して格納し、元の表記を保存しない形に改めた（C 案。`spec/format.md` 6.4・6.5）。
   仕様、Rust 側（`corfs-core`・`corfs`・CLI、ファジングの種）、Python、ビューアーを実装し、`dev` と `main` に反映した（PR #11、#14）。
   互換でない変更だが版番号は変えていない: 旧形式の区別しないアーカイブは作り直しが要る（新しいリーダーでは「見つからない」になり、`verify` は拒否する）。
-- リポジトリ: https://github.com/jumboly/corfs （公開）。作業ブランチは `dev`。`main` は PR #16（2026-12-21）までを反映済みで、
-  その後の `dev` の内容（実データの計数、テストベクタ、フォーマットの凍結）は未反映。
+- リポジトリ: https://github.com/jumboly/corfs （公開）。作業ブランチは `dev`。`main` は PR #23（2026-12-30、0.2.0）までを反映済みで、
+  その後の `dev` の内容（#17、#18、#20、#22、0.3.0 の準備）は未反映。
 
 **利用者の判断・作業を待っているもの**（こちらからは進めない）
 
 - QGIS でのプラグインの確認（利用者が後で試す。手順は `bindings/gdal/README.md`）。
 - Docker を起動しての Linux 検証（musl + mimalloc の計測を含む）— 保留。
-- 実際の S3 / Azure / GCS での検証 — 保留。
+- 0.3.0 のリリースと crates.io への公開（`docs/release.md`）。
+- 実際の Azure / GCS と、S3 の残りの項目（`docs/operations.md`）、GDAL・Python からの S3 での検証 — 保留。
 - 実際の GIS データでの検証 — Shapefile の 2 組（計約 2,530 万ファイル）で索引の大きさとリクエスト数を数えた（2026-12-30、`docs/benchmark.md` の C 節）。
   計数とは別に、全 35 本が Windows での全体検証（`corfs verify`）に合格した（2026-12-30）。
   残り: Linux での検証、時間の計測、画像タイル、日本語名・長いパス・空ファイルを含むデータ。
@@ -81,11 +89,10 @@
   複数のアーカイブでブロックキャッシュの予算を共有する口は無い（コレクションとともに削除した。多数のアーカイブを開くアプリや GDAL プラグインで要るなら足す）。
 - `corfs` のエラーで、シンボリックリンク・非 UTF-8 名・大文字小文字の衝突が同じ種類になっており、利用側が区別できない（ビューアーからの指摘）。
 - 取り出しでサブツリーの総ファイル数が分からない（進捗が不確定表示になる）。
-- `Error::Remote` が文字列だけで、404・Range 非対応・タイムアウト・接続不可を種類で区別できない（ビューアー段階 3a は文言で分類している）。
 - ネットワークファイルシステム（NFS・SMB 等）上のアーカイブ向けに、ファイルを位置指定で読む `RangeSource`（mmap と違い、通信障害がクラッシュでなくエラーになる）。**実装済み。**
   - 使い分け: ローカルディスクは mmap（`Archive::open_mapped`）、ネットワークファイルシステムは位置指定読み出し。
   - どちらで開くかは利用側が明示的に選ぶ。ライブラリは置き場所を自動判定しない（割り当てドライブやマウントはパスから確実に見分けられず、誤判定するとクラッシュしうる側に倒れるため）。
-  - 作ったもの: `corfs::remote::FileSource`（feature 不要。Unix は `read_exact_at`、Windows は `seek_read` の繰り返し）を `Archive::open_remote` で使う。
+  - 作ったもの: `corfs::remote::FileSource`（feature 不要。Unix は `read_exact_at`、Windows は `seek_read` の繰り返しで、最大 4 ハンドル）を `Archive::open_remote` で使う。
     当初は `Archive` に専用のコンストラクターを足さなかったが、開き方を名前で選ばせるため `Archive::open_unmapped` を足した（2026-12-13）。C ABI `corfs_archive_open_unmapped`、C++ `archive::open_unmapped`、.NET `CorfsArchive.OpenUnmapped`。
     読み出しの仕組み（ブロックキャッシュ・CRC・単一フライト）はリモートと共通。全走査（`entries`・`verify`・取り出し・差分）は `Unsupported` のまま。
   - テストはローカルディスク上のファイルでのみ（mmap と結果が一致すること、存在しない・切り詰めた・開いた後に壊した・切り詰めたファイル、複数スレッド、読み出し回数）。

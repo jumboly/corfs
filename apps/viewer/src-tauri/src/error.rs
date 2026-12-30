@@ -1,6 +1,7 @@
 //! Errors as the UI sees them: a stable `kind` it can map to its own (translatable)
 //! text, plus the technical detail. User-visible wording lives in the frontend only.
 
+use corfs::remote::RemoteErrorKind;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -27,7 +28,7 @@ pub enum ErrorKind {
     /// The operation reads the whole archive, which a remote archive cannot offer
     /// (verify, extract, search).
     NotForRemote,
-    // A remote request failed (`remote::classify`). An archive replaced on the server
+    // A remote request failed (`remote_kind`). An archive replaced on the server
     // is `Changed`.
     /// 404 / 410.
     HttpNotFound,
@@ -75,7 +76,7 @@ impl From<corfs::Error> for AppError {
         // I/O failure, instead of breaking the app.
         #[allow(unreachable_patterns)]
         let kind = match &e {
-            corfs::Error::Remote(m) => crate::remote::classify(m),
+            corfs::Error::Remote { kind, .. } => remote_kind(*kind),
             corfs::Error::Io(_) => ErrorKind::Io,
             corfs::Error::Format(F::InvalidPath(_)) | corfs::Error::InvalidInput(_) => {
                 ErrorKind::InvalidPath
@@ -85,6 +86,19 @@ impl From<corfs::Error> for AppError {
             _ => ErrorKind::Io,
         };
         AppError::new(kind, e.to_string())
+    }
+}
+
+fn remote_kind(kind: RemoteErrorKind) -> ErrorKind {
+    match kind {
+        RemoteErrorKind::NotFound => ErrorKind::HttpNotFound,
+        RemoteErrorKind::Denied => ErrorKind::HttpDenied,
+        RemoteErrorKind::NoRange => ErrorKind::HttpNoRange,
+        RemoteErrorKind::Changed => ErrorKind::Changed,
+        RemoteErrorKind::Timeout => ErrorKind::HttpTimeout,
+        RemoteErrorKind::Unreachable => ErrorKind::HttpUnreachable,
+        // `Other`, and kinds added to the library later.
+        _ => ErrorKind::Http,
     }
 }
 
@@ -127,10 +141,6 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::InvalidPath);
         let e: AppError = corfs::Error::InvalidInput("bad".into()).into();
         assert_eq!(e.kind, ErrorKind::InvalidPath);
-        let e: AppError = corfs::Error::Remote("bytes 0-9: HTTP 503".into()).into();
-        assert_eq!(e.kind, ErrorKind::Http);
-        let e: AppError = corfs::Error::Remote("bytes 0-9: HTTP 404".into()).into();
-        assert_eq!(e.kind, ErrorKind::HttpNotFound);
         let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
         let e: AppError = corfs::Error::Io(io).into();
         assert_eq!(e.kind, ErrorKind::Io);
@@ -140,6 +150,28 @@ mod tests {
         }
         .into();
         assert_eq!(e.kind, ErrorKind::Corrupt);
+    }
+
+    /// The message does not matter: here it always looks like a 404.
+    #[test]
+    fn remote_failures_map_by_kind() {
+        for (remote, kind) in [
+            (RemoteErrorKind::NotFound, ErrorKind::HttpNotFound),
+            (RemoteErrorKind::Denied, ErrorKind::HttpDenied),
+            (RemoteErrorKind::NoRange, ErrorKind::HttpNoRange),
+            (RemoteErrorKind::Changed, ErrorKind::Changed),
+            (RemoteErrorKind::Timeout, ErrorKind::HttpTimeout),
+            (RemoteErrorKind::Unreachable, ErrorKind::HttpUnreachable),
+            (RemoteErrorKind::Other, ErrorKind::Http),
+        ] {
+            let e: AppError = corfs::Error::Remote {
+                kind: remote,
+                message: "bytes 0-9: HTTP 404".into(),
+            }
+            .into();
+            assert_eq!(e.kind, kind, "{remote:?}");
+            assert_eq!(e.message, "remote read failed: bytes 0-9: HTTP 404");
+        }
     }
 
     /// A real cancellation from the library (a progress callback that stops at once),

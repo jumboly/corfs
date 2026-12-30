@@ -1,19 +1,25 @@
 [package]
 name = "corfs-cli"
-version = "0.2.0"
-description = "Command-line tool for CORFS archives"
+version = "0.3.0"
+description = "The `corfs` command: pack many small, unchanging files into one archive; list, read, verify and extract it"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["archive", "read-only", "pack", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+# Some tests read files outside the crate, so they cannot run from the package.
+exclude = ["/tests"]
 
 [[bin]]
 name = "corfs"
 path = "src/main.rs"
 
 [dependencies]
-corfs = { path = "../corfs", features = ["http"] }
+corfs = { path = "../corfs", version = "0.3.0", features = ["http"] }
 clap = { version = "4", features = ["derive"] }
-corfs-core = { path = "../corfs-core" }
+corfs-core = { path = "../corfs-core", version = "0.3.0" }
 # `--expand zip`: the inflater and the checksum of ZIP entries. The ZIP structure itself
 # is read by `src/zip.rs` (see there for why not the `zip` crate).
 flate2 = "1"

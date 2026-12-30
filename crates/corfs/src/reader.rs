@@ -100,6 +100,26 @@ impl Archive {
         })
     }
 
+    /// Opens the archive at `s3://bucket/key` (as [`S3Source`](crate::remote::S3Source)
+    /// with its defaults), `https://…` or `http://…` (as
+    /// [`HttpSource`](crate::remote::HttpSource)), with [`RemoteOptions::default`]. A local
+    /// path is refused: whether to map it or to read it with positioned reads is the
+    /// caller's choice (see [`open_unmapped`](Self::open_unmapped)).
+    #[cfg(feature = "s3")]
+    pub fn open_url(url: &str) -> Result<Archive> {
+        use crate::remote::{HttpSource, S3Options, S3Source};
+        let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
+        let opts = RemoteOptions::default();
+        match scheme.to_ascii_lowercase().as_str() {
+            "s3" => Self::open_remote(S3Source::new(url, S3Options::default())?, opts),
+            "https" | "http" => Self::open_remote(HttpSource::new(url)?, opts),
+            _ => Err(crate::Error::InvalidInput(format!(
+                "{url}: expected s3://, https:// or http:// (for a local file, choose \
+                 open_mapped or open_unmapped)"
+            ))),
+        }
+    }
+
     /// Whether the archive was opened by [`open_mapped`](Self::open_mapped): then the
     /// whole-archive operations are available ([`entries`](Self::entries),
     /// [`verify`](Self::verify), extraction, diff, merge), and [`get`](Self::get) and

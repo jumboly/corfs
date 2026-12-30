@@ -1,18 +1,30 @@
 [package]
 name = "corfs"
-version = "0.2.0"
-description = "Write, read (mmap) and extract CORFS archives"
+version = "0.3.0"
+description = "Pack many small, unchanging files into one archive, and read each by its path without extracting: memory-mapped, over HTTP or from S3"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["archive", "read-only", "mmap", "http-range", "s3"]
+categories = ["filesystem"]
+# Some tests read files outside the crate, so they cannot run from the package.
+exclude = ["/tests"]
+
+# `http` and `s3` are off by default; docs.rs should show their API too.
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
-corfs-core = { path = "../corfs-core" }
+corfs-core = { path = "../corfs-core", version = "0.3.0" }
 memmap2 = "0.9"
 blake3 = "1"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
 # Named only to pick the `ring` crypto provider: ureq's `rustls` feature pulls in aws-lc-rs (large C build, cmake).
 rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+# SHA-256 and HMAC for signing; already in the build as the TLS crypto provider above.
+ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -21,3 +33,5 @@ proptest = "1"
 [features]
 # HTTP Range driver (`remote::HttpSource`); off by default so local-only users get no TLS stack.
 http = ["dep:ureq", "dep:rustls"]
+# Signed requests to S3 (`remote::S3Source`).
+s3 = ["http", "dep:ring"]

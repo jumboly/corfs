@@ -7,16 +7,21 @@
 //! bytes cross a network and possibly caches, so corruption is more likely than on a
 //! local disk.
 //!
-//! Sources: `HttpSource` (feature `http`) for URLs, and [`FileSource`] for a file
+//! Sources: `HttpSource` (feature `http`) for URLs, `S3Source` (feature `s3`) for private
+//! objects on S3, and [`FileSource`] for a file
 //! read with positioned reads instead of a mapping (archives on network file systems).
 
 mod file;
 #[cfg(feature = "http")]
 mod http;
+#[cfg(feature = "s3")]
+mod s3;
 
 pub use file::FileSource;
 #[cfg(feature = "http")]
 pub use http::HttpSource;
+#[cfg(feature = "s3")]
+pub use s3::{S3Credentials, S3CredentialsFn, S3Options, S3Source};
 
 use crate::index::{self, Index};
 use crate::{Error, Result};
@@ -24,7 +29,37 @@ use corfs_core::{Extent, Header, MAX_BLOCK_LEN, Table, crc32c};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+/// Why a remote read failed: the `kind` of [`Error::Remote`]. The message is for people;
+/// a program that reacts to a failure should look at this.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteErrorKind {
+    /// The server says there is no such object (HTTP 404, 410).
+    NotFound,
+    /// Access was refused (HTTP 401, 403), or no credentials could be obtained. This does
+    /// not say that the object exists: S3 answers 403 for a missing key too, unless the
+    /// caller may list the bucket.
+    Denied,
+    /// The server ignored the range and answered with the whole object (HTTP 200).
+    NoRange,
+    /// The object was replaced since an earlier request (HTTP 412, or another `ETag` or
+    /// length).
+    Changed,
+    /// No complete answer in time, including the time to resolve the host and connect.
+    Timeout,
+    /// No connection: the host name does not resolve, the connection was refused, or there
+    /// is no route.
+    Unreachable,
+    /// Anything else: HTTP 429 and 5xx, a connection lost midway, a TLS failure, an
+    /// inconsistent response, a source that breaks the [`RangeSource`] contract. Also the
+    /// kind for a source that cannot tell.
+    Other,
+}
+
 /// The one abstraction: something that can return a byte range of an immutable object.
+///
+/// A failed request should be returned as [`Error::Remote`] with its kind, which reaches
+/// the caller of [`Archive`](crate::Archive) unchanged.
 pub trait RangeSource: Send + Sync {
     /// Must return exactly `len` bytes starting at `offset`, or an error. Must never return more or fewer.
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>>;
@@ -98,9 +133,12 @@ impl Remote {
         let prefix = source.read_prefix(OPEN_PREFIX)?;
         let got = prefix.len() as u64;
         if got > OPEN_PREFIX {
-            return Err(Error::Remote(format!(
-                "range source returned {got} bytes for a prefix of at most {OPEN_PREFIX}"
-            )));
+            return Err(Error::Remote {
+                kind: RemoteErrorKind::Other,
+                message: format!(
+                    "range source returned {got} bytes for a prefix of at most {OPEN_PREFIX}"
+                ),
+            });
         }
         let header = Header::parse(&prefix)?;
         // A short prefix is the whole object, which gives its length for free.
@@ -119,10 +157,13 @@ impl Remote {
         // Checked before fetching so that a corrupt or hostile header cannot make us
         // download and hold an arbitrarily large root.
         if header.root.length > opts.max_root_bytes {
-            return Err(Error::Remote(format!(
-                "root table is {} bytes, over the limit of {}",
-                header.root.length, opts.max_root_bytes
-            )));
+            return Err(Error::Remote {
+                kind: RemoteErrorKind::Other,
+                message: format!(
+                    "root table is {} bytes, over the limit of {}",
+                    header.root.length, opts.max_root_bytes
+                ),
+            });
         }
         let root = root_bytes(&*source, &prefix, &header)?;
         if crc32c(&root) != header.root.crc32c {
@@ -401,10 +442,13 @@ fn read_exact(source: &dyn RangeSource, offset: u64, len: u64) -> Result<Vec<u8>
     }
     let bytes = source.read_range(offset, len)?;
     if bytes.len() as u64 != len {
-        return Err(Error::Remote(format!(
-            "range source returned {} bytes for a {len}-byte request",
-            bytes.len()
-        )));
+        return Err(Error::Remote {
+            kind: RemoteErrorKind::Other,
+            message: format!(
+                "range source returned {} bytes for a {len}-byte request",
+                bytes.len()
+            ),
+        });
     }
     Ok(bytes)
 }
@@ -556,7 +600,12 @@ mod tests {
     #[test]
     fn failure_is_not_cached() {
         let c = BlockCache::new(100);
-        let err = c.get_or_load(1, || Err(Error::Remote("boom".into())));
+        let err = c.get_or_load(1, || {
+            Err(Error::Remote {
+                kind: RemoteErrorKind::Other,
+                message: "boom".into(),
+            })
+        });
         assert!(err.is_err());
         assert_eq!(cached(&c), (vec![], 0));
         assert_eq!(c.get_or_load(1, || block(3)).unwrap().len(), 3);

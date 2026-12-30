@@ -240,6 +240,13 @@ mod tests {
 
     // ---- Remote entries (the open function is supplied, so no GDAL is needed) ----
 
+    fn remote_err(message: &str) -> corfs::Error {
+        corfs::Error::Remote {
+            kind: corfs::remote::RemoteErrorKind::Other,
+            message: message.into(),
+        }
+    }
+
     /// An in-memory object as a range source.
     struct Mem(Vec<u8>);
 
@@ -249,7 +256,7 @@ mod tests {
             self.0
                 .get(r)
                 .map(<[u8]>::to_vec)
-                .ok_or_else(|| corfs::Error::Remote("out of range".into()))
+                .ok_or_else(|| remote_err("out of range"))
         }
         fn read_prefix(&self, max_len: u64) -> corfs::Result<Vec<u8>> {
             Ok(self.0[..self.0.len().min(max_len as usize)].to_vec())
@@ -342,7 +349,7 @@ mod tests {
         let r = Registry::new(4);
         let key = "/vsicurl/http://h/a.corfs";
         let open = |b: &Vec<u8>| Archive::open_remote(Mem(b.clone()), Default::default());
-        let err = r.get_remote(key, stamp(1), || Err(corfs::Error::Remote("404".into())));
+        let err = r.get_remote(key, stamp(1), || Err(remote_err("404")));
         assert!(err.is_err());
         let a = r.get_remote(key, stamp(1), || open(&one)).unwrap();
         // Same stamp: cached, the closure is not called.

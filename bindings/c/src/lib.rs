@@ -110,7 +110,9 @@ fn code_of(e: &corfs::Error) -> corfs_status {
         Error::Format(F::InvalidPath(_)) => CORFS_INVALID_ARGUMENT,
         Error::Format(_) | Error::Corrupt { .. } => CORFS_CORRUPT,
         Error::InvalidInput(_) => CORFS_INVALID_ARGUMENT,
-        Error::Remote(_) => CORFS_REMOTE_ERROR,
+        // Whatever its kind: `CORFS_NOT_FOUND` would tell the wrappers that a path is not
+        // in the archive, which is an answer, not a failure.
+        Error::Remote { .. } => CORFS_REMOTE_ERROR,
         Error::Unsupported(_) => CORFS_UNSUPPORTED,
     }
 }
