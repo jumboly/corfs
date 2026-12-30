@@ -20,7 +20,12 @@ Rust の 3 つのクレート（`corfs-core`、`corfs`、`corfs-cli`）は、0.3
    gh run list --workflow release.yml --branch dev --limit 3
    ```
 
-2. **`dev` を `main` に反映する。** PR #2（`dev` → `main`）をマージし、`main` の CI が通るのを待つ。
+2. **`dev` を `main` に反映する。** PR #2（`dev` → `main`）をマージする。マージの前に、`dev` の先端で全ワークフローが成功していることを見る。
+   テストは `dev` への push と PR だけで動き、`main` とタグでは動かない。そのため、`dev` と中身が同じこと（次のコマンドが何も出さない）を確かめてからタグを付ける。
+
+   ```shell
+   git fetch origin && git diff --stat origin/main origin/dev
+   ```
 
 3. **タグを push する。** `main` のマージ後のコミットに付ける。
 

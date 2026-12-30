@@ -12,6 +12,8 @@ name: GDAL plugin
 
 on:
   push:
+    # Only here: main and the tags get what was tested on dev.
+    branches: [dev]
     paths:
       - "bindings/gdal/**"
       - "crates/**"
