@@ -34,7 +34,7 @@ from ._errors import (
 )
 from ._source import FileSource, FsspecSource, HttpSource, RangeSource
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "CRC32C_IMPLEMENTATION",
