@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
-use ureq::http::Uri;
+use ureq::http::{Response, Uri};
 use ureq::tls::{TlsConfig, TlsProvider};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,7 +35,7 @@ pub struct HttpSource {
     url: Uri,
     connect: Duration,
     request: Duration,
-    seen: Mutex<Option<Version>>,
+    object: Object,
 }
 
 /// Idle connections kept per host and in all. A connection beyond these is closed after
@@ -129,28 +129,59 @@ impl HttpSource {
             url: uri,
             connect,
             request,
-            seen: Mutex::new(None),
+            object: Object::default(),
         })
     }
 
-    fn get(&self) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    fn send(&self, headers: Headers) -> Attempt<Response<ureq::Body>> {
         // The timeouts are this source's, set per request on the shared agent.
-        agent()
+        let mut req = agent()
             .get(self.url.clone())
             .config()
             .timeout_connect(Some(self.connect))
             .timeout_global(Some(self.request))
-            .build()
+            .build();
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        req.call()
+            .map_err(|e| Failure::Transient(transport_kind(&e), e.to_string()))
+    }
+}
+
+impl RangeSource for HttpSource {
+    /// Known after the first response (its `Content-Range` total).
+    fn total_len(&self) -> Option<u64> {
+        self.object.total_len()
     }
 
+    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.object.read_range(offset, len, &|h| self.send(h))
+    }
+
+    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
+        self.object.read_prefix(max_len, &|h| self.send(h))
+    }
+}
+
+/// The headers that a request must carry, as (name, value).
+type Headers<'a> = &'a [(&'static str, &'a str)];
+type Attempt<T> = std::result::Result<T, Failure>;
+/// Makes one GET with the given headers.
+type SendFn<'a> = &'a dyn Fn(Headers) -> Attempt<Response<ureq::Body>>;
+
+/// The object that a source reads: the checks that every response must pass, and the
+/// version they hold it to. How a request is made is the source's: `send` makes one GET
+/// with the given headers.
+#[derive(Default)]
+struct Object {
+    seen: Mutex<Option<Version>>,
+}
+
+impl Object {
     /// One request for `bytes=offset-last`. With `prefix` (only at offset 0) the server
     /// may answer a shorter range ending at the object's end, as RFC 9110 prescribes.
-    fn attempt(
-        &self,
-        offset: u64,
-        last: u64,
-        prefix: bool,
-    ) -> std::result::Result<Vec<u8>, Failure> {
+    fn attempt(&self, offset: u64, last: u64, prefix: bool, send: SendFn) -> Attempt<Vec<u8>> {
         use Failure::{Fatal, Transient};
         use RemoteErrorKind::{Changed, Denied, NoRange, NotFound, Other};
         let known = self
@@ -158,7 +189,8 @@ impl HttpSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let mut req = self.get().header("Range", format!("bytes={offset}-{last}"));
+        let range = format!("bytes={offset}-{last}");
+        let mut headers = vec![("range", range.as_str())];
         // If-Match uses strong comparison, so a weak tag would always fail with 412;
         // weak tags are still compared on the response below.
         if let Some(tag) = known
@@ -166,11 +198,9 @@ impl HttpSource {
             .and_then(|v| v.etag.as_deref())
             .filter(|t| !t.starts_with("W/"))
         {
-            req = req.header("If-Match", tag);
+            headers.push(("if-match", tag));
         }
-        let resp = req
-            .call()
-            .map_err(|e| Transient(transport_kind(&e), e.to_string()))?;
+        let resp = send(&headers)?;
         let status = resp.status().as_u16();
         let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
         match status {
@@ -259,10 +289,7 @@ impl HttpSource {
             Err(e) => Err(body_failure(e)),
         }
     }
-}
 
-impl RangeSource for HttpSource {
-    /// Known after the first response (its `Content-Range` total).
     fn total_len(&self) -> Option<u64> {
         self.seen
             .lock()
@@ -271,7 +298,7 @@ impl RangeSource for HttpSource {
             .map(|v| v.total)
     }
 
-    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+    fn read_range(&self, offset: u64, len: u64, send: SendFn) -> Result<Vec<u8>> {
         // `bytes=a-(a-1)` is not a valid range; nothing needs fetching anyway.
         if len == 0 {
             return Ok(Vec::new());
@@ -280,28 +307,23 @@ impl RangeSource for HttpSource {
             kind: RemoteErrorKind::Other,
             message: format!("range overflows: {offset}+{len}"),
         })?;
-        self.fetch(offset, last, false)
+        self.fetch(offset, last, false, send)
     }
 
-    fn read_prefix(&self, max_len: u64) -> Result<Vec<u8>> {
+    fn read_prefix(&self, max_len: u64, send: SendFn) -> Result<Vec<u8>> {
         if max_len == 0 {
             return Ok(Vec::new());
         }
-        self.fetch(0, max_len - 1, true)
+        self.fetch(0, max_len - 1, true, send)
     }
-}
 
-impl HttpSource {
-    fn fetch(&self, offset: u64, last: u64, prefix: bool) -> Result<Vec<u8>> {
+    fn fetch(&self, offset: u64, last: u64, prefix: bool, send: SendFn) -> Result<Vec<u8>> {
         Self::retrying(&format!("bytes {offset}-{last}"), || {
-            self.attempt(offset, last, prefix)
+            self.attempt(offset, last, prefix, send)
         })
     }
 
-    fn retrying(
-        what: &str,
-        attempt: impl Fn() -> std::result::Result<Vec<u8>, Failure>,
-    ) -> Result<Vec<u8>> {
+    fn retrying(what: &str, attempt: impl Fn() -> Attempt<Vec<u8>>) -> Result<Vec<u8>> {
         let mut retries = 0;
         loop {
             match attempt() {
