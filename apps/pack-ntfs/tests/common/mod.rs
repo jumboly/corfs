@@ -111,6 +111,29 @@ impl Volume {
         n as u64 | (get(&self.record(n).unwrap(), 0x10, 2) as u64) << 48
     }
 
+    /// Changes the name of `from` in directory `dir` to one as long, wherever the volume
+    /// has it (the index of `dir`, the file's own record).
+    pub fn rename(&mut self, dir: &str, from: &str, to: &str) {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let (from, to) = (utf16(from), utf16(to));
+        assert_eq!(from.len(), to.len());
+        let parent = self.reference(self.find(dir)).to_le_bytes();
+        let mut renamed = 0;
+        for key in (0..self.0.len() - 0x250).step_by(8) {
+            let name = key + 0x42..key + 0x42 + from.len();
+            if self.0[key..key + 8] == parent
+                && usize::from(self.0[key + 0x40]) * 2 == from.len()
+                && self.0[name.clone()] == from
+            {
+                // Not where the update sequence keeps its check value.
+                assert!(name.clone().all(|at| at % 512 < 510));
+                self.0[name].copy_from_slice(&to);
+                renamed += 1;
+            }
+        }
+        assert!(renamed > 0);
+    }
+
     /// The volume as an image file in `dir`.
     pub fn write(&self, dir: &Path) -> std::path::PathBuf {
         let path = dir.join("volume.img");

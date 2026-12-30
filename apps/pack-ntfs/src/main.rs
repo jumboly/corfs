@@ -11,11 +11,13 @@ mod clean;
 mod device;
 mod partition;
 mod source;
+mod split;
 mod vhd;
 mod vhdx;
 
 use clap::{Parser, ValueEnum};
-use corfs::{Dedup, Error, Progress, Result, WriteOptions};
+use corfs::remote::RemoteOptions;
+use corfs::{Dedup, Error, Progress, Result, Stats, WriteOptions};
 use device::{Device, ImageFile, Slice, open_image};
 use source::NtfsSource;
 use std::io::{self, Write};
@@ -25,7 +27,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 /// Pack a directory of the NTFS volume in a disk image without mounting it. Gives the same
-/// archive as `corfs pack` of that directory, or fails
+/// archives as `corfs pack` of that directory, or fails
 #[derive(Parser)]
 #[command(name = "corfs-pack-ntfs")]
 struct Cli {
@@ -33,8 +35,16 @@ struct Cli {
     image: PathBuf,
     /// The directory inside the volume ('/' between names; "" for the root)
     dir: String,
-    /// The archive to create
+    /// The archive to create, or with --split-depth the output directory (new or empty)
     out: PathBuf,
+    /// Pack every directory at this depth (1 or more) below DIR into its own archive, as
+    /// `corfs pack --split-depth` does
+    #[arg(long, value_name = "DEPTH")]
+    split_depth: Option<usize>,
+    /// With --split-depth, pack only this directory (repeatable): its path below DIR,
+    /// spelled as found there, with '/' between names
+    #[arg(long, value_name = "PATH", requires = "split_depth")]
+    only: Vec<String>,
     /// As for `corfs pack`
     #[arg(long, value_enum, default_value = "none")]
     dedup: DedupArg,
@@ -100,12 +110,53 @@ fn run(cli: Cli) -> Result<()> {
     let mut source = NtfsSource::new(open_volume(&cli.image)?, &cli.dir)?;
     let mut meter = Meter::new(cli.progress);
     let mut out = io::stdout().lock();
-    let s = corfs::pack_source(&mut source, &cli.out, opts, |p| meter.update(p))?;
-    writeln!(out, "archive bytes: {}", s.archive_bytes)?;
-    // What `robocopy /L` counts for the same directory, to compare.
-    writeln!(out, "files:         {}", s.files)?;
-    writeln!(out, "source bytes:  {}", s.data_bytes + s.deduped_bytes)?;
+    let done = match cli.split_depth {
+        None => {
+            let s = corfs::pack_source(&mut source, &cli.out, opts, |p| meter.update(None, p))?;
+            vec![(cli.out, s)]
+        }
+        Some(depth) => split::run(
+            &mut source,
+            &cli.out,
+            depth,
+            &cli.only,
+            opts,
+            &mut |i, p| meter.update(Some(i), p),
+        )?,
+    };
+    let (mut files, mut bytes) = (0, 0);
+    for (file, s) in &done {
+        writeln!(
+            out,
+            "archive: {}: {} files, {} bytes",
+            file.display(),
+            s.files,
+            s.archive_bytes
+        )?;
+        warn_root(file, s);
+        files += s.files;
+        bytes += s.data_bytes + s.deduped_bytes;
+    }
+    writeln!(out, "archives:      {}", done.len())?;
+    // Of the files packed, over all archives: what `robocopy /L` counts, to compare.
+    writeln!(out, "files:         {files}")?;
+    writeln!(out, "source bytes:  {bytes}")?;
     Ok(())
+}
+
+/// As `corfs pack` warns: the archive is valid, but whoever opens it over HTTP gets a
+/// refusal, long after the build, unless told now.
+fn warn_root(file: &Path, s: &Stats) {
+    let limit = RemoteOptions::default().max_root_bytes;
+    if s.root_bytes > limit {
+        eprintln!(
+            "corfs-pack-ntfs: warning: {}: the root table is {} bytes, over the {limit} \
+             bytes that readers accept by default over HTTP or with positioned reads: pack \
+             again with a larger --block-size or a deeper --split-depth",
+            file.display(),
+            s.root_bytes
+        );
+    }
 }
 
 /// The NTFS volume of `image`: a file holding a VHD or VHDX (fixed or dynamic) or a raw
@@ -129,7 +180,7 @@ fn open_volume(image: &Path) -> Result<Box<dyn Device>> {
     Ok(Box::new(Slice::new(disk, start, len).map_err(at)?))
 }
 
-/// `--progress`: the counts so far, a line every few seconds.
+/// `--progress`: which archive of how many, and its counts so far, a line every few seconds.
 struct Meter {
     on: bool,
     last: Option<Instant>,
@@ -142,10 +193,11 @@ impl Meter {
         Meter { on, last: None }
     }
 
-    fn update(&mut self, p: &Progress<'_>) -> ControlFlow<()> {
+    fn update(&mut self, part: Option<(usize, usize)>, p: &Progress<'_>) -> ControlFlow<()> {
         if self.on && self.last.is_none_or(|t| t.elapsed() >= Self::EVERY) {
             self.last = Some(Instant::now());
-            eprintln!("{} files, {} bytes  {}", p.files, p.bytes, p.path);
+            let part = part.map(|(i, n)| format!("[{i}/{n}] ")).unwrap_or_default();
+            eprintln!("{part}{} files, {} bytes  {}", p.files, p.bytes, p.path);
         }
         ControlFlow::Continue(())
     }

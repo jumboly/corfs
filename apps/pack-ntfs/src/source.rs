@@ -59,10 +59,13 @@ pub struct Node {
     path: String,
 }
 
-/// The tree below one directory of an NTFS volume.
+/// The tree below one directory of an NTFS volume, optionally pruned to one subtree (see
+/// [`NtfsSource::select`]).
 pub struct NtfsSource {
     vol: Volume<Shared>,
     root: FileReference,
+    /// The subtree to walk, by components; empty for everything.
+    target: Vec<String>,
     /// The directories listed so far (their record numbers). NTFS has one name for each,
     /// so that a second listing means a malformed volume, whose tree could be endless.
     listed: HashSet<u64>,
@@ -119,6 +122,7 @@ impl NtfsSource {
         let mut source = NtfsSource {
             vol,
             root,
+            target: Vec::new(),
             listed: HashSet::new(),
             i30: "$I30".encode_utf16().collect(),
         };
@@ -148,6 +152,39 @@ impl NtfsSource {
         source.root = reference;
         source.listed.clear();
         Ok(source)
+    }
+
+    /// Makes the next walk keep just the path down to the subtree `target` (components
+    /// below the packed directory) and everything under it, as `corfs pack --split-depth`
+    /// packs one split directory. The volume stays open, so that many can be packed.
+    pub fn select(&mut self, target: Vec<String>) {
+        self.target = target;
+        self.listed.clear();
+    }
+
+    /// The directories at exactly `depth` below the packed one (their paths, sorted) and
+    /// how many files lie above that depth. Only directories above it are read.
+    pub fn split(&mut self, depth: usize) -> Result<(Vec<String>, u64)> {
+        self.listed.clear();
+        let (mut found, mut files) = (Vec::new(), 0);
+        let mut pending = vec![(self.root(), 0)];
+        while let Some((dir, d)) = pending.pop() {
+            if d == depth {
+                found.push(dir.path);
+                continue;
+            }
+            let mut children = Vec::new();
+            self.children(&dir, &mut children)?;
+            for c in children {
+                if c.is_dir {
+                    pending.push((c.node, d + 1));
+                } else {
+                    files += 1;
+                }
+            }
+        }
+        found.sort();
+        Ok((found, files))
     }
 
     /// Reads the base record `node` refers to into `buf`, checking that it is still the
@@ -461,7 +498,17 @@ impl PackSource for NtfsSource {
     }
 
     fn list(&mut self, dir: &Node, out: &mut Vec<PackEntry<Node>>) -> Result<()> {
-        self.children(dir, out)
+        let depth = match dir.path.as_str() {
+            "" => 0,
+            path => path.split('/').count(),
+        };
+        let mut children = Vec::new();
+        self.children(dir, &mut children)?;
+        if let Some(next) = self.target.get(depth) {
+            children.retain(|c| c.is_dir && &c.name == next);
+        }
+        out.append(&mut children);
+        Ok(())
     }
 
     fn read(&mut self, file: &Node, f: &mut dyn FnMut(&mut dyn Read) -> Result<()>) -> Result<()> {
