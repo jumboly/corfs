@@ -21,6 +21,12 @@ list=$(
         bindings/c/Cargo.toml bindings/gdal/Cargo.toml apps/viewer/src-tauri/Cargo.toml; do
         echo "$f $(cargo_version "$f")"
     done
+    # The versions on the path dependencies: crates.io ignores the path.
+    for f in crates/corfs/Cargo.toml crates/corfs-cli/Cargo.toml; do
+        grep '^corfs.* path *= ' "$f" | while read -r name rest; do
+            echo "$f:$name $(echo "$rest" | sed -n 's/.*version *= *"\([^"]*\)".*/\1/p')"
+        done
+    done
     echo "bindings/python/pyproject.toml $(sed -n 's/^version *= *"\(.*\)"/\1/p' bindings/python/pyproject.toml | head -n 1)"
     echo "bindings/python/src/corfs/__init__.py $(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' bindings/python/src/corfs/__init__.py)"
     echo "bindings/dotnet/src/Corfs/Corfs.csproj $(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p' bindings/dotnet/src/Corfs/Corfs.csproj)"

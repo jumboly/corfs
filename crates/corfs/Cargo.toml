@@ -1,6 +1,6 @@
 [package]
 name = "corfs"
-version = "0.2.0"
+version = "0.3.0"
 description = "Pack many small, unchanging files into one archive, and read each by its path without extracting: memory-mapped, over HTTP or from S3"
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ exclude = ["/tests"]
 all-features = true
 
 [dependencies]
-corfs-core = { path = "../corfs-core", version = "0.2.0" }
+corfs-core = { path = "../corfs-core", version = "0.3.0" }
 memmap2 = "0.9"
 blake3 = "1"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
