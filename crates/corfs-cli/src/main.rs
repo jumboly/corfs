@@ -68,6 +68,12 @@ enum Cmd {
         /// left out, with their count on stderr
         #[arg(long, value_name = "DEPTH")]
         split_depth: Option<usize>,
+        /// With --split-depth, pack only this directory (repeatable): its path below
+        /// SRC_DIR, spelled as found there, with '/' between names. The archive is the
+        /// same as from the whole split, so a split that was stopped can be finished
+        /// into another directory, or one archive made again
+        #[arg(long, value_name = "DIR", requires = "split_depth")]
+        only: Vec<String>,
     },
     /// Join archives into a new one with every path kept as it is (their union)
     ///
@@ -183,6 +189,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             zip_encoding,
             tile_compression,
             split_depth,
+            only,
         } => {
             let opts = WriteOptions {
                 dedup: dedup.into(),
@@ -220,8 +227,20 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                         "--split-depth cannot be combined with --expand".into(),
                     ));
                 }
-                let done =
-                    with_progress(progress, |p| split::run(&src_dir, &archive, depth, opts, p))?;
+                let mut meter = progress.then(Meter::new);
+                let done = split::run(&src_dir, &archive, depth, &only, opts, &mut |part, p| {
+                    match &mut meter {
+                        Some(m) => {
+                            m.part = Some(part);
+                            m.update(p)
+                        }
+                        None => ControlFlow::Continue(()),
+                    }
+                });
+                if let Some(m) = meter {
+                    m.finish();
+                }
+                let done = done?;
                 for (file, s) in &done {
                     writeln!(
                         out,
@@ -487,6 +506,8 @@ struct Meter {
     files: u64,
     bytes: u64,
     total: Option<u64>,
+    /// Which archive of how many is being written, for a split.
+    part: Option<(usize, usize)>,
 }
 
 impl Meter {
@@ -506,6 +527,7 @@ impl Meter {
             files: 0,
             bytes: 0,
             total: None,
+            part: None,
         }
     }
 
@@ -543,7 +565,9 @@ impl Meter {
 
     fn counts(&self) -> String {
         let total = self.total.map(|t| format!("/{t}")).unwrap_or_default();
-        format!("{}{total} files, {} bytes", self.files, self.bytes)
+        let part = self.part.map(|(i, n)| format!("[{i}/{n}] "));
+        let part = part.unwrap_or_default();
+        format!("{part}{}{total} files, {} bytes", self.files, self.bytes)
     }
 
     fn show(&mut self, line: &str) {

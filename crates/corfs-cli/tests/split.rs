@@ -209,6 +209,7 @@ fn refusals_write_nothing() {
     fs::write(out.join("keep.txt"), "keep").unwrap();
     let e = fail(split(&src, &out, "2", &[]));
     assert!(e.contains("not empty"), "{e}");
+    assert!(!e.contains("corfs-tmp"), "{e}");
     assert_eq!(archives(&out), ["keep.txt"]);
 
     // The output directory inside the source.
@@ -244,6 +245,20 @@ fn refusals_write_nothing() {
         let e = fail(split(&src_ci, &out_ci, "2", &["--ignore-case"]));
         assert!(e.contains("are the same path ignoring case"), "{e}");
         assert!(!out_ci.exists());
+        // Nor with --only, which would let two runs make the two archives.
+        for only in ["Tiles/a", "tiles/a"] {
+            let e = fail(split(
+                &src_ci,
+                &out_ci,
+                "2",
+                &["--ignore-case", "--only", only],
+            ));
+            assert!(e.contains("are the same path ignoring case"), "{e}");
+            assert!(!out_ci.exists());
+        }
+        // Without --ignore-case they are two directories like any others.
+        ok(split(&src_ci, &out_ci, "2", &["--only", "tiles/a"]));
+        assert_eq!(archives(&out_ci), ["tiles/a.corfs"]);
     }
 
     // --expand changes the tree's shape; the split does not take it.
@@ -254,6 +269,113 @@ fn refusals_write_nothing() {
         &["--expand", "zip"],
     ));
     assert!(e.contains("cannot be combined with --expand"), "{e}");
+}
+
+#[test]
+fn only_writes_what_the_whole_split_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    write(&src, "Maps/A/X.txt", "x");
+    for (name, extra) in [("cs", &[][..]), ("ci", &["--ignore-case"][..])] {
+        let whole = tmp.path().join(format!("{name}-whole"));
+        ok(split(&src, &whole, "2", extra));
+        assert_eq!(
+            archives(&whole),
+            ["Maps/A.corfs", "tiles/14.corfs", "tiles/15.corfs"]
+        );
+        // Given out of order and one of them twice: each is made once.
+        let part = tmp.path().join(format!("{name}-part"));
+        let mut args = vec!["--only", "tiles/15", "--only", "Maps/A"];
+        args.extend(["--only", "tiles/15"]);
+        args.extend(extra);
+        let s = ok(split(&src, &part, "2", &args));
+        assert!(s.contains("archives:      2"), "{s}");
+        assert_eq!(archives(&part), ["Maps/A.corfs", "tiles/15.corfs"]);
+        for a in archives(&part) {
+            let (got, want) = (fs::read(part.join(&a)), fs::read(whole.join(&a)));
+            assert!(got.unwrap() == want.unwrap(), "{name}: {a} differs");
+        }
+        let a = corfs::Archive::open_mapped(&part.join("tiles/15.corfs")).unwrap();
+        assert_eq!(
+            a.get("tiles/15/1/c.png").unwrap().as_deref(),
+            Some(&b"c"[..])
+        );
+    }
+}
+
+#[test]
+fn only_refuses_what_is_not_a_directory_at_the_depth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    let out = tmp.path().join("out");
+    for bad in [
+        "tiles/16",
+        "Tiles/14",
+        "tiles",
+        "tiles/14/56",
+        "tiles\\14",
+        "tiles/14/",
+        "tiles/top.txt",
+        "",
+    ] {
+        // A good name beside it does not get its archive written either.
+        let e = fail(split(
+            &src,
+            &out,
+            "2",
+            &["--only", "tiles/15", "--only", bad],
+        ));
+        assert!(e.contains(&format!("--only {bad}: ")), "{e}");
+        assert!(e.contains("no directory at depth 2"), "{e}");
+        assert!(!out.exists(), "{bad}");
+    }
+    let e = fail(corfs(&[&"pack", &src, &out, &"--only", &"tiles"]));
+    assert!(e.contains("--split-depth"), "{e}");
+    assert!(!out.exists());
+}
+
+/// Temporary files are left by a crash, which runs no cleanup. They lie beside the
+/// archives, so below the output directory when the depth is over 1.
+#[test]
+fn leftover_temporary_files_are_pointed_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    tree(&src);
+    let out = tmp.path().join("out");
+    write(&out, "tiles/14.corfs", "");
+    write(&out, "tiles/.15.corfs.123.0.corfs-tmp", "");
+    write(&out, "tiles/.15.corfs.123.1.corfs-tmp", "");
+    let before = archives(&out);
+    let e = fail(split(&src, &out, "2", &[]));
+    assert!(e.contains("not empty"), "{e}");
+    assert!(e.contains("2 temporary file(s) (*.corfs-tmp)"), "{e}");
+    assert!(e.contains(".15.corfs.123.0.corfs-tmp"), "{e}");
+    assert_eq!(archives(&out), before, "nothing removed or added");
+}
+
+#[test]
+fn progress_says_which_archive_of_how_many() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    write(&src, "a/x.txt", "xx");
+    write(&src, "b/y.txt", "yyy");
+    write(&src, "c/z.txt", "z");
+    let progress = |out: &str, extra: &[&str]| {
+        let run = split(&src, &tmp.path().join(out), "1", extra);
+        let err = String::from_utf8_lossy(&run.stderr).into_owned();
+        ok(run);
+        err
+    };
+    // The first line comes with the first entry; the counts run on over the archives.
+    let err = progress("all", &["--progress"]);
+    assert!(err.starts_with("[1/3] "), "{err}");
+    assert_eq!(err.lines().last(), Some("[3/3] 3 files, 6 bytes"));
+    // Of the archives this run makes.
+    let err = progress("two", &["--progress", "--only", "b", "--only", "c"]);
+    assert!(err.starts_with("[1/2] "), "{err}");
+    assert_eq!(err.lines().last(), Some("[2/2] 2 files, 4 bytes"));
 }
 
 /// Any name the filesystem holds names an archive: the names are only file names.
