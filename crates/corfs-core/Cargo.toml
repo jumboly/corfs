@@ -1,10 +1,16 @@
 [package]
 name = "corfs-core"
 version = "0.2.0"
-description = "Sans-I/O format primitives for CORFS archives"
+description = "The format of CORFS archives (many small files in one, each readable by its path), without I/O"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["archive", "format", "sans-io", "read-only"]
+categories = ["encoding", "filesystem"]
+# Some tests read files outside the crate, so they cannot run from the package.
+exclude = ["/tests"]
 
 [dependencies]
 crc32c = "0.6"

@@ -1,13 +1,23 @@
 [package]
 name = "corfs"
 version = "0.2.0"
-description = "Write, read (mmap) and extract CORFS archives"
+description = "Pack many small, unchanging files into one archive, and read each by its path without extracting: memory-mapped, over HTTP or from S3"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["archive", "read-only", "mmap", "http-range", "s3"]
+categories = ["filesystem"]
+# Some tests read files outside the crate, so they cannot run from the package.
+exclude = ["/tests"]
+
+# `http` and `s3` are off by default; docs.rs should show their API too.
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
-corfs-core = { path = "../corfs-core" }
+corfs-core = { path = "../corfs-core", version = "0.2.0" }
 memmap2 = "0.9"
 blake3 = "1"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
