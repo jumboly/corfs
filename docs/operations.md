@@ -16,6 +16,28 @@ CORFS のアーカイブを作り、置き、読むときに守ること・知�
   HTTP と位置指定読み出しでは、後でファイルが置き換えられても、開いた時点の内容を返し続けます。
 - `corfs pack` と `corfs merge` は、作ったアーカイブのルートテーブルが、HTTP と位置指定読み出しの読み出し側が既定で受け付ける大きさ（256 MiB）を超えると警告します。アーカイブ自体は正しく、mmap では問題なく読めます。
 
+## S3 の非公開オブジェクト（Rust の feature `s3`）
+
+`Archive::open_url("s3://bucket/path/dataset.corfs")` で読みます。`s3://bucket/` の後ろは、AWS CLI と同じく、キーをエンコードせずそのまま書きます。
+
+- 必要な権限は `s3:GetObject` だけです。一覧の権限（`s3:ListBucket`）が無いと、S3 は存在しないキーにも 403 を返すので、
+  エラーの種類は `Denied`、文面は「no permission, or no such object」になります。
+- 認証情報は次の順に探し、最初に見つかったものを使います。用意されていない取得元は飛ばしますが、**用意されているのに失敗したら、次へ進まずエラーで止まります**（別の権限で読んでしまわないため）。
+  1. 環境変数（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`）: AWS Lambda はこれです。
+  2. AWS CLI（`aws configure export-credentials` を実行します）: `AWS_PROFILE` か `~/.aws/config` があるときだけ調べます。手元の PC では、先に `aws login` か `aws sso login` でログインしておきます。
+     `aws` が無いか古いときは、`AWS_PROFILE` があればエラーにし、無ければ次へ進みます。
+  3. ECS のタスクのロール
+  4. EC2 のインスタンスのロール（IMDSv2 だけ）
+- 2〜4 の認証情報は、期限の 5 分前から自動で取り直します。
+- **EKS の Pod のロールは自動では使えません。** `S3Options::credentials` に認証情報を返す関数を渡し、`S3Source` を `Archive::open_remote` で開きます。
+- リージョンは `AWS_REGION`・`AWS_DEFAULT_REGION`、EC2 のインスタンスのリージョン、S3 への問い合わせの順に決めます。中国と GovCloud では問い合わせでは決まらないので、指定してください。
+- **`log` クレートのターゲット `ureq_proto` を `trace` で記録しないでください。** HTTP クライアント（ureq）が要求と応答をそのまま書くので、セッショントークンと、ロールの秘密鍵がログに残ります。
+
+実際の AWS で確かめたのは、東京リージョンで、`s3://` の URL だけを渡して非公開のオブジェクト 2 つを読めることです（2026-12-30）。
+場所は Lambda（環境変数）、ECS Fargate（`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`）、EC2（IMDSv2。リージョンの環境変数なし）、`aws login` でログインした Windows の PC です。上の 403 も実際の S3 で確かめました。
+
+実際の AWS で**確かめていない**こと: `aws sso login`、長時間動かしたときの認証情報の取り直し、中国と GovCloud、S3 互換サービス（`S3Options::endpoint`）、Lambda SnapStart。
+
 ## 検査
 
 - CRC-32C が検出するのは偶発的な破損です。意図的な改変は防げず、中身の違う 2 つのアーカイブでルートの CRC が一致することもあります。

@@ -78,7 +78,7 @@ PMTiles が優れている点が 2 つあります。索引が約 18 分の 1 �
 | 部品 | 内容 | 文書 |
 |---|---|---|
 | CLI（`corfs`） | 作成、一覧、読み出し、検証、展開、差分、結合、複数のアーカイブへの分割 | [`docs/cli.md`](docs/cli.md) |
-| Rust（`corfs` クレート） | 作成と読み出し: mmap、位置指定読み出し、HTTP（feature `http`） | `cargo doc -p corfs --open` |
+| Rust（`corfs` クレート） | 作成と読み出し: mmap、位置指定読み出し、HTTP（feature `http`）、S3 の非公開オブジェクト（feature `s3`） | [`crates/corfs`](crates/corfs/README.md)（英語）、`cargo doc -p corfs --all-features --open` |
 | C ABI | 共有ライブラリとヘッダー `corfs.h` | [`bindings/c`](bindings/c/README.md) |
 | C++ | ヘッダーのみの C++17 ラッパー | [`bindings/cpp`](bindings/cpp/README.md) |
 | .NET | `netstandard2.0`（.NET Framework 4.6.2 以降）と `net8.0` | [`bindings/dotnet`](bindings/dotnet/README.md) |
@@ -99,6 +99,15 @@ let fs = Archive::open_mapped("dataset.corfs".as_ref())?;
 let bytes = fs.get("map/osaka/roads.shp")?;          // Option<Cow<[u8]>>: no copy from the mapping
 for e in fs.read_dir("map/osaka")? { println!("{}", e.name); }
 ```
+
+S3 の非公開オブジェクトは、署名付き URL を使わずに読めます（feature `s3`。Rust のライブラリだけで、CLI には入っていません）。
+
+```rust
+let fs = Archive::open_url("s3://bucket/path/dataset.corfs")?;
+```
+
+必要な権限は `s3:GetObject` だけです。認証情報は、AWS Lambda・ECS・EC2 と、AWS CLI でログインした PC では自動で見つけます。EKS には対応していません。
+探す順番、`trace` ログの注意、AWS で確かめたことと確かめていないことは [`docs/operations.md`](docs/operations.md#s3-の非公開オブジェクトrust-の-feature-s3) にあります。
 
 Python（`pip install "git+https://github.com/jumboly/corfs#subdirectory=bindings/python"`）:
 
