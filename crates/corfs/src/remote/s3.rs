@@ -4,15 +4,17 @@ use super::http::{
 };
 use super::{RangeSource, RemoteErrorKind};
 use crate::{Error, Result};
+use credentials::{Finder, Obtained};
 use std::fmt;
 use std::io::Read;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use ureq::RequestBuilder;
 use ureq::config::AutoHeaderValue;
 use ureq::http::{HeaderValue, Response, Uri};
 use ureq::typestate::WithoutBody;
 
+mod credentials;
 mod sign;
 #[cfg(test)]
 mod tests;
@@ -48,15 +50,22 @@ pub type S3CredentialsFn = dyn Fn() -> std::result::Result<S3Credentials, Box<dy
 /// For [`S3Source::new`].
 #[derive(Default)]
 pub struct S3Options {
-    /// The region of the bucket. By default `AWS_REGION` or `AWS_DEFAULT_REGION`, and if
-    /// neither is set, S3 is asked with one more request, which finds no bucket in China or
-    /// GovCloud. A wrong region is corrected in the same way, once.
+    /// The region of the bucket. By default `AWS_REGION` or `AWS_DEFAULT_REGION`, else that
+    /// of the EC2 instance that gave the credentials. With none of them, S3 is asked with
+    /// one more request, which finds no bucket in China or GovCloud. A wrong region is corrected in the same way, once.
     pub region: Option<String>,
     /// `https://host` or `http://host:port` of an S3-compatible service, to use instead of
     /// AWS. The bucket then goes into the path, not into the host name.
     pub endpoint: Option<String>,
-    /// By default the environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
-    /// and `AWS_SESSION_TOKEN`.
+    /// By default the first of these that is set up, whose failure is an error:
+    ///
+    /// 1. the environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+    ///    `AWS_SESSION_TOKEN` (AWS Lambda);
+    /// 2. the role of the ECS task;
+    /// 3. the role of the EC2 instance (IMDSv2).
+    ///
+    /// Those of a role are shared by all sources of the process and renewed from five
+    /// minutes before they expire. The role of an EKS pod is not supported; give a function.
     pub credentials: Option<Box<S3CredentialsFn>>,
 }
 
@@ -73,8 +82,13 @@ pub struct S3Source {
     /// `scheme://host[:port]`
     endpoint: Option<String>,
     region: Mutex<Region>,
-    credentials: Box<S3CredentialsFn>,
+    credentials: Credentials,
     object: Object,
+}
+
+enum Credentials {
+    Given(Box<S3CredentialsFn>),
+    Found(Arc<Finder>),
 }
 
 struct Region {
@@ -96,17 +110,10 @@ impl S3Source {
     /// key as it is: `%`, `+` and spaces are characters of the key, not an encoding, and
     /// `//` or `..` have no meaning. Makes no request.
     pub fn new(url: &str, options: S3Options) -> Result<S3Source> {
-        Self::with_env(url, options, |name| std::env::var(name).ok())
+        Self::with_finder(url, options, credentials::shared())
     }
 
-    /// `var` reads an environment variable, so that tests need not change the real ones.
-    fn with_env(
-        url: &str,
-        options: S3Options,
-        var: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
-    ) -> Result<S3Source> {
-        // Empty means unset, as for the AWS CLI.
-        let var = move |name: &str| var(name).filter(|v| !v.is_empty());
+    fn with_finder(url: &str, options: S3Options, finder: Arc<Finder>) -> Result<S3Source> {
         let bad = |why: &str| Error::InvalidInput(format!("{url}: {why}"));
         let (bucket, key) = url
             .split_once("://")
@@ -125,14 +132,14 @@ impl S3Source {
         let endpoint = options.endpoint.as_deref().map(origin).transpose()?;
         let region = options
             .region
-            .or_else(|| var("AWS_REGION"))
-            .or_else(|| var("AWS_DEFAULT_REGION"));
+            .or_else(|| finder.var("AWS_REGION"))
+            .or_else(|| finder.var("AWS_DEFAULT_REGION"));
         if let Some(name) = region.as_deref().filter(|r| !is_region(r)) {
             return Err(Error::InvalidInput(format!("{name:?}: not a region name")));
         }
         let credentials = options
             .credentials
-            .unwrap_or_else(|| Box::new(move || env_credentials(&var).map_err(Into::into)));
+            .map_or(Credentials::Found(finder), Credentials::Given);
         Ok(S3Source {
             bucket: bucket.to_owned(),
             key_path: format!("/{}", sign::encode_key(key)),
@@ -176,11 +183,28 @@ impl S3Source {
         }
     }
 
+    fn credentials(&self) -> Attempt<Obtained> {
+        let obtained = match &self.credentials {
+            Credentials::Given(f) => f().map(Obtained::lasting).map_err(|e| e.to_string()),
+            Credentials::Found(finder) => finder.get(),
+        };
+        obtained.map_err(|e| {
+            Failure::Fatal(
+                RemoteErrorKind::Denied,
+                format!("cannot get AWS credentials: {e}"),
+            )
+        })
+    }
+
     /// The region to sign for. Finds it out if there is none yet, or if `refused` is the
-    /// one that S3 just refused; `None` if there is nothing better than that.
-    fn region(&self, refused: Option<&str>) -> Attempt<Option<String>> {
+    /// one that S3 just refused; `None` if there is nothing better than that. `hint` is
+    /// tried before asking S3.
+    fn region(&self, refused: Option<&str>, hint: Option<String>) -> Attempt<Option<String>> {
         // Held while asking, so that concurrent reads wait for the one answer.
         let mut region = self.region.lock().unwrap_or_else(PoisonError::into_inner);
+        if region.name.is_none() {
+            region.name = hint;
+        }
         if region.name.as_deref() == refused {
             if region.from_s3 {
                 return Ok(None);
@@ -224,13 +248,13 @@ impl S3Source {
         let mut refused: Option<(String, Failure)> = None;
         loop {
             // First, since without them there is no use in asking for the region.
-            let credentials = (self.credentials)().map_err(|e| {
-                Failure::Fatal(
-                    RemoteErrorKind::Denied,
-                    format!("cannot get AWS credentials: {e}"),
-                )
-            })?;
-            let Some(region) = self.region(refused.as_ref().map(|(r, _)| r.as_str()))? else {
+            let Obtained {
+                credentials,
+                region: hint,
+                ..
+            } = self.credentials()?;
+            let last = refused.as_ref().map(|(r, _)| r.as_str());
+            let Some(region) = self.region(last, hint)? else {
                 return Err(refused.map_or_else(no_region, |(_, failure)| failure));
             };
             let resp = self.get(headers, &region, &credentials)?;
@@ -263,10 +287,7 @@ impl S3Source {
         // configuration instead would keep the request out of the connection pool.
         let user_agent = concat!("corfs/", env!("CARGO_PKG_VERSION"));
         signed.push(("user-agent", user_agent.to_owned()));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        sign::sign(&mut signed, &path, region, credentials, now);
+        sign::sign(&mut signed, &path, region, credentials, unix_time());
 
         let mut req = with_config(agent().get(format!("{origin}{path}")));
         for (name, value) in signed {
@@ -309,15 +330,9 @@ fn with_config(req: RequestBuilder<WithoutBody>) -> RequestBuilder<WithoutBody> 
         .build()
 }
 
-fn env_credentials(
-    var: impl Fn(&str) -> Option<String>,
-) -> std::result::Result<S3Credentials, String> {
-    let get = |name| var(name).ok_or_else(|| format!("environment variable {name} is not set"));
-    Ok(S3Credentials {
-        access_key_id: get("AWS_ACCESS_KEY_ID")?,
-        secret_access_key: get("AWS_SECRET_ACCESS_KEY")?,
-        session_token: var("AWS_SESSION_TOKEN"),
-    })
+fn unix_time() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs())
 }
 
 /// `endpoint` as `scheme://host[:port]`, checked to be no more than that.

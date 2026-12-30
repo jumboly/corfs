@@ -8,8 +8,8 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const SECRET: &str = "the/secret+key";
-const TOKEN: &str = "the/session+token==";
+pub(super) const SECRET: &str = "the/secret+key";
+pub(super) const TOKEN: &str = "the/session+token==";
 
 fn credentials() -> S3Credentials {
     S3Credentials {
@@ -20,14 +20,14 @@ fn credentials() -> S3Credentials {
 }
 
 #[derive(Clone, Debug)]
-struct Request {
-    method: String,
-    path: String,
+pub(super) struct Request {
+    pub method: String,
+    pub path: String,
     headers: Vec<(String, String)>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         let mut found = self.headers.iter().filter(|(n, _)| n == name);
         let value = found.next().map(|(_, v)| v.as_str());
         assert!(found.next().is_none(), "{name} sent twice");
@@ -48,15 +48,15 @@ impl Request {
     }
 }
 
-type Answer = (u16, Vec<(&'static str, String)>, Vec<u8>);
+pub(super) type Answer = (u16, Vec<(&'static str, String)>, Vec<u8>);
 
-struct Server {
+pub(super) struct Server {
     addr: SocketAddr,
     log: Arc<Mutex<Vec<Request>>>,
 }
 
 impl Server {
-    fn start(answer: impl Fn(&Request) -> Answer + Send + Sync + 'static) -> Server {
+    pub fn start(answer: impl Fn(&Request) -> Answer + Send + Sync + 'static) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -98,11 +98,11 @@ impl Server {
         Server { addr, log }
     }
 
-    fn endpoint(&self) -> String {
+    pub fn endpoint(&self) -> String {
         format!("http://{}", self.addr)
     }
 
-    fn take_log(&self) -> Vec<Request> {
+    pub fn take_log(&self) -> Vec<Request> {
         std::mem::take(&mut self.log.lock().unwrap())
     }
 
@@ -424,12 +424,15 @@ fn bad_arguments_are_refused() {
     }
 }
 
-/// The variables that a source finds, instead of the real environment.
-fn env(vars: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
-    |name| {
+/// Finds these variables instead of the real environment, and no container or instance.
+fn env(vars: &'static [(&str, &str)]) -> Arc<Finder> {
+    let var = |name: &str| {
         let mut found = vars.iter().filter(|(n, _)| *n == name);
         found.next().map(|(_, v)| (*v).to_owned())
-    }
+    };
+    let mut finder = Finder::new(Box::new(var), Box::new(unix_time));
+    finder.ec2 = "http://127.0.0.1:1".into();
+    Arc::new(finder)
 }
 
 #[test]
@@ -439,7 +442,7 @@ fn environment_variables() {
             endpoint: Some(endpoint),
             ..Default::default()
         };
-        S3Source::with_env("s3://bucket/k", options, env(vars))
+        S3Source::with_finder("s3://bucket/k", options, env(vars))
     };
     let srv = Server::start(|r| ranged(b"0123456789", r));
     for (vars, region) in [
@@ -472,19 +475,11 @@ fn environment_variables() {
     }
 
     // Without credentials nothing is sent, not even the question for the region.
-    for (vars, missing) in [
-        (&[][..], "AWS_ACCESS_KEY_ID"),
-        (
-            &[("AWS_ACCESS_KEY_ID", "AKID"), ("AWS_SECRET_ACCESS_KEY", "")],
-            "AWS_SECRET_ACCESS_KEY",
-        ),
-    ] {
-        let s = source(srv.endpoint(), vars).unwrap();
-        let (kind, why) = remote_err(s.read_range(0, 5));
-        assert_eq!(kind, RemoteErrorKind::Denied);
-        assert!(why.contains(missing), "{why}");
-        assert!(srv.take_log().is_empty());
-    }
+    let s = source(srv.endpoint(), &[]).unwrap();
+    let (kind, why) = remote_err(s.read_range(0, 5));
+    assert_eq!(kind, RemoteErrorKind::Denied);
+    assert!(why.contains("AWS_ACCESS_KEY_ID is not set"), "{why}");
+    assert!(srv.take_log().is_empty());
 
     let bad = source(srv.endpoint(), &[("AWS_REGION", "evil.example/")]);
     assert!(matches!(bad.err(), Some(Error::InvalidInput(_))));
@@ -523,7 +518,7 @@ fn the_region_is_found_out_or_corrected_once() {
         credentials: Some(Box::new(|| Ok(credentials()))),
         ..Default::default()
     };
-    let s = S3Source::with_env("s3://bucket/k", options, env(&[])).unwrap();
+    let s = S3Source::with_finder("s3://bucket/k", options, env(&[])).unwrap();
     assert_eq!(s.read_range(0, 5).unwrap(), b"01234");
     assert_eq!(s.read_range(5, 5).unwrap(), b"56789");
     assert_eq!(methods(&srv), ["HEAD", "GET", "GET"]);
@@ -592,10 +587,44 @@ fn an_unknown_region_that_the_server_does_not_tell() {
             credentials: Some(Box::new(|| Ok(credentials()))),
             ..Default::default()
         };
-        let s = S3Source::with_env("s3://bucket/k", options, env(&[])).unwrap();
+        let s = S3Source::with_finder("s3://bucket/k", options, env(&[])).unwrap();
         let (got, why) = remote_err(s.read_range(0, 5));
         assert_eq!(got, kind, "{why}");
         assert!(why.contains("region"), "{why}");
         assert_eq!(methods(&srv), vec!["HEAD"; requests]);
+    }
+}
+
+/// The region of the EC2 instance is used without asking S3, and corrected if the bucket
+/// is elsewhere.
+#[test]
+fn the_region_of_the_instance_comes_before_asking() {
+    for (region, expected) in [
+        ("right", &["GET", "GET"][..]),
+        ("wrong", &["GET", "HEAD", "GET", "GET"]),
+    ] {
+        let ec2 = Server::start(move |r| {
+            let body = match r.path.as_str() {
+                "/latest/api/token" => "t".to_owned(),
+                "/latest/meta-data/iam/security-credentials/" => "role".to_owned(),
+                "/latest/meta-data/placement/region" => region.to_owned(),
+                _ => format!(
+                    r#"{{"AccessKeyId":"AKID","SecretAccessKey":"{SECRET}","Token":"{TOKEN}"}}"#
+                ),
+            };
+            (200, vec![], body.into_bytes())
+        });
+        let srv = regional((301, "PermanentRedirect"), Some("right"));
+        let mut finder = Finder::new(Box::new(|_| None), Box::new(unix_time));
+        finder.ec2 = ec2.endpoint();
+        let options = S3Options {
+            endpoint: Some(srv.endpoint()),
+            ..Default::default()
+        };
+        let s = S3Source::with_finder("s3://bucket/k", options, Arc::new(finder)).unwrap();
+        assert_eq!(s.read_range(0, 5).unwrap(), b"01234");
+        assert_eq!(s.read_range(5, 5).unwrap(), b"56789");
+        assert_eq!(methods(&srv), expected);
+        assert_eq!(ec2.take_log().len(), 4, "asked once for both reads");
     }
 }

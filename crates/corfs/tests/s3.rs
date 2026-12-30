@@ -85,8 +85,10 @@ fn open_url_uses_the_environment() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let out = child(&[]);
-    assert!(out.contains("AWS_ACCESS_KEY_ID is not set"), "{out}");
+    // Half of them is an error; with none, the search would go on beyond this test.
+    let out = child(&[("AWS_ACCESS_KEY_ID", "AKID")]);
+    let expected = "AWS_ACCESS_KEY_ID is set, but AWS_SECRET_ACCESS_KEY is not";
+    assert!(out.contains(expected), "{out}");
     assert!(
         out.contains(&format!("{:?}", RemoteErrorKind::Denied)),
         "{out}"
