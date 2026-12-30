@@ -35,6 +35,11 @@
 4. **下書きを確かめて公開する。** GitHub の Releases で下書きを開き、添付（配布物 16 個と `SHA256SUMS`）と本文（`docs/release-notes/v0.1.0.md`）を確かめて
    「Publish release」を押す。
 
+## ライセンス一覧
+
+Python 以外の配布物に入れる `THIRD-PARTY.txt` は `.github/release/third-party.sh` が作り、`collect` が全部に入っていることを確かめる。
+ライセンス文を同梱していない crate が依存に加わるとそこで失敗するので、上流の文を `.github/release/licenses/` に置いて `extra()` に足す。
+
 ## 失敗したとき
 
 - 版の不一致や配布物の欠けはワークフローが失敗させ、Release は作られない。直したコミットを `main` に入れ、タグを付け直す

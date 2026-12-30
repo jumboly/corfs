@@ -85,7 +85,7 @@ cd bindings/gdal
 ./package.sh aarch64-apple-darwin x86_64-apple-darwin # macOS universal（lipo で結合し ad-hoc 署名）
 ```
 
-中身は `gdal_corfs.<so|dylib|dll>`（GDAL が探す名前に変えたもの）、`INSTALL.txt`、`THIRD-PARTY.txt`（静的に組み込まれた crate とライセンス）。
+中身は `gdal_corfs.<so|dylib|dll>`（GDAL が探す名前に変えたもの）、`INSTALL.txt`、`THIRD-PARTY.txt`（静的に組み込まれた crate とライセンス。本文を含む）。
 Windows では Git Bash から実行し、`.zip` を作る。リポジトリのライセンス文（`LICENSE-MIT`・`LICENSE-APACHE`）も入れる。
 
 - macOS: 依存は `/usr/lib/libSystem.B.dylib` と `/usr/lib/libiconv.2.dylib`（Rust の標準ライブラリが使う）だけで、libgdal を参照しない（`otool -L`）。

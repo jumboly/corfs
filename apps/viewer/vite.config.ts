@@ -16,6 +16,8 @@ export default defineConfig(({ mode }) => ({
   },
   server: { port: 1420, strictPort: true },
   // WKWebView on macOS 13+ (Tauri's own floor) handles this target.
-  build: { target: 'safari16' },
+  // `license`: writes dist/.vite/license.md, the licenses of the bundled npm packages,
+  // for the THIRD-PARTY.txt of the release files.
+  build: { target: 'safari16', license: true },
   test: { include: ['src/**/*.test.ts'] },
 }));

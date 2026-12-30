@@ -44,6 +44,7 @@ cargo tauri build               # リリース
 
 リリースの配布物は CI（`.github/workflows/release.yml`）が同じ `tauri build` で作る: macOS は universal（arm64 + x86_64）の `.app` を zip にしたもの、
 Windows は NSIS のインストーラーと、解凍するだけで使えるポータブル版の zip（同じビルドの実行ファイル。WebView2 ランタイムは含まない）、Linux は `.deb`（Ubuntu 22.04 でビルド）。どれも証明書で署名していない（下記）。
+組み込んだ crate と npm パッケージのライセンス一覧 `THIRD-PARTY.txt` は、CI がビルドの前に作り、`src-tauri/tauri.release.conf.json` で足す（手元の `cargo tauri build` では入らない）。
 
 <a id="unsigned-builds"></a>
 

@@ -24,4 +24,4 @@ Unsigned binary:
              Unblock-File corfs.exe
 
 Source and documentation: https://github.com/jumboly/corfs
-THIRD-PARTY.txt lists the Rust crates compiled into the program, with their licenses.
+THIRD-PARTY.txt lists the third-party code compiled into the program, with its licenses.

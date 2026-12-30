@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "target/THIRD-PARTY.txt": "THIRD-PARTY.txt"
+    }
+  }
+}

@@ -79,11 +79,11 @@ cp "$here/INSTALL-c.txt" "$stage/$c/INSTALL.txt"
 for d in "$cli" "$c"; do
     cp LICENSE-APACHE LICENSE-MIT "$stage/$d/"
 done
-# The crates compiled into each, with their licenses (local source paths of the
-# workspace crates removed), as bindings/gdal/package.sh lists the plugin's.
+# The crates compiled into each, with their licenses, as in bindings/gdal/package.sh.
+targets=$(printf -- '--target %s ' "$@")
 for p in corfs-cli:"$cli" corfs-c:"$c"; do
-    cargo tree --locked -p "${p%%:*}" --edges normal --prefix none --format '{p} {l}' --target "$1" \
-        | sed 's/ ([^)]*)//' | sort -u > "$stage/${p#*:}/THIRD-PARTY.txt"
+    # shellcheck disable=SC2086 # one option per word
+    "$here/third-party.sh" --locked -p "${p%%:*}" $targets > "$stage/${p#*:}/THIRD-PARTY.txt"
 done
 
 mkdir -p dist

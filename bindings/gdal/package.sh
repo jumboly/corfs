@@ -67,10 +67,9 @@ done
 if [ "$found_license" = no ]; then
     echo "package.sh: WARNING: no LICENSE* file in the repository; the package has none" >&2
 fi
-# The crates statically linked into the plugin, with their licenses (local source
-# paths of the workspace crates removed). All of them offer Apache-2.0 today.
-cargo tree --locked --edges normal --prefix none --format '{p} {l}' --target "$1" \
-    | sed 's/ ([^)]*)//' | sort -u > "$stage/$name/THIRD-PARTY.txt"
+# The crates statically linked into the plugin, with their licenses.
+# shellcheck disable=SC2046 # one option per word
+"$repo/.github/release/third-party.sh" --locked $(printf -- '--target %s ' "$@") > "$stage/$name/THIRD-PARTY.txt"
 
 mkdir -p dist
 out="$here/dist"

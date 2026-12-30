@@ -27,4 +27,4 @@ Unsigned binaries: on macOS, remove the quarantine attribute of a downloaded lib
 
 Documentation: bindings/c/README.md and bindings/cpp/README.md in
 https://github.com/jumboly/corfs
-THIRD-PARTY.txt lists the Rust crates compiled into the library, with their licenses.
+THIRD-PARTY.txt lists the third-party code compiled into the library, with its licenses.
