@@ -43,5 +43,5 @@
 
 ## 次の版
 
-`.github/release/check-versions.sh` が見るファイルの版をすべて上げ、3 つの `Cargo.lock`（ルート、`bindings/gdal`、`apps/viewer/src-tauri`）と
-`apps/viewer/package-lock.json` を更新し（CI は `--locked` と `npm ci` で作るため）、`docs/release-notes/v<版>.md` を書く。
+`.github/release/check-versions.sh` が見るファイルの版をすべて上げ、5 つの `Cargo.lock`（ルート、`bindings/gdal`、`apps/viewer/src-tauri`、`fuzz`、`benchmarks/compare`）と
+`apps/viewer/package-lock.json` を更新し（CI は `--locked` と `npm ci` で作るため。`fuzz` と `benchmarks/compare` の古さは CI では見つからない）、`docs/release-notes/v<版>.md` を書く。
