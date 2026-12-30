@@ -20,7 +20,8 @@
 //! must be new or empty and not inside the source, there must be a directory at the
 //! depth, every `--only` must name one of them, and with `--ignore-case` no two of those
 //! directories may be the same path ignoring case. A failure while packing leaves the
-//! archives already written under the output directory; a note on stderr says so, and
+//! archives already written under the output directory (with none written, the empty
+//! directories this run made are removed); a note on stderr says so, and
 //! the caller either removes them or packs the rest into another directory with `--only`
 //! (the next run refuses the non-empty directory, so they cannot be mixed into a second
 //! attempt by accident).
@@ -236,6 +237,18 @@ fn not_empty(out_dir: &Path, depth: usize) -> Error {
     ))
 }
 
+/// Removes the directories made for the first `archive`, whose pack failed: left empty in
+/// `out_dir`, they would make the next run refuse it as not empty. `out_dir` was empty or
+/// missing (`out_existed`) when the run began, so what is below it on the way to the
+/// archive is this run's. `remove_dir` keeps a directory that holds anything; a failure is
+/// ignored, since the error to report is the pack's.
+fn remove_made_dirs(archive: &Path, out_dir: &Path, out_existed: bool) {
+    let below = archive.ancestors().skip(1).take_while(|d| *d != out_dir);
+    for d in below.chain((!out_existed).then_some(out_dir)) {
+        let _ = fs::remove_dir(d);
+    }
+}
+
 /// Called with which archive is being written and of how many (from 1), and the progress
 /// over all of them: the counts run on, so that a rate since the start stays true.
 type OnProgress<'a> = dyn FnMut((usize, usize), &Progress<'_>) -> ControlFlow<()> + 'a;
@@ -260,15 +273,16 @@ pub fn run(
     }
     // The output directory is created by this run or must be empty: what a failed
     // run left behind is never mixed into another attempt.
-    match fs::read_dir(out_dir) {
+    let out_existed = match fs::read_dir(out_dir) {
         Ok(mut entries) => {
             if entries.next().is_some() {
                 return Err(not_empty(out_dir, depth));
             }
+            true
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(io_at(out_dir, e)),
-    }
+    };
     // The archives must not land inside the source (the walk would read them into
     // themselves). Compared on canonical paths, through the parent when `out_dir`
     // does not exist yet.
@@ -331,6 +345,8 @@ pub fn run(
                         stats.len(),
                         out_dir.display()
                     );
+                } else {
+                    remove_made_dirs(&p.archive, out_dir, out_existed);
                 }
                 return Err(e);
             }

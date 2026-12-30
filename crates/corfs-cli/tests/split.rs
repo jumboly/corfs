@@ -426,3 +426,43 @@ fn a_failure_partway_leaves_the_archives_written() {
     let e = fail(split(&src, &out, "1", &[]));
     assert!(e.contains("not empty"), "{e}");
 }
+
+/// With no archive written there is nothing to keep, so the empty directories made on the
+/// way must not make the next run refuse the output directory as not empty.
+#[test]
+fn a_failure_of_the_first_archive_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    write(&src, "p/q/a/x.txt", "x");
+    // As in `a_failure_partway_leaves_the_archives_written`.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("x.txt", src.join("p/q/a/link")).unwrap();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).share_mode(0);
+        opts.open(src.join("p/q/a/x.txt")).unwrap()
+    };
+    let out = tmp.path().join("out");
+    // The error is the pack's own, the second time too.
+    for _ in 0..2 {
+        let e = fail(split(&src, &out, "3", &[]));
+        #[cfg(unix)]
+        assert!(e.contains("not a regular file or directory"), "{e}");
+        #[cfg(windows)]
+        assert!(e.contains("x.txt"), "{e}");
+    }
+    assert!(!out.exists());
+    // An output directory that was there before stays, without what the run made in it.
+    fs::create_dir(&out).unwrap();
+    fail(split(&src, &out, "3", &[]));
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+
+    #[cfg(unix)]
+    fs::remove_file(src.join("p/q/a/link")).unwrap();
+    #[cfg(windows)]
+    drop(held);
+    ok(split(&src, &out, "3", &[]));
+    assert_eq!(archives(&out), ["p/q/a.corfs"]);
+}
