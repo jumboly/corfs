@@ -7,16 +7,21 @@
 //! bytes cross a network and possibly caches, so corruption is more likely than on a
 //! local disk.
 //!
-//! Sources: `HttpSource` (feature `http`) for URLs, and [`FileSource`] for a file
+//! Sources: `HttpSource` (feature `http`) for URLs, `S3Source` (feature `s3`) for private
+//! objects on S3, and [`FileSource`] for a file
 //! read with positioned reads instead of a mapping (archives on network file systems).
 
 mod file;
 #[cfg(feature = "http")]
 mod http;
+#[cfg(feature = "s3")]
+mod s3;
 
 pub use file::FileSource;
 #[cfg(feature = "http")]
 pub use http::HttpSource;
+#[cfg(feature = "s3")]
+pub use s3::{S3Credentials, S3CredentialsFn, S3Options, S3Source};
 
 use crate::index::{self, Index};
 use crate::{Error, Result};

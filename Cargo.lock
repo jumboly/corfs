@@ -222,6 +222,7 @@ dependencies = [
  "corfs-core",
  "memmap2",
  "proptest",
+ "ring",
  "rustls",
  "tempfile",
  "ureq",
