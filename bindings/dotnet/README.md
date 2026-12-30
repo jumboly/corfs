@@ -140,8 +140,8 @@ dotnet pack src/Corfs/Corfs.csproj -o out    # target/debug のライブラリ�
 
 `-p:CorfsProfile=release` で `target/release` のものを使う（`cargo build --release` が必要）。
 
-- テスト用のアーカイブは、テスト実行の最初に `target/<profile>/corfs pack` で一時ディレクトリに作る（フォーマットはまだ凍結前なので、
-  バイナリをリポジトリに置くと古くなる。実際のライターで作ればその心配がない）。
+- テスト用のアーカイブは、テスト実行の最初に `target/<profile>/corfs pack` で一時ディレクトリに作る（フォーマットの凍結前に決めた方法で、
+  バイナリをリポジトリに置くと古くなるおそれがあったため。実際のライターで作ればその心配がない）。
 - `tests/Corfs.Tests`: `net8.0`・`net10.0`（ライブラリの `net8.0` ビルドを通る）と、Windows では `net48`（`netstandard2.0` ビルドを .NET Framework で通る）。
   `RollForward=Major` なので、.NET 8 ランタイムが無い機械では `net8.0` のテストも新しいランタイムで動く。
 - `tests/Corfs.Tests.NetStandard`: 同じテストのソースを `net10.0` でビルドし、ライブラリの `netstandard2.0` ビルドを参照する

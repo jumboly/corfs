@@ -9,7 +9,7 @@ namespace Corfs.Tests
 {
     /// <summary>
     /// The test archives, packed once per test run by the CORFS CLI built with cargo.
-    /// Packed at test time rather than checked in: the format is not frozen yet, and
+    /// Packed at test time rather than checked in: this was decided before the format was frozen, and
     /// packing with the real writer keeps the fixtures in step with it.
     /// </summary>
     internal static class TestArchives

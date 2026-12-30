@@ -1,7 +1,8 @@
 corfs: command-line tool for CORFS archives (Cloud Optimized Read-Only File Store)
 
-The archive format is a draft: archives written by this version may not be readable
-by a later one.
+The archive format (version 1) is frozen: later versions will keep reading valid
+version 1 archives. Archives written by 0.1.1 or earlier may follow an older draft:
+check them with "corfs verify", and rebuild any that it rejects.
 
 1. Put corfs (corfs.exe on Windows) in a directory on your PATH.
 
