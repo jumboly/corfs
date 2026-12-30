@@ -27,6 +27,8 @@
   CI（`python.yml`）は Linux・macOS・Windows × Python 3.10・3.14 で、任意の依存なし／`fsspec`・`crc32c` ありの両方。詳細は 8 節。
 - ビューアー（`apps/viewer/`）: 段階 1・2・3a 完了（閲覧、レイアウト、並べ替え、ユーティリティ、検索、URL を指定してリモートのアーカイブを開く）。
   テストの CI は無い（ローカルでのテストと実アプリの自己診断のみ。リリースのワークフローがビルドと `npm test`・`npm run check` を行う）。リモートはローカルの HTTP テストサーバーでのみ確認（実際の HTTPS・CDN・署名付き URL では未確認）。
+- NTFS のイメージからの直接の pack（`apps/pack-ntfs/`、#20、2026-12-30）: VHD・VHDX をマウントせずに読む独立したツールを実装した。配布物には入れない。
+  正常に取り外されていない NTFS はエラーにする。CI（`pack-ntfs.yml`）は Linux と Windows。Windows が書いた `$LogFile` での判定、VHD・VHDX の実データでの再確認は、これから利用者が行う。
 - 他形式との比較ベンチマーク（`benchmarks/compare/`、計画 `docs/benchmark-compare-plan.md`、結果 `docs/benchmark-compare.md`）: Phase 1 完了
   （データセット A での SQLite・PMTiles・ZIP・通常ファイルとの比較: 容量、構築、オープン、読み出し、一覧、マルチスレッド）。
   Phase 2（大規模インデックス、キャッシュミス時の検索、部分読み出し、重複排除）と Phase 3（リモートの計数、地理的な局所性）は未着手。

@@ -64,10 +64,12 @@ corfs-core  (lib, Sans-I/O)  Header / Table / TableBuilder / エントリーキ�
 spec/                 フォーマット仕様            何にも依存しない
 crates/               基盤（core / corfs / cli）  仕様にのみ従う
 bindings/             他環境への橋渡し（GDAL VSI、C ABI、.NET など）   基盤に依存
-apps/                 アプリケーション（ビューアー、マウント）          基盤に依存
+apps/                 アプリケーション（ビューアー、マウント、pack-ntfs）基盤に依存
 ```
 
 - **基盤は `bindings/` と `apps/` を知らない。** これらのための機能・型・feature を基盤に入れない。必要なものは、基盤の汎用 API として成り立つ形でだけ追加する。
+- `apps/pack-ntfs` は、VHD・VHDX・生のイメージの中の NTFS を直接読んで pack する独立したツール（#20）。NTFS の読み出しに使う `ntfs-ng` が若く、Rust 1.99 を要るので、
+  CLI には入れず、独自のワークスペースと `Cargo.lock` を持たせ、配布物にも入れない。分割は `corfs-cli` の `split.rs` と同じ規則を小さく書き直したもので、一致はテストが比べる。
 - 重い依存を持つもの（Tauri、各 OS のドライバー開発キットなど）は workspace の `default-members` から外し、基盤のビルドとテストを重くしない。
 - フォーマット確定後、次のいずれかに当てはまるものは別リポジトリへ切り出す: 公開周期が基盤と大きく違う / ビルドの仕組みや配布先が別（npm、NuGet、PyPI）/
   Issue や貢献者の層が違う / ライセンス上、切り離した方が安全。候補の順はビューアー、マウント、言語ラッパー。

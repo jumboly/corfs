@@ -1,0 +1,43 @@
+# Builds and tests apps/pack-ntfs. Separate from ci.yml because the tool is outside the
+# workspace and changes rarely. `stable`, not the workspace's 1.85: it needs Rust 1.99.
+name: pack-ntfs
+
+on:
+  push:
+    paths:
+      - "apps/pack-ntfs/**"
+      - "crates/**"
+      - ".github/workflows/pack-ntfs.yml"
+  pull_request:
+    paths:
+      - "apps/pack-ntfs/**"
+      - "crates/**"
+      - ".github/workflows/pack-ntfs.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: apps/pack-ntfs
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/pack-ntfs
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

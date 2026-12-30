@@ -48,5 +48,5 @@ Python 以外の配布物に入れる `THIRD-PARTY.txt` は `.github/release/thi
 
 ## 次の版
 
-`.github/release/check-versions.sh` が見るファイルの版をすべて上げ、5 つの `Cargo.lock`（ルート、`bindings/gdal`、`apps/viewer/src-tauri`、`fuzz`、`benchmarks/compare`）と
+`.github/release/check-versions.sh` が見るファイルの版をすべて上げ、6 つの `Cargo.lock`（ルート、`bindings/gdal`、`apps/viewer/src-tauri`、`apps/pack-ntfs`、`fuzz`、`benchmarks/compare`）と
 `apps/viewer/package-lock.json` を更新し（CI は `--locked` と `npm ci` で作るため。`fuzz` と `benchmarks/compare` の古さは CI では見つからない）、`docs/release-notes/v<版>.md` を書く。
