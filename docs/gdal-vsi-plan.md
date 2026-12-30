@@ -49,7 +49,7 @@ Shapefile のように複数ファイルで 1 データセットを成す形式�
 | それ以外（`/vsi…/`） | `corfs::Archive::open_remote` に、**GDAL 自身の VSI 関数（`VSIFOpenL` / `VSIFReadL` 等）で実装した `RangeSource`** を渡す |
 
 後者により、S3・Azure・GCS・認証・プロキシ・再試行・GDAL 側の設定オプションを、すべて GDAL に任せられる。
-CORFS 側に S3 署名などを実装する必要が無くなる（GDAL 経由の利用に限れば、`docs/design.md` の「S3 署名付きアクセス」の課題が解消する）。
+GDAL 経由の利用では、CORFS 側の S3 署名などが要らない。
 
 開いたアーカイブはプロセス内のレジストリ（パス → `Archive`、件数上限つき）で共有し、同じアーカイブへのファイルオープンのたびに mmap やヘッダー解析を繰り返さない。
 

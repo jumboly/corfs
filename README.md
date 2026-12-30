@@ -34,7 +34,7 @@ Numbers: synthetic data, one development machine, warm cache; request counts wer
 
 ## Quick start
 
-Get `corfs` from [Releases](https://github.com/jumboly/corfs/releases), or build it in a clone of this repository with `cargo install --path crates/corfs-cli`.
+Get `corfs` from [Releases](https://github.com/jumboly/corfs/releases), or build it with `cargo install corfs-cli`.
 All commands: [`docs/cli.md`](docs/cli.md) (in Japanese) and `corfs --help`.
 
 ```shell
@@ -86,7 +86,8 @@ PMTiles wins on two counts: its index is about 18 times smaller, and with one th
 | GDAL plugin | `/vsicorfs/` virtual file system (single archives) | [`bindings/gdal`](bindings/gdal/README.md) |
 | Viewer | Desktop app (Tauri): browse, preview, create, verify, extract | [`apps/viewer`](apps/viewer/README.md) |
 
-Nothing is published to crates.io, PyPI or NuGet: use the files attached to a [release](https://github.com/jumboly/corfs/releases) (Linux x86_64, macOS universal, Windows x86_64), or build from this repository.
+The Rust crates are on crates.io from 0.3.0: `corfs` (the library), `corfs-core` (the format, without I/O) and `corfs-cli` (the command). Their APIs may change between 0.x versions.
+Nothing is published to PyPI or NuGet: for the rest, use the files attached to a [release](https://github.com/jumboly/corfs/releases) (Linux x86_64, macOS universal, Windows x86_64), or build from this repository.
 The release files are not signed; to start the viewer on macOS or Windows, see [`apps/viewer`](apps/viewer/README.md#unsigned-builds).
 
 Rust:

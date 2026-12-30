@@ -34,7 +34,7 @@
 
 ## すぐ試す
 
-`corfs` は [Releases](https://github.com/jumboly/corfs/releases) の配布物を使うか、このリポジトリを clone した場所で `cargo install --path crates/corfs-cli` でビルドします。
+`corfs` は [Releases](https://github.com/jumboly/corfs/releases) の配布物を使うか、`cargo install corfs-cli` でビルドします。
 すべてのコマンド: [`docs/cli.md`](docs/cli.md) と `corfs --help`。
 
 ```shell
@@ -86,7 +86,8 @@ PMTiles が優れている点が 2 つあります。索引が約 18 分の 1 �
 | GDAL プラグイン | 仮想ファイルシステム `/vsicorfs/`（単一のアーカイブ） | [`bindings/gdal`](bindings/gdal/README.md) |
 | ビューアー | デスクトップアプリ（Tauri）: 閲覧、プレビュー、作成、検証、展開 | [`apps/viewer`](apps/viewer/README.md) |
 
-crates.io、PyPI、NuGet には公開していません。[Releases](https://github.com/jumboly/corfs/releases) の配布物（Linux x86_64、macOS universal、Windows x86_64）を使うか、このリポジトリからビルドします。
+Rust のクレートは 0.3.0 から crates.io にあります: `corfs`（ライブラリ）、`corfs-core`（I/O を持たないフォーマットの処理）、`corfs-cli`（コマンド）。0.x の間は API が変わることがあります。
+PyPI と NuGet には公開していません。ほかの部品は、[Releases](https://github.com/jumboly/corfs/releases) の配布物（Linux x86_64、macOS universal、Windows x86_64）を使うか、このリポジトリからビルドします。
 配布物は署名していません。macOS と Windows でビューアーを起動する手順は [`apps/viewer`](apps/viewer/README.md#unsigned-builds) にあります。
 
 Rust:

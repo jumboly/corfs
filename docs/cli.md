@@ -3,7 +3,7 @@
 `corfs` コマンドの使い方の詳細。入門は [README](../README.ja.md) の「すぐ試す」、オプションの一覧は `corfs --help` と `corfs <コマンド> --help`。
 
 ```shell
-cargo install --path crates/corfs-cli
+cargo install corfs-cli      # clone した場所からは cargo install --path crates/corfs-cli
 ```
 
 ## コマンド
