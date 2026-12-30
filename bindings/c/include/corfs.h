@@ -65,8 +65,9 @@
  * ABI VERSION. CORFS_ABI_VERSION changes only on an incompatible change: a function
  *   removed or its signature or meaning changed, a constant renumbered, a rule above
  *   weakened. Adding functions or constants does not change it. Check at load time
- *   that corfs_abi_version() == CORFS_ABI_VERSION. Version 1 is the ABI as first
- *   published; changes made before that publication did not raise it.
+ *   that corfs_abi_version() == CORFS_ABI_VERSION. Version 1 is the ABI of the
+ *   0.1 releases; version 2 (0.2.0) removed the collection functions
+ *   (corfs_collection_open_*) and CORFS_UNKNOWN.
  */
 #ifndef CORFS_H
 #define CORFS_H
@@ -78,7 +79,7 @@
 extern "C" {
 #endif
 
-#define CORFS_ABI_VERSION 1
+#define CORFS_ABI_VERSION 2
 
 typedef int32_t corfs_status;
 

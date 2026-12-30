@@ -14,7 +14,7 @@
 - 読み出し API を整理した（動作・リクエスト数は不変）: ローカルとリモートを 1 つの `Archive` にまとめ、
   パスの情報は `Stat`、一覧は `read_dir` と `list` に統一。全走査（`entries`・`verify`・取り出し・差分）は単一の mmap のアーカイブ専用で、それ以外では `Error::Unsupported`。
   開く関数は開き方を名前に出す（2026-12-13）: `open_mapped` / `open_unmapped` / `open_remote`（C `corfs_archive_open_mapped`、C++ `archive::open_mapped`、.NET `CorfsArchive.OpenMapped`）。
-  旧名の別名は残していない。C ABI の版は 1 のまま（最初に公開する時点の形を版 1 とする。コレクションの関数の削除（#13）でも上げていない）。
+  旧名の別名は残していない。C ABI の版は 2（0.1.1 で公開済みのコレクションの関数と `CORFS_UNKNOWN` を削除した（#13）ので、0.2.0 で 1 から上げた）。
   機能の出し分けは `is_mapped()`（全件走査。`get` と `File::as_bytes` がマップを貸すかも同じ）（`is_local()` は廃止）。
 - ネットワークファイルシステム上のアーカイブを mmap せず位置指定読み出しで開く経路を追加した（`remote::FileSource`、C `corfs_archive_open_unmapped`、C++ / .NET の `open_unmapped`）。
   実際の NFS・SMB での動作・障害時の振る舞い・性能は未検証（「基盤の小さな宿題」）。
