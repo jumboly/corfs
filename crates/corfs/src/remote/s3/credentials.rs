@@ -5,12 +5,15 @@
 use super::super::http::agent;
 use super::{S3Credentials, is_region};
 use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use ureq::RequestBuilder;
 use ureq::http::{HeaderValue, Uri};
 use ureq::typestate::WithoutBody;
+
+mod cli;
 
 /// Renewing starts this long before the expiry (EC2 has new ones by then).
 const RENEW_BEFORE: u64 = 5 * 60;
@@ -42,11 +45,12 @@ impl Obtained {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Source {
+    Cli,
     Container,
     Ec2,
 }
 
-const ORDER: [Source; 2] = [Source::Container, Source::Ec2];
+const ORDER: [Source; 3] = [Source::Cli, Source::Container, Source::Ec2];
 
 /// What a source answers.
 enum Step {
@@ -65,6 +69,7 @@ pub(super) struct Finder {
     pub var: Box<Env>,
     /// Unix time.
     pub now: Box<dyn Fn() -> u64 + Send + Sync>,
+    pub cli_timeout: Duration,
     pub container: String,
     pub container_timeout: Duration,
     pub ec2: String,
@@ -98,6 +103,7 @@ impl Finder {
         Finder {
             var,
             now,
+            cli_timeout: Duration::from_secs(30),
             container: "http://169.254.170.2".into(),
             container_timeout: Duration::from_secs(2),
             ec2: "http://169.254.169.254".into(),
@@ -199,6 +205,7 @@ impl Finder {
     /// The reasons name the source.
     fn ask(&self, source: Source) -> Step {
         let step = match source {
+            Source::Cli => self.cli_login(),
             Source::Container => self.container_role(),
             Source::Ec2 => match self.ec2_role() {
                 Ok(found) => Step::Found(found),
@@ -210,6 +217,36 @@ impl Finder {
                 format!("{source:?}: the credentials it gave have expired already"),
             ),
             step => step,
+        }
+    }
+
+    /// Only where the CLI was set up: a server usually has neither.
+    fn cli_login(&self) -> Step {
+        let profile = self.var("AWS_PROFILE").is_some();
+        let config = self.var("AWS_CONFIG_FILE").or_else(|| {
+            let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            Some(format!("{}/.aws/config", self.var(home)?))
+        });
+        if !profile && !config.is_some_and(|c| Path::new(&c).is_file()) {
+            return Step::Absent("AWS CLI: neither AWS_PROFILE nor ~/.aws/config is there".into());
+        }
+        // The profile was asked for, so other credentials would be the wrong ones.
+        let unusable = |why: &str| match profile {
+            true => Step::Failed(format!("AWS CLI: AWS_PROFILE is set, but {why}")),
+            false => Step::Absent(format!("AWS CLI: {why}")),
+        };
+        let Some(aws) = cli::find(&self.var("PATH").unwrap_or_default()) else {
+            return unusable("aws is not in PATH");
+        };
+        match cli::export_credentials(&aws, self.cli_timeout) {
+            Ok(json) => match parse(&json) {
+                Ok(found) => Step::Found(found),
+                Err(why) => Step::Failed(format!("AWS CLI: {why}")),
+            },
+            Err(cli::Failure::TooOld) => unusable("this version has no export-credentials"),
+            // It has looked for the roles of ECS and EC2 too. Going on would only replace
+            // its message (an expired login) with that of an endpoint not there.
+            Err(cli::Failure::Other(why)) => Step::Failed(format!("AWS CLI: {why}")),
         }
     }
 

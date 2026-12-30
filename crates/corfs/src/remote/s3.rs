@@ -61,10 +61,12 @@ pub struct S3Options {
     ///
     /// 1. the environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
     ///    `AWS_SESSION_TOKEN` (AWS Lambda);
-    /// 2. the role of the ECS task;
-    /// 3. the role of the EC2 instance (IMDSv2).
+    /// 2. the AWS CLI, asked with `aws configure export-credentials`, if `AWS_PROFILE` or
+    ///    `~/.aws/config` is there: a login (`aws sso login`, `aws login`) or a profile;
+    /// 3. the role of the ECS task;
+    /// 4. the role of the EC2 instance (IMDSv2).
     ///
-    /// Those of a role are shared by all sources of the process and renewed from five
+    /// All but the first are shared by all sources of the process and renewed from five
     /// minutes before they expire. The role of an EKS pod is not supported; give a function.
     pub credentials: Option<Box<S3CredentialsFn>>,
 }
@@ -75,6 +77,9 @@ pub struct S3Options {
 ///
 /// Reading needs the permission `s3:GetObject` only. Redirects are not followed, so
 /// credentials go to no other host.
+///
+/// Do not log the target `ureq_proto` of the crate `log` at the level `trace`: it shows
+/// requests and answers whole, and so the session token and the secret key of a role.
 pub struct S3Source {
     bucket: String,
     /// The key as a path: encoded, with a slash before it.

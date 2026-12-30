@@ -142,6 +142,7 @@ fn the_error_lists_every_place() {
     let why = id(&finder(&srv, &[])).unwrap_err();
     for part in [
         "environment variables: AWS_ACCESS_KEY_ID is not set",
+        "AWS CLI: neither AWS_PROFILE nor ~/.aws/config is there",
         "ECS: AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is not set",
         "EC2 instance role: the instance has no role",
     ] {
@@ -310,6 +311,7 @@ fn concurrent_reads_ask_once() {
 #[test]
 fn endpoints_that_do_not_answer() {
     let f = Finder::new(Box::new(|_| None), Box::new(|| NOW));
+    assert_eq!(f.cli_timeout, Duration::from_secs(30));
     assert_eq!(f.container_timeout, Duration::from_secs(2));
     assert_eq!(f.ec2_timeout, Duration::from_secs(1));
 
@@ -433,4 +435,208 @@ fn times() {
     ] {
         assert_eq!(unix_time(text), time, "{text}");
     }
+}
+
+// ---- The AWS CLI ---------------------------------------------------------------------
+
+/// One test at a time writes and starts a program: elsewhere than on Windows, a program
+/// cannot start while a process that another thread is just starting still holds the file
+/// open for writing.
+static PROGRAMS: Mutex<()> = Mutex::new(());
+
+/// A home directory with a configuration, and an `aws` with this body: for `cmd` on
+/// Windows, for `sh` elsewhere.
+struct Cli {
+    dir: tempfile::TempDir,
+    _one: std::sync::MutexGuard<'static, ()>,
+}
+
+fn cli(windows: &str, unix: &str) -> Cli {
+    let one = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".aws")).unwrap();
+    std::fs::write(dir.path().join(".aws/config"), "").unwrap();
+    if cfg!(windows) {
+        let text = format!("@echo off\r\n{}\r\n", windows.replace('\n', "\r\n"));
+        std::fs::write(dir.path().join("aws.cmd"), text).unwrap();
+    } else {
+        let file = dir.path().join("aws");
+        std::fs::write(&file, format!("#!/bin/sh\n{unix}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    Cli { dir, _one: one }
+}
+
+/// An `aws` that prints this file to standard output or error and exits with `code`. It
+/// also notes its arguments.
+fn cli_printing(text: &str, stream: u8, code: u8) -> Cli {
+    let to = if stream == 2 { " 1>&2" } else { "" };
+    let c = cli(
+        &format!("echo %*>>\"%~dp0args\"\ntype \"%~dp0text\"{to}\nexit /b {code}"),
+        &format!(
+            "d=$(dirname \"$0\")\necho \"$*\" >>\"$d/args\"\ncat \"$d/text\"{to}\nexit {code}"
+        ),
+    );
+    std::fs::write(c.dir.path().join("text"), text).unwrap();
+    c
+}
+
+impl Cli {
+    /// How often it was started; always with the right arguments.
+    fn runs(&self) -> usize {
+        let args = std::fs::read_to_string(self.dir.path().join("args")).unwrap_or_default();
+        for line in args.lines() {
+            assert_eq!(line.trim(), "configure export-credentials --format process");
+        }
+        args.lines().count()
+    }
+
+    fn finder(&self, srv: &Server, more: &[(&str, &str)]) -> Finder {
+        let dir = self.dir.path().to_str().unwrap();
+        let home = [("HOME", dir), ("USERPROFILE", dir), ("PATH", dir)];
+        // The first of a name counts.
+        let vars: Vec<_> = home
+            .iter()
+            .filter(|(n, _)| more.iter().all(|(m, _)| m != n))
+            .chain(more)
+            .copied()
+            .collect();
+        finder(srv, &vars)
+    }
+}
+
+/// As the AWS CLI writes it.
+fn cli_json(id: &str) -> String {
+    format!(
+        "{{\n  \"Version\": 1,\n  \"AccessKeyId\": \"{id}\",\n  \"SecretAccessKey\": \"{SECRET}\",\n  \
+         \"SessionToken\": \"{TOKEN}\",\n  \"Expiration\": \"2026-01-01T06:00:00+00:00\"\n}}\n"
+    )
+}
+
+#[test]
+fn the_cli_comes_after_the_environment_and_before_the_roles() {
+    let srv = Server::start(|r| match r.path.as_str() {
+        "/ecs" => json("ECS", "2026-01-01T06:00:00Z"),
+        _ => instance(r),
+    });
+    let c = cli_printing(&cli_json("CLI"), 1, 0);
+    let env = [("AWS_ACCESS_KEY_ID", "ENV"), ("AWS_SECRET_ACCESS_KEY", "s")];
+    assert_eq!(id(&c.finder(&srv, &env)).unwrap(), "ENV");
+    assert_eq!(c.runs(), 0);
+    let ecs = (RELATIVE, "/ecs");
+    let f = c.finder(&srv, &[ecs]);
+    let found = f.get().unwrap();
+    assert_eq!(found.credentials.access_key_id, "CLI");
+    assert_eq!(found.credentials.session_token.as_deref(), Some(TOKEN));
+    assert_eq!(found.expires, Some(NOW + 6 * 3600));
+    id(&f).unwrap();
+    assert_eq!(c.runs(), 1, "kept");
+    assert!(paths(&srv).is_empty());
+
+    // Asked only where it was set up.
+    std::fs::remove_file(c.dir.path().join(".aws/config")).unwrap();
+    assert_eq!(id(&c.finder(&srv, &[ecs])).unwrap(), "ECS");
+    assert_eq!(id(&c.finder(&srv, &[])).unwrap(), "EC2");
+    assert_eq!(c.runs(), 1);
+    assert_eq!(
+        id(&c.finder(&srv, &[ecs, ("AWS_PROFILE", "p")])).unwrap(),
+        "CLI"
+    );
+    let config = c.dir.path().join("text");
+    let config = ("AWS_CONFIG_FILE", config.to_str().unwrap());
+    assert_eq!(id(&c.finder(&srv, &[ecs, config])).unwrap(), "CLI");
+    assert_eq!(c.runs(), 3);
+}
+
+#[test]
+fn a_cli_that_fails_ends_the_search() {
+    let srv = Server::start(instance);
+    let expired = "\naws: [ERROR]: Your session has expired. Run 'aws login' again.\n";
+    let leaking = format!(
+        "Error: helper said {} and {SECRET}{SECRET}{SECRET}",
+        cli_json("X")
+    );
+    for (text, stream, code, reason) in [
+        (
+            expired,
+            2,
+            255,
+            "Your session has expired. Run 'aws login' again.",
+        ),
+        ("", 2, 3, "failed"),
+        // Standard output is not shown, whether it failed or not.
+        ("the output", 1, 1, "failed"),
+        ("the output", 1, 0, "not a JSON object"),
+        (&leaking, 1, 0, "not a JSON object"),
+    ] {
+        let c = cli_printing(text, stream, code);
+        for profile in [&[][..], &[("AWS_PROFILE", "p")]] {
+            let why = id(&c.finder(&srv, profile)).unwrap_err();
+            assert!(why.contains("AWS CLI: ") && why.contains(reason), "{why}");
+            assert!(!why.contains("the output"), "{why}");
+        }
+        assert_eq!(c.runs(), 2);
+    }
+    // Secrets of real length in the message.
+    let (key, token) = ("Ab1/".repeat(10), "xY+9".repeat(100));
+    let c = cli_printing(&format!("helper: key '{key}', token={token}\n"), 2, 1);
+    let why = id(&c.finder(&srv, &[])).unwrap_err();
+    assert!(why.contains("helper: key '***'"), "{why}");
+    assert!(!why.contains(&key) && !why.contains(&token[..40]), "{why}");
+    assert!(paths(&srv).is_empty());
+}
+
+/// No `aws`, or one that does not know the command: only a profile asked for makes that
+/// an error.
+#[test]
+fn a_cli_that_cannot_export() {
+    let srv = Server::start(instance);
+    let old = "usage: aws [options]\n\naws: error: argument subcommand: Invalid choice, valid \
+               choices are:\n\nlist | get\n";
+    let new = "\naws: [ERROR]: An error occurred (ParamValidation): argument subcommand: \
+               Found invalid choice 'export-credentials'\n";
+    let elsewhere = tempfile::tempdir().unwrap();
+    let no_aws = ("PATH", elsewhere.path().to_str().unwrap());
+    for (text, more, reason) in [
+        (old, &[][..], "no export-credentials"),
+        (new, &[], "no export-credentials"),
+        ("", &[no_aws], "not in PATH"),
+        ("", &[("PATH", "")], "not in PATH"),
+    ] {
+        let c = cli_printing(text, 2, 252);
+        assert_eq!(id(&c.finder(&srv, more)).unwrap(), "EC2");
+        paths(&srv);
+        let more = [more, &[("AWS_PROFILE", "p")]].concat();
+        let why = id(&c.finder(&srv, &more)).unwrap_err();
+        assert!(why.contains("AWS_PROFILE is set, but"), "{why}");
+        assert!(why.contains(reason), "{why}");
+        assert!(paths(&srv).is_empty());
+    }
+}
+
+/// The program started by `aws` would write a file after about two seconds.
+#[test]
+fn a_cli_that_hangs_is_ended_with_what_it_started() {
+    let c = cli(
+        "echo x>\"%~dp0started\"\n\
+         cmd /c \"ping -n 3 127.0.0.1 >nul & echo x>\"%~dp0survived\"\"\n\
+         echo x>\"%~dp0survived\"",
+        "d=$(dirname \"$0\")\necho x >\"$d/started\"\n\
+         (sleep 2; echo x >\"$d/survived\") &\nwait\necho x >\"$d/survived\"",
+    );
+    let srv = Server::start(instance);
+    let mut f = c.finder(&srv, &[]);
+    f.cli_timeout = Duration::from_secs(1);
+    let t = Instant::now();
+    let why = id(&f).unwrap_err();
+    assert!(why.contains("AWS CLI: no answer within 1s"), "{why}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(c.dir.path().join("started").exists());
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!c.dir.path().join("survived").exists());
+    assert!(paths(&srv).is_empty());
 }
