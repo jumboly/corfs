@@ -38,7 +38,7 @@ gdalinfo /vsicorfs//vsis3/bucket/dataset.corfs/dem/tile_001.tif
 | Windows x86_64（`gdal_corfs.dll`） | conda-forge 3.13.3（`windows-2022`） | **CI で通過**（下記） |
 | Windows x86_64 | OSGeo4W / QGIS の GDAL | 未検証（CI でも試していない） |
 | QGIS（各 OS） | 同梱の GDAL | 未検証 |
-| Python osgeo / rasterio / fiona / pyogrio | 各自の GDAL | 未検証（libgdal を `RTLD_LOCAL` で読んだ状態はテスト済み: `tests/local_load.rs`） |
+| Python osgeo / rasterio / fiona / pyogrio | 各自の GDAL | pyogrio 0.13.0（macOS arm64）は、地物 3 件のサンプルで地物・属性・座標参照系が元データと一致した（[#4](https://github.com/jumboly/corfs/issues/4)）。ほかは未検証（libgdal を `RTLD_LOCAL` で読んだ状態はテスト済み: `tests/local_load.rs`） |
 
 **Windows で確かめたこと**（同じ run。読み込み済みモジュールから GDAL を探す方式が実際に動いた最初の回）: conda-forge の GDAL 3.13.3 で、
 単体テスト 20 件、`tests/api.rs` 8 件（テストが `gdalinfo.exe` の隣の DLL を `LoadLibraryW` し、プラグインはその中から GDAL を見つける。
@@ -288,7 +288,7 @@ GDAL 3.9 未満では、失敗した stat の結果を GDAL が理由なしで�
 - 実際の S3 / Azure / GCS、プロキシ経由での確認。
 - OSGeo4W / QGIS の GDAL、Python の wheel の GDAL との組み合わせ（Linux・Windows・macOS x86_64 は CI で実行済み。上の対応表）。
   GDAL 3.0〜3.3 と 3.5〜3.12 のうち 3.12.3 以外は動かしていない（CI は 3.4.1 と 3.13.3）。
-- QGIS、Python（osgeo / rasterio / fiona / pyogrio）からの利用。
+- QGIS、Python（osgeo / rasterio / fiona / pyogrio）からの利用（pyogrio の 1 例だけ確認済み。上の対応表）。
 - 署名・公証（macOS）と署名（Windows）。保留（隔離属性・ブロックを外す手順で回避。`INSTALL.txt`）。
 
 ## テスト
