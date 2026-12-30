@@ -255,7 +255,7 @@ WKWebView で確かめたのは自己診断の項目（`apps/viewer/README.md`�
   タイムアウトは接続 10 秒、1 要求 60 秒（`HttpSource::with_timeouts`。値はアプリの定数で、ライブラリの既定と同じ）。
 - エラー（`error.rs`）: `invalid_url`、`not_for_remote`、HTTP の失敗として `http_not_found`（404 / 410）、`http_denied`（401 / 403）、`http_no_range`（Range を無視して 200）、
   `http_timeout`、`http_unreachable`（接続できない・ホストが無い）、`http`（その他）を足した。サーバー上でアーカイブが置き換わったとき（412、ETag・長さの違い）は既存の `changed`。
-  `corfs::Error::Remote` は文字列しか持たないので、`HttpSource` と ureq の文言で分類している（`remote::classify`。文言が変わると `http` に落ちる）。
+  HTTP の失敗は、`corfs::Error::Remote` の種類（`RemoteErrorKind`）から変換する。
 - 変更検出（決定 8）: リモートでは 5 秒ごとの確認をしない。ライブラリが応答ごとに ETag と全体の長さを比べ、ETag があれば `If-Match` を送るので、
   置き換わったアーカイブを読み続けることは無い（ETag の無いサーバーで同じ長さに置き換わった場合は、CRC を確かめる箇所でしか気づけない）。
   定期的に見るなら、既に読んだ範囲（例: 先頭 64 バイトのヘッダー）を数分に 1 回読み直してライブラリの検査に任せる方法が考えられるが、実装していない（提案のみ）。
@@ -269,7 +269,6 @@ WKWebView で確かめたのは自己診断の項目（`apps/viewer/README.md`�
     `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture count_sort_load` で再現できる。
 - **決定からの変更**: なし。
 - `corfs` の公開 API で足りなかったもの（今回はアプリ側で回避。ライブラリは変えていない）:
-  - `Error::Remote` が文字列だけで、404・Range 非対応・タイムアウト・接続不可を種類で区別できない。アプリは文言で分類している。
   - `HttpSource` の再試行の回数がラッパーから見えない（統計の「リクエスト数」は再試行を含まない）。ブロックキャッシュのヒット数も外から数えられない。
   - `HttpSource::with_timeouts` が「テスト用」（`#[doc(hidden)]`）の扱い。アプリは明示したタイムアウトで使っている。
   - リモートの `File` を、索引で得たエクステントから直接作れない（`open_file` がもう 1 度索引を引く。ブロックはキャッシュにあるのでリクエストは増えない）。

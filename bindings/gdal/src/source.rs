@@ -4,7 +4,7 @@
 //! GDAL's business. The plugin itself does no HTTP.
 
 use crate::ffi::*;
-use corfs::remote::RangeSource;
+use corfs::remote::{RangeSource, RemoteErrorKind};
 use std::ffi::{CStr, CString, c_void};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -179,7 +179,11 @@ fn error_counter() -> u32 {
 }
 
 fn remote_err(path: &str, what: &str) -> corfs::Error {
-    corfs::Error::Remote(format!("{path}: {what}"))
+    corfs::Error::Remote {
+        // GDAL gives a message, not a cause that could be told apart reliably.
+        kind: RemoteErrorKind::Other,
+        message: format!("{path}: {what}"),
+    }
 }
 
 /// An error carrying GDAL's last error message if the failed call emitted one (e.g.

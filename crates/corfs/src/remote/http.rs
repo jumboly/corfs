@@ -1,6 +1,6 @@
-use super::RangeSource;
+use super::{RangeSource, RemoteErrorKind};
 use crate::{Error, Result};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use ureq::http::Uri;
@@ -78,9 +78,38 @@ struct Version {
     total: u64,
 }
 
+/// A failed attempt: whether another one may help, its kind and the message.
 enum Failure {
-    Transient(String),
-    Fatal(String),
+    Transient(RemoteErrorKind, String),
+    Fatal(RemoteErrorKind, String),
+}
+
+/// The kind of a failure below HTTP.
+fn transport_kind(e: &ureq::Error) -> RemoteErrorKind {
+    match e {
+        ureq::Error::Timeout(_) => RemoteErrorKind::Timeout,
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => RemoteErrorKind::Unreachable,
+        // The kinds that need a connection are listed, and the rest is taken for a failure
+        // to connect, not the other way round: std reports a name that does not resolve
+        // with a kind that stable code cannot name, and the text is the system's, in its
+        // language. `InvalidData` is how rustls reports a TLS failure (a bad certificate).
+        ureq::Error::Io(e) => match e.kind() {
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::InvalidData => RemoteErrorKind::Other,
+            _ => RemoteErrorKind::Unreachable,
+        },
+        _ => RemoteErrorKind::Other,
+    }
+}
+
+/// A failure while receiving the body, which ureq hands over as an `io::Error` with its
+/// own error (a timeout) inside. The message is that of the `io::Error`.
+fn body_failure(e: std::io::Error) -> Failure {
+    let message = e.to_string();
+    Failure::Transient(transport_kind(&ureq::Error::from(e)), message)
 }
 
 impl HttpSource {
@@ -123,6 +152,7 @@ impl HttpSource {
         prefix: bool,
     ) -> std::result::Result<Vec<u8>, Failure> {
         use Failure::{Fatal, Transient};
+        use RemoteErrorKind::{Changed, Denied, NoRange, NotFound, Other};
         let known = self
             .seen
             .lock()
@@ -138,7 +168,9 @@ impl HttpSource {
         {
             req = req.header("If-Match", tag);
         }
-        let resp = req.call().map_err(|e| Transient(e.to_string()))?;
+        let resp = req
+            .call()
+            .map_err(|e| Transient(transport_kind(&e), e.to_string()))?;
         let status = resp.status().as_u16();
         let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
         match status {
@@ -148,10 +180,17 @@ impl HttpSource {
             416 if prefix && header("content-range").and_then(unsatisfied_total) == Some(0) => {
                 return Ok(Vec::new());
             }
-            412 => return Err(Fatal("archive changed on the server (412)".into())),
-            429 | 500..=599 => return Err(Transient(format!("HTTP {status}"))),
-            200 => return Err(Fatal("server ignored the Range request (HTTP 200)".into())),
-            _ => return Err(Fatal(format!("HTTP {status}"))),
+            412 => return Err(Fatal(Changed, "archive changed on the server (412)".into())),
+            429 | 500..=599 => return Err(Transient(Other, format!("HTTP {status}"))),
+            200 => {
+                return Err(Fatal(
+                    NoRange,
+                    "server ignored the Range request (HTTP 200)".into(),
+                ));
+            }
+            404 | 410 => return Err(Fatal(NotFound, format!("HTTP {status}"))),
+            401 | 403 => return Err(Fatal(Denied, format!("HTTP {status}"))),
+            _ => return Err(Fatal(Other, format!("HTTP {status}"))),
         }
         let content_range = header("content-range");
         // A prefix ends at `last` or, for a shorter object, at its last byte.
@@ -167,15 +206,19 @@ impl HttpSource {
                 (b, total)
             }
             _ => {
-                return Err(Fatal(format!(
-                    "Content-Range {content_range:?} does not match bytes={offset}-{last}"
-                )));
+                return Err(Fatal(
+                    Other,
+                    format!("Content-Range {content_range:?} does not match bytes={offset}-{last}"),
+                ));
             }
         };
         let len = end - offset + 1;
         if let Some(cl) = header("content-length") {
             if cl.parse::<u64>().ok() != Some(len) {
-                return Err(Fatal(format!("Content-Length {cl} for a {len}-byte range")));
+                return Err(Fatal(
+                    Other,
+                    format!("Content-Length {cl} for a {len}-byte range"),
+                ));
             }
         }
         let version = Version {
@@ -189,6 +232,7 @@ impl HttpSource {
                 Some(v) if *v == version => {}
                 Some(_) => {
                     return Err(Fatal(
+                        Changed,
                         "archive changed on the server (ETag or length differs)".into(),
                     ));
                 }
@@ -201,15 +245,18 @@ impl HttpSource {
         (&mut reader)
             .take(len)
             .read_to_end(&mut body)
-            .map_err(|e| Transient(e.to_string()))?;
+            .map_err(body_failure)?;
         if body.len() as u64 != len {
-            return Err(Fatal(format!("short body: {} of {len} bytes", body.len())));
+            return Err(Fatal(
+                Other,
+                format!("short body: {} of {len} bytes", body.len()),
+            ));
         }
         // Without a Content-Length nothing else bounds the body, so probe for excess.
         match reader.read(&mut [0u8; 1]) {
             Ok(0) => Ok(body),
-            Ok(_) => Err(Fatal("server sent more bytes than requested".into())),
-            Err(e) => Err(Transient(e.to_string())),
+            Ok(_) => Err(Fatal(Other, "server sent more bytes than requested".into())),
+            Err(e) => Err(body_failure(e)),
         }
     }
 }
@@ -229,9 +276,10 @@ impl RangeSource for HttpSource {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let last = offset
-            .checked_add(len - 1)
-            .ok_or_else(|| Error::Remote(format!("range overflows: {offset}+{len}")))?;
+        let last = offset.checked_add(len - 1).ok_or_else(|| Error::Remote {
+            kind: RemoteErrorKind::Other,
+            message: format!("range overflows: {offset}+{len}"),
+        })?;
         self.fetch(offset, last, false)
     }
 
@@ -258,13 +306,16 @@ impl HttpSource {
         loop {
             match attempt() {
                 Ok(body) => return Ok(body),
-                Err(Failure::Transient(_)) if retries < RETRIES => {
+                Err(Failure::Transient(..)) if retries < RETRIES => {
                     retries += 1;
                     std::thread::sleep(BACKOFF * retries);
                 }
                 // The URL is left out on purpose: presigned URLs carry credentials.
-                Err(Failure::Transient(why) | Failure::Fatal(why)) => {
-                    return Err(Error::Remote(format!("{what}: {why}")));
+                Err(Failure::Transient(kind, why) | Failure::Fatal(kind, why)) => {
+                    return Err(Error::Remote {
+                        kind,
+                        message: format!("{what}: {why}"),
+                    });
                 }
             }
         }

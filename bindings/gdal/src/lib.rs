@@ -226,7 +226,7 @@ fn resolve(name: *const c_char) -> Result<(Archive, String, String), Fail> {
             format!("{full}: cannot open archive {}: {io}", split.archive),
         ),
         // Raised by the VSI source: the request failed, not the format.
-        e @ corfs::Error::Remote(_) => Fail::Error(
+        e @ corfs::Error::Remote { .. } => Fail::Error(
             CPLE_FILE_IO,
             format!("{full}: cannot read archive {}: {e}", split.archive),
         ),

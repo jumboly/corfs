@@ -1,6 +1,6 @@
 //! A remote `Archive` (`Archive::open_remote`) against an in-memory `RangeSource` with a request log and fault hooks.
 
-use corfs::remote::{RangeSource, RemoteOptions};
+use corfs::remote::{RangeSource, RemoteErrorKind, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Error, Result, Stat, WriteOptions};
 use corfs_core::{Header, Kind, Table, decode_key, entry_key};
 use std::borrow::Cow;
@@ -31,6 +31,26 @@ struct Mem {
     /// yield the CPU first, so that loads and evictions interleave.
     flaky: AtomicBool,
     requests: AtomicU64,
+}
+
+/// The kind of a `fail_once` failure: one that the library itself never makes, so that a
+/// test seeing it knows that the source's own kind came through.
+const INJECTED: RemoteErrorKind = RemoteErrorKind::Denied;
+
+fn remote_err(kind: RemoteErrorKind, message: &str) -> Error {
+    Error::Remote {
+        kind,
+        message: message.into(),
+    }
+}
+
+/// The kind of a remote error.
+fn kind_of<T>(r: Result<T>) -> RemoteErrorKind {
+    match r {
+        Err(Error::Remote { kind, .. }) => kind,
+        Err(e) => panic!("expected Error::Remote, got {e:?}"),
+        Ok(_) => panic!("expected Error::Remote, got success"),
+    }
 }
 
 #[derive(Clone)]
@@ -68,11 +88,14 @@ impl Src {
             std::thread::yield_now();
             let n = self.0.requests.fetch_add(1, Ordering::Relaxed);
             if n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62 == 0 {
-                return Err(Error::Remote("injected random failure".into()));
+                return Err(remote_err(
+                    RemoteErrorKind::Other,
+                    "injected random failure",
+                ));
             }
         }
         if self.0.fail_once.lock().unwrap().remove(&offset) {
-            return Err(Error::Remote("injected failure".into()));
+            return Err(remote_err(INJECTED, "injected failure"));
         }
         let end = offset.checked_add(len).unwrap() + u64::from(self.0.overlong);
         let r = usize::try_from(offset).unwrap()..usize::try_from(end).unwrap();
@@ -80,7 +103,7 @@ impl Src {
             .data
             .get(r)
             .map(<[u8]>::to_vec)
-            .ok_or_else(|| Error::Remote("out of range".into()))
+            .ok_or_else(|| remote_err(RemoteErrorKind::Other, "out of range"))
     }
 
     fn new(data: Vec<u8>) -> Src {
@@ -523,12 +546,27 @@ fn failed_block_fetch_is_retried_not_cached() {
     let b = f.block_of(p);
     src.take_log();
     src.0.fail_once.lock().unwrap().insert(f.blocks[b].1);
-    assert!(matches!(a.get(p), Err(Error::Remote(_))));
+    assert_eq!(kind_of(a.get(p)), INJECTED);
     assert_eq!(f.block_requests(&src.take_log(), b), 1);
     assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]));
     assert_eq!(f.block_requests(&src.take_log(), b), 1, "fetched again");
     assert_eq!(a.get(p).unwrap().as_deref(), Some(&d[..]));
     assert_eq!(f.block_requests(&src.take_log(), b), 0, "now cached");
+}
+
+/// Opening passes the source's kind on as `get` and `get_many` do (tested with their
+/// retries): for its first request and for a root that needs a second one.
+#[test]
+fn open_keeps_the_kind_of_the_source() {
+    let f = fixture();
+    for offset in [0, f.header.root.offset] {
+        let src = Src::new(f.bytes.clone());
+        // Only the header arrives first, so the root is fetched on its own.
+        src.0.cap.store(64, Ordering::Relaxed);
+        src.0.fail_once.lock().unwrap().insert(offset);
+        let r = Archive::open_remote(src, RemoteOptions::default());
+        assert_eq!(kind_of(r), INJECTED, "{offset}");
+    }
 }
 
 #[test]
@@ -573,10 +611,10 @@ fn root_size_limit_and_contract_violations() {
         max_root_bytes: f.header.root.length - 1,
         ..Default::default()
     };
-    assert!(matches!(
-        Archive::open_remote(src.clone(), opts),
-        Err(Error::Remote(_))
-    ));
+    assert_eq!(
+        kind_of(Archive::open_remote(src.clone(), opts)),
+        RemoteErrorKind::Other
+    );
     assert_eq!(
         src.take_log(),
         vec![(0, PREFIX)],
@@ -588,10 +626,10 @@ fn root_size_limit_and_contract_violations() {
         overlong: true,
         ..Default::default()
     }));
-    assert!(matches!(
-        Archive::open_remote(liar, RemoteOptions::default()),
-        Err(Error::Remote(_))
-    ));
+    assert_eq!(
+        kind_of(Archive::open_remote(liar, RemoteOptions::default())),
+        RemoteErrorKind::Other
+    );
 
     // Truncated object: the header promises more than exists.
     let short = Src::new(f.bytes[..f.bytes.len() - 1].to_vec());
@@ -1151,10 +1189,10 @@ fn open_requests_by_root_position() {
         overlong: true,
         ..Default::default()
     }));
-    assert!(matches!(
-        Archive::open_remote(liar, RemoteOptions::default()),
-        Err(Error::Remote(_))
-    ));
+    assert_eq!(
+        kind_of(Archive::open_remote(liar, RemoteOptions::default())),
+        RemoteErrorKind::Other
+    );
 }
 
 // ---- get_many ----------------------------------------------------------------------
@@ -1376,7 +1414,7 @@ fn get_many_request_counts() {
 
     // A failed range fails the whole call; a retry succeeds.
     src.0.fail_once.lock().unwrap().insert(ext["a/0"].offset);
-    assert!(matches!(a.get_many(&tens), Err(Error::Remote(_))));
+    assert_eq!(kind_of(a.get_many(&tens)), INJECTED);
     assert_eq!(src.take_log().len(), 1);
     assert_eq!(a.get_many(&tens).unwrap(), want(&tens));
     assert_eq!(src.take_log().len(), 1);

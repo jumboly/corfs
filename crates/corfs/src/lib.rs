@@ -41,7 +41,10 @@ pub enum Error {
     },
     InvalidInput(String),
     /// A range request failed, or its source broke the [`remote::RangeSource`] contract.
-    Remote(String),
+    Remote {
+        kind: remote::RemoteErrorKind,
+        message: String,
+    },
     /// The operation needs a local archive (see [`Archive`]); this one is read
     /// through range requests.
     Unsupported(&'static str),
@@ -56,7 +59,7 @@ impl fmt::Display for Error {
             Error::Format(e) => e.fmt(f),
             Error::Corrupt { at, cause } => write!(f, "{at}: {cause}"),
             Error::InvalidInput(s) => f.write_str(s),
-            Error::Remote(s) => write!(f, "remote read failed: {s}"),
+            Error::Remote { message, .. } => write!(f, "remote read failed: {message}"),
             Error::Unsupported(s) => f.write_str(s),
         }
     }
@@ -67,7 +70,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io(e) => Some(e),
             Error::Format(e) | Error::Corrupt { cause: e, .. } => Some(e),
-            Error::InvalidInput(_) | Error::Remote(_) | Error::Unsupported(_) => None,
+            Error::InvalidInput(_) | Error::Remote { .. } | Error::Unsupported(_) => None,
         }
     }
 }

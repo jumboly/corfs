@@ -4,7 +4,7 @@
 mod common;
 
 use common::Capped;
-use corfs::remote::{HttpSource, RangeSource, RemoteOptions};
+use corfs::remote::{HttpSource, RangeSource, RemoteErrorKind, RemoteOptions};
 use corfs::{Archive, ArchiveWriter, Error, WriteOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -33,6 +33,8 @@ enum Fault {
     },
     /// Never answer.
     Stall,
+    /// Send all but the last byte of the body, then nothing.
+    StallBody,
     /// Serve the current object even if `If-Match` does not match it.
     IgnoreIfMatch,
     /// One byte less than asked for (and than the object has), labelled consistently.
@@ -117,11 +119,15 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
             }
         }
     }
-    let (status, headers, body) = {
+    let (stall_body, (status, headers, mut body)) = {
         let mut st = state.lock().unwrap();
         st.log.push((range.clone(), if_match.clone()));
-        respond(&mut st, range, if_match)
+        let stall_body = st.fault == Fault::StallBody;
+        (stall_body, respond(&mut st, range, if_match))
     };
+    if stall_body {
+        body.pop();
+    }
     if status == 0 {
         std::thread::sleep(Duration::from_secs(5));
         return;
@@ -134,6 +140,9 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
     head.push_str("\r\n");
     let _ = w.write_all(head.as_bytes());
     let _ = w.write_all(&body);
+    if stall_body {
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }
 
 type Response = (u16, Vec<(&'static str, String)>, Vec<u8>);
@@ -212,9 +221,13 @@ fn data(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 7 + 3) as u8).collect()
 }
 
-fn remote_err(r: corfs::Result<Vec<u8>>) -> String {
+/// The message of a remote error, which must be of the given kind.
+fn remote_err(r: corfs::Result<Vec<u8>>, expected: RemoteErrorKind) -> String {
     match r {
-        Err(Error::Remote(s)) => s,
+        Err(Error::Remote { kind, message }) => {
+            assert_eq!(kind, expected, "{message}");
+            message
+        }
         other => panic!("expected Error::Remote, got {other:?}"),
     }
 }
@@ -236,10 +249,10 @@ fn serves_exact_ranges_and_sends_if_match() {
         (Some("bytes=990-999".into()), Some("\"v1\"".into()))
     );
     // Running past the end: the server cuts the range, which `read_range` refuses.
-    assert!(remote_err(s.read_range(995, 10)).contains("Content-Range"));
+    assert!(remote_err(s.read_range(995, 10), RemoteErrorKind::Other).contains("Content-Range"));
     assert_eq!(srv.take_log().len(), 1);
     // Starting past the end: 416 is a client error, not retried.
-    assert!(remote_err(s.read_range(1000, 10)).contains("416"));
+    assert!(remote_err(s.read_range(1000, 10), RemoteErrorKind::Other).contains("416"));
     assert_eq!(srv.take_log().len(), 1);
 }
 
@@ -251,30 +264,31 @@ fn weak_etag_is_compared_but_not_sent() {
     s.read_range(10, 10).unwrap();
     assert!(srv.take_log().iter().all(|(_, im)| im.is_none()));
     srv.set(|st| st.etag = Some("W/\"other\"".into()));
-    assert!(remote_err(s.read_range(0, 10)).contains("changed"));
+    assert!(remote_err(s.read_range(0, 10), RemoteErrorKind::Changed).contains("changed"));
 }
 
 #[test]
 fn bad_responses_fail_without_retry() {
-    for fault in [
-        Fault::IgnoreRange,
-        Fault::WrongContentRange,
-        Fault::ShortBody,
-        Fault::LongBody,
-        Fault::LongBodyNoLength,
-        Fault::Status {
-            status: 404,
-            times: u32::MAX,
-        },
-        Fault::Status {
-            status: 403,
-            times: u32::MAX,
-        },
+    let status = |status| Fault::Status {
+        status,
+        times: u32::MAX,
+    };
+    for (fault, kind) in [
+        (Fault::IgnoreRange, RemoteErrorKind::NoRange),
+        (Fault::WrongContentRange, RemoteErrorKind::Other),
+        (Fault::ShortBody, RemoteErrorKind::Other),
+        (Fault::LongBody, RemoteErrorKind::Other),
+        (Fault::LongBodyNoLength, RemoteErrorKind::Other),
+        (status(404), RemoteErrorKind::NotFound),
+        (status(410), RemoteErrorKind::NotFound),
+        (status(401), RemoteErrorKind::Denied),
+        (status(403), RemoteErrorKind::Denied),
+        (status(400), RemoteErrorKind::Other),
     ] {
         let srv = Server::start(data(100), None);
         srv.set(|st| st.fault = fault);
         let s = srv.source();
-        let why = remote_err(s.read_range(10, 20));
+        let why = remote_err(s.read_range(10, 20), kind);
         assert_eq!(srv.take_log().len(), 1, "{fault:?}: {why}");
     }
 }
@@ -291,6 +305,9 @@ fn transient_errors_are_retried_at_most_twice() {
         srv.set(|st| st.fault = Fault::Status { status, times });
         let r = srv.source().read_range(0, 10);
         assert_eq!(r.is_ok(), ok, "{status} x{times}: {r:?}");
+        if !ok {
+            remote_err(r, RemoteErrorKind::Other);
+        }
         let expected = if ok { times as usize + 1 } else { 3 };
         assert_eq!(srv.take_log().len(), expected, "{status} x{times}");
     }
@@ -298,13 +315,55 @@ fn transient_errors_are_retried_at_most_twice() {
 
 #[test]
 fn stalled_response_times_out() {
-    let srv = Server::start(data(100), None);
-    srv.set(|st| st.fault = Fault::Stall);
-    let t = Instant::now();
-    remote_err(srv.source().read_range(0, 10));
-    // Three 300 ms attempts plus 200 + 400 ms of backoff.
-    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
-    assert_eq!(srv.take_log().len(), 3);
+    // In the body, ureq hands the timeout over inside an `io::Error`.
+    for fault in [Fault::Stall, Fault::StallBody] {
+        let srv = Server::start(data(100), None);
+        srv.set(|st| st.fault = fault);
+        let t = Instant::now();
+        remote_err(srv.source().read_range(0, 10), RemoteErrorKind::Timeout);
+        // Three 300 ms attempts plus 200 + 400 ms of backoff.
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert_eq!(srv.take_log().len(), 3, "{fault:?}");
+    }
+}
+
+// The next two use the default timeouts: Windows takes about 2 s to report a refused
+// connection, which a short one would turn into a timeout.
+
+#[test]
+fn refused_connection_is_unreachable() {
+    // A port nothing listens on: bind one, then let it go.
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let s = HttpSource::new(&format!("http://{addr}/x.corfs")).unwrap();
+    remote_err(s.read_range(0, 10), RemoteErrorKind::Unreachable);
+}
+
+#[test]
+fn unresolvable_host_is_unreachable() {
+    // DNS labels have at most 63 bytes, so the resolver refuses this one without asking
+    // a server.
+    let url = format!("http://{}.invalid/x.corfs", "a".repeat(64));
+    let s = HttpSource::new(&url).unwrap();
+    remote_err(s.read_range(0, 10), RemoteErrorKind::Unreachable);
+}
+
+#[test]
+fn connection_lost_after_connecting_is_not_unreachable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            // The request is read first: closing at once could fail the client's setup of
+            // the socket instead of its wait for the answer.
+            let lines = BufReader::new(stream).lines().map_while(|l| l.ok());
+            lines.take_while(|l| !l.is_empty()).for_each(drop);
+        }
+    });
+    let s = HttpSource::new(&format!("http://{addr}/x.corfs")).unwrap();
+    remote_err(s.read_range(0, 10), RemoteErrorKind::Other);
 }
 
 #[test]
@@ -314,7 +373,7 @@ fn changed_object_is_detected() {
     let s = srv.source();
     s.read_range(0, 10).unwrap();
     srv.set(|st| st.etag = Some("\"v2\"".into()));
-    assert!(remote_err(s.read_range(0, 10)).contains("412"));
+    assert!(remote_err(s.read_range(0, 10), RemoteErrorKind::Changed).contains("412"));
     assert_eq!(srv.take_log().len(), 2);
 
     // ETag changes and the server ignores If-Match: the response ETag gives it away.
@@ -325,14 +384,14 @@ fn changed_object_is_detected() {
         st.etag = Some("\"v2\"".into());
         st.fault = Fault::IgnoreIfMatch;
     });
-    assert!(remote_err(s.read_range(0, 10)).contains("changed"));
+    assert!(remote_err(s.read_range(0, 10), RemoteErrorKind::Changed).contains("changed"));
 
     // No ETag at all: only the total length can tell.
     let srv = Server::start(data(100), None);
     let s = srv.source();
     s.read_range(0, 10).unwrap();
     srv.set(|st| st.data = data(101));
-    assert!(remote_err(s.read_range(0, 10)).contains("changed"));
+    assert!(remote_err(s.read_range(0, 10), RemoteErrorKind::Changed).contains("changed"));
 }
 
 #[test]
@@ -395,7 +454,13 @@ fn remote_archive_over_http() {
     // Replacing the object mid-session is reported, not mixed in; the archive held
     // whole keeps answering from the version it read.
     srv.set(|st| st.etag = Some("\"b\"".into()));
-    assert!(matches!(fetching.get("d2/f29"), Err(Error::Remote(_))));
+    assert!(matches!(
+        fetching.get("d2/f29"),
+        Err(Error::Remote {
+            kind: RemoteErrorKind::Changed,
+            ..
+        })
+    ));
     assert!(a.get("d2/f29").unwrap().is_some());
 }
 
@@ -416,7 +481,7 @@ fn prefix_of_long_short_and_empty_objects() {
     assert_eq!(s.read_range(99_990, 10).unwrap(), data(100_000)[99_990..]);
     assert_eq!(srv.take_log()[0].1.as_deref(), Some("\"v1\""));
     srv.set(|st| st.etag = Some("\"v2\"".into()));
-    assert!(remote_err(s.read_range(0, 10)).contains("412"));
+    assert!(remote_err(s.read_range(0, 10), RemoteErrorKind::Changed).contains("412"));
 
     // Shorter than the prefix: the whole object, in one request.
     let srv = Server::start(data(1000), None);
@@ -446,27 +511,28 @@ fn prefix_of_long_short_and_empty_objects() {
     assert_eq!(srv.take_log().len(), 1);
     // A 416 for a non-empty object (here: past the end) is still an error.
     let srv = Server::start(data(10), None);
-    assert!(remote_err(srv.source().read_range(10, 1)).contains("416"));
+    assert!(remote_err(srv.source().read_range(10, 1), RemoteErrorKind::Other).contains("416"));
 }
 
 #[test]
 fn bad_prefix_responses_fail_without_retry() {
     for len in [1000, 100_000] {
-        for fault in [
-            Fault::IgnoreRange,
-            Fault::WrongContentRange,
-            Fault::CutRange,
-            Fault::ShortBody,
-            Fault::LongBody,
-            Fault::LongBodyNoLength,
-            Fault::Status {
-                status: 404,
-                times: u32::MAX,
-            },
+        let missing = Fault::Status {
+            status: 404,
+            times: u32::MAX,
+        };
+        for (fault, kind) in [
+            (Fault::IgnoreRange, RemoteErrorKind::NoRange),
+            (Fault::WrongContentRange, RemoteErrorKind::Other),
+            (Fault::CutRange, RemoteErrorKind::Other),
+            (Fault::ShortBody, RemoteErrorKind::Other),
+            (Fault::LongBody, RemoteErrorKind::Other),
+            (Fault::LongBodyNoLength, RemoteErrorKind::Other),
+            (missing, RemoteErrorKind::NotFound),
         ] {
             let srv = Server::start(data(len), None);
             srv.set(|st| st.fault = fault);
-            let why = remote_err(srv.source().read_prefix(PREFIX));
+            let why = remote_err(srv.source().read_prefix(PREFIX), kind);
             assert_eq!(srv.take_log().len(), 1, "{len} {fault:?}: {why}");
         }
     }
@@ -479,6 +545,9 @@ fn transient_prefix_errors_are_retried() {
         srv.set(|st| st.fault = Fault::Status { status, times });
         let r = srv.source().read_prefix(PREFIX);
         assert_eq!(r.is_ok(), ok, "{status} x{times}: {r:?}");
+        if !ok {
+            remote_err(r, RemoteErrorKind::Other);
+        }
         let expected = if ok { times as usize + 1 } else { 3 };
         assert_eq!(srv.take_log().len(), expected, "{status} x{times}");
     }
