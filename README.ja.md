@@ -107,7 +107,7 @@ S3 の非公開オブジェクトは、署名付き URL を使わずに読めま
 let fs = Archive::open_url("s3://bucket/path/dataset.corfs")?;
 ```
 
-必要な権限は `s3:GetObject` だけです。認証情報は、AWS Lambda・ECS・EC2 と、AWS CLI でログインした PC では自動で見つけます。EKS には対応していません。
+必要な権限は `s3:GetObject` だけです（SSE-KMS で暗号化したオブジェクトでは、鍵の権限も）。認証情報は、AWS Lambda・ECS・EC2 と、AWS CLI でログインした PC では自動で見つけます。EKS には対応していません。
 探す順番、`trace` ログの注意、AWS で確かめたことと確かめていないことは [`docs/operations.md`](docs/operations.md#s3-の非公開オブジェクトrust-の-feature-s3) にあります。
 
 Python（`pip install "git+https://github.com/jumboly/corfs#subdirectory=bindings/python"`）:

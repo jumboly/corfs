@@ -41,7 +41,7 @@ fn main() -> corfs::Result<()> {
 }
 ```
 
-Reading from S3 needs the permission `s3:GetObject` only. Credentials come from the first of these that is set up; if that one fails, the read fails and the rest are not tried:
+Reading from S3 needs the permission `s3:GetObject` only (for an object encrypted with SSE-KMS, also [those on the key](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)). Credentials come from the first of these that is set up; if that one fails, the read fails and the rest are not tried:
 
 1. the environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` (AWS Lambda);
 2. the AWS CLI (`aws login`, `aws sso login`, a profile);

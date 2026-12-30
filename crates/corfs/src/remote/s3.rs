@@ -75,8 +75,8 @@ pub struct S3Options {
 /// Version 4), so the object can be private. Checks, version identity, retries and
 /// connections are those of [`HttpSource`](super::HttpSource).
 ///
-/// Reading needs the permission `s3:GetObject` only. Redirects are not followed, so
-/// credentials go to no other host.
+/// Reading needs the permission `s3:GetObject` only (with SSE-KMS, also those on the key).
+/// Redirects are not followed, so credentials go to no other host.
 ///
 /// Do not log the target `ureq_proto` of the crate `log` at the level `trace`: it shows
 /// requests and answers whole, and so the session token and the secret key of a role.

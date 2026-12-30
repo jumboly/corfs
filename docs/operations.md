@@ -20,7 +20,7 @@ CORFS のアーカイブを作り、置き、読むときに守ること・知�
 
 `Archive::open_url("s3://bucket/path/dataset.corfs")` で読みます。`s3://bucket/` の後ろは、AWS CLI と同じく、キーをエンコードせずそのまま書きます。
 
-- 必要な権限は `s3:GetObject` だけです。一覧の権限（`s3:ListBucket`）が無いと、S3 は存在しないキーにも 403 を返すので、
+- 必要な権限は `s3:GetObject` だけです。SSE-KMS で暗号化したオブジェクトでは、[KMS の鍵の権限](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)も要ります（実際の AWS では確かめていません）。一覧の権限（`s3:ListBucket`）が無いと、S3 は存在しないキーにも 403 を返すので、
   エラーの種類は `Denied`、文面は「no permission, or no such object」になります。
 - 認証情報は次の順に探し、最初に見つかったものを使います。用意されていない取得元は飛ばしますが、**用意されているのに失敗したら、次へ進まずエラーで止まります**（別の権限で読んでしまわないため）。
   1. 環境変数（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`）: AWS Lambda はこれです。

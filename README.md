@@ -107,7 +107,7 @@ A private object on S3 (feature `s3`; Rust only, not in the command-line tool), 
 let fs = Archive::open_url("s3://bucket/path/dataset.corfs")?;
 ```
 
-It needs the permission `s3:GetObject` only, and finds the credentials by itself on AWS Lambda, ECS and EC2, and on a PC through the login of the AWS CLI; EKS is not supported.
+It needs the permission `s3:GetObject` only (with SSE-KMS, also those on the key), and finds the credentials by itself on AWS Lambda, ECS and EC2, and on a PC through the login of the AWS CLI; EKS is not supported.
 The order of the search, a warning about `trace` logs, and what was tried on AWS and what was not: [`docs/operations.md`](docs/operations.md#s3-の非公開オブジェクトrust-の-feature-s3) (in Japanese).
 
 Python (`pip install "git+https://github.com/jumboly/corfs#subdirectory=bindings/python"`):
